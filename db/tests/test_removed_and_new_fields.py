@@ -201,3 +201,28 @@ def test_new_values_are_accepted(su):
         su.execute("update private.promise set minute = 12.5 where lead_id = 'T-A1-004'")
         assert su.execute(
             "select minute from private.promise where lead_id = 'T-A1-004'").fetchone()[0] == pytest.approx(12.5)
+
+
+def test_admin_unmatched_owners_leaves_removed_leads_out(as_user, su, world):
+    """The Admin page's lists count only leads that are still in the app."""
+    unmatched = sorted(lead for lead, facts in world.leads.items() if facts["owner"] is None)
+    solo = sorted(lead for lead, facts in world.leads.items() if facts["owner"] == "pa_solo")
+    assert len(unmatched) == 3 and len(solo) == 2
+
+    def counts() -> tuple[int, int]:
+        out = as_user("admin").call("admin_unmatched_owners")
+        u = sum(r["leads"] for r in out["unmatched"])
+        s = next(r["leads"] for r in out["no_manager"] if r["person_id"] == world.person_ids["pa_solo"])
+        return u, s
+
+    assert counts() == (3, 2)
+    gone = [unmatched[0], solo[0]]
+    su.execute("update private.lead set removed_at = now() where lead_id = any(%s)", [gone])
+    try:
+        assert counts() == (2, 1)
+        su.execute("update private.lead set removed_at = now() where lead_id = any(%s)", [solo])
+        out = as_user("admin").call("admin_unmatched_owners")
+        assert world.person_ids["pa_solo"] not in {r["person_id"] for r in out["no_manager"]}
+    finally:
+        su.execute("update private.lead set removed_at = null where lead_id = any(%s)", [unmatched + solo])
+

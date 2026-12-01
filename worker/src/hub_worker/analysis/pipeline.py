@@ -66,6 +66,7 @@ from hub_worker.analysis.types import (
     StoredPromise,
 )
 from hub_worker.config import Settings
+from hub_worker.extraction.prompt import MARKER as PROMPT_MARKER
 from hub_worker.extraction.prompt import CallInput, LeadContext, OpenPromise, PromptBuilder, PromptError
 from hub_worker.extraction.schema import CATEGORY_RE
 from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
@@ -191,7 +192,7 @@ def _safe_text(text: str | None) -> str | None:
     t = " ".join((text or "").split())[:MAX_CONTEXT_TEXT]
     if not t:
         return None
-    if leak_scan(t) or _TEMPLATE_TOKEN.search(t):
+    if leak_scan(t) or _TEMPLATE_TOKEN.search(t) or PROMPT_MARKER in t:
         return None
     return t
 

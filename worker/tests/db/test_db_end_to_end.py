@@ -126,6 +126,7 @@ def world(su, worker_url, example_dir, tmp_path, monkeypatch) -> dict[str, Any]:
         "HUB_CODEX_MAX_ATTEMPTS": "1",
         "HUB_CODEX_TIMEOUT_S": "60",
         "HUB_BATCH_MAX_CALLS": "1",
+        "HUB_CODEX_ENV_PASS": "FAKE_CODEX_MODE,FAKE_CODEX_STATE,FAKE_CODEX_LOG,FAKE_CODEX_REPLY",
     }
     settings = load_settings(env)
     service = Service(

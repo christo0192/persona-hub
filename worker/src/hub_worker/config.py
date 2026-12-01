@@ -20,6 +20,25 @@ DEFAULT_PRIVATE_DIR = WORKER_ROOT / "private"
 
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 
+# The only environment variables the model CLI's process receives (besides the names an operator
+# adds with HUB_CODEX_ENV_PASS): what it needs to start and to find its own login. Transcripts
+# are untrusted text handed to an agentic CLI, so nothing of the worker's own (connection
+# strings, key paths, the log salt) may reach it.
+CHILD_ENV_BASE = (
+    "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "COMSPEC", "PATHEXT",
+    "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "TZ", "CODEX_HOME",
+)  # fmt: skip
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+# names that are, or may hold, the worker's own settings or secrets: never passed to the CLI
+_REFUSED_PREFIXES = ("HUB_", "PG", "GOOGLE_", "GCLOUD", "CLOUDSDK_", "SUPABASE", "DATABASE", "BIGQUERY")
+_REFUSED_PARTS = ("PASSWORD", "PASSWD", "SECRET", "CREDENTIAL", "SALT", "DSN", "CONNECTION")
+
+
+def refused_env_name(name: str) -> bool:
+    """True for a name that must never reach the model CLI's process."""
+    upper = name.upper()
+    return upper.startswith(_REFUSED_PREFIXES) or any(part in upper for part in _REFUSED_PARTS)
+
 
 class ConfigError(ValueError):
     """A setting is missing or has an invalid value."""
@@ -38,6 +57,8 @@ class Settings:
     codex_max_attempts: int
     codex_backoff_s: tuple[float, ...]
     codex_version_pin: str | None
+    # extra environment variable names passed to the model CLI (see CHILD_ENV_BASE)
+    codex_env_pass: tuple[str, ...]
     # health check (design 7.9 and review note N2)
     health_fresh_s: float
     # extraction
@@ -171,6 +192,17 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     except ValueError as e:
         raise ConfigError(f"HUB_CODEX_BIN_ARGS could not be split: {e}") from e
 
+    env_pass = tuple(n.strip() for n in (_get(env, "HUB_CODEX_ENV_PASS", "") or "").split(",") if n.strip())
+    bad_names = [n for n in env_pass if not _ENV_NAME.fullmatch(n)]
+    if bad_names:
+        raise ConfigError(f"HUB_CODEX_ENV_PASS holds names that are not variable names: {bad_names}")
+    refused = [n for n in env_pass if refused_env_name(n)]
+    if refused:
+        raise ConfigError(
+            "HUB_CODEX_ENV_PASS may not pass the worker's own settings or secrets to the model CLI: "
+            f"{refused}"
+        )
+
     return Settings(
         private_dir=private_dir,
         codex_bin=_get(env, "HUB_CODEX_BIN", default_codex_bin()) or default_codex_bin(),
@@ -182,6 +214,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         codex_max_attempts=_int(env, "HUB_CODEX_MAX_ATTEMPTS", 2, 1, 5),
         codex_backoff_s=_backoff(env, "HUB_CODEX_BACKOFF_S", "10,30"),
         codex_version_pin=_get(env, "HUB_CODEX_VERSION_PIN", None),
+        codex_env_pass=env_pass,
         health_fresh_s=_float(env, "HUB_HEALTH_FRESH_S", 900.0, 60.0, 86400.0),
         prompt_version=_get(env, "HUB_PROMPT_VERSION", "v6") or "v6",
         batch_max_calls=_int(env, "HUB_BATCH_MAX_CALLS", 3, 1, 3),

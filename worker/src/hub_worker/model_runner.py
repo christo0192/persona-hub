@@ -21,6 +21,13 @@ learned that the CLI exits with code 1 and no message when the usage limit is re
 
 Timeouts kill the whole process tree (the CLI starts child processes).
 
+Isolation: the prompt holds transcripts, which are untrusted text, and the CLI is an agent. Its
+process gets only the environment variables of `config.CHILD_ENV_BASE` plus the names listed in
+HUB_CODEX_ENV_PASS (none of the worker's own settings or secrets can be listed), and it runs in a
+fresh empty temporary directory made for that one run and removed afterwards, never in the
+repository or the private directory. Running it as a separate OS user is a deployment step
+(README).
+
 Health check (design 7.9 with review note N2): a successful real job within the freshness
 window counts as a pass and spends nothing; otherwise, when the queue is idle, one tiny fixed
 probe runs; when the queue is busy and nothing has succeeded within the window, the check
@@ -33,15 +40,17 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 
-from hub_worker.config import Settings
+from hub_worker.config import CHILD_ENV_BASE, Settings, refused_env_name
 from hub_worker.logs import get_logger
 
 log = get_logger(__name__)
@@ -149,6 +158,24 @@ def classify_failure(messages: str) -> RunStatus | None:
     return None
 
 
+def child_env(parent: Mapping[str, str], extra_names: Iterable[str] = ()) -> dict[str, str]:
+    """The environment of the model CLI's process: only the allowed names that are set in the
+    parent. Names are compared without case (Windows ignores it). A refused name never passes,
+    even if it was listed (load_settings already refuses such a list)."""
+    allowed = {n.upper() for n in (*CHILD_ENV_BASE, *extra_names) if not refused_env_name(n)}
+    return {k: v for k, v in parent.items() if k.upper() in allowed and not refused_env_name(k)}
+
+
+@contextlib.contextmanager
+def scratch_dir() -> Iterator[str]:
+    """A fresh empty directory for one run of the CLI, removed afterwards."""
+    path = tempfile.mkdtemp(prefix="hub-model-")
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def _kill_tree(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
@@ -219,7 +246,10 @@ class CodexRunner:
             "-",
         ]
 
-    def _spawn(self, args: list[str]) -> subprocess.Popen[str]:
+    def env(self) -> dict[str, str]:
+        return child_env(os.environ, self.settings.codex_env_pass)
+
+    def _spawn(self, args: list[str], cwd: str) -> subprocess.Popen[str]:
         kwargs: dict[str, object] = {}
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -233,15 +263,21 @@ class CodexRunner:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=self.env(),
+            cwd=cwd,
             **kwargs,  # type: ignore[call-overload]
         )
 
     def _once(self, prompt: str) -> _Attempt:
+        with scratch_dir() as cwd:
+            return self._once_in(prompt, cwd)
+
+    def _once_in(self, prompt: str, cwd: str) -> _Attempt:
         with self._procs_lock:
             if self._aborted:
                 return _Attempt(RunStatus.FAILED, None, {}, "stopping")
             try:
-                proc = self._spawn(self.command())
+                proc = self._spawn(self.command(), cwd)
             except OSError:
                 return _Attempt(RunStatus.UNAVAILABLE, None, {}, "cli_not_started")
             self._procs.add(proc)
@@ -312,15 +348,18 @@ class CodexRunner:
     def version(self) -> str | None:
         """The CLI's version line, or None. Spends no tokens."""
         try:
-            r = subprocess.run(
-                [*self.settings.codex_command, "--version"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                check=False,
-            )
+            with scratch_dir() as cwd:
+                r = subprocess.run(
+                    [*self.settings.codex_command, "--version"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                    check=False,
+                    env=self.env(),
+                    cwd=cwd,
+                )
         except (OSError, subprocess.SubprocessError):
             return None
         first = (r.stdout or "").strip().splitlines()

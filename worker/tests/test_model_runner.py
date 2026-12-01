@@ -12,11 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from hub_worker.config import Settings
+from hub_worker.config import CHILD_ENV_BASE, Settings
 from hub_worker.model_runner import (
     HEALTH_PROMPT,
     CodexRunner,
     RunStatus,
+    child_env,
     classify_failure,
     parse_events,
 )
@@ -265,3 +266,92 @@ class TestHealthCheck:
 
 def test_fake_cli_runs_with_this_interpreter() -> None:
     assert Path(sys.executable).exists()
+
+
+# ------------------------------------------------------------------ isolation of the CLI's process
+REPO = Path(__file__).resolve().parents[2]
+CHILD_ENV = set(CHILD_ENV_BASE)
+FAKE_NAMES = {"FAKE_CODEX_MODE", "FAKE_CODEX_STATE", "FAKE_CODEX_LOG", "FAKE_CODEX_REPLY",
+              "FAKE_CODEX_PIDFILE"}  # fmt: skip
+SECRET_NAMES = ("HUB_DATABASE_URL", "HUB_LOG_SALT", "PGPASSWORD", "GOOGLE_APPLICATION_CREDENTIALS")
+
+
+def _forbidden(names: list[str]) -> list[str]:
+    return [n for n in names if n.upper().startswith(("HUB_", "PG", "GOOGLE_"))]
+
+
+@pytest.fixture
+def parent_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The worker's own settings and secrets, set in the parent as they would be in production."""
+    for name in SECRET_NAMES:
+        monkeypatch.setenv(name, "invented-value-that-must-not-leak")
+    monkeypatch.setenv("SOME_UNRELATED_VARIABLE", "x")
+
+
+def test_the_cli_gets_only_allowed_variables_and_an_empty_directory(
+    fake_settings: Callable[..., Settings], fake_env: Callable[..., Path], parent_secrets: None
+) -> None:
+    fake_env("env")
+    r = runner(fake_settings()).run("p")
+    assert r.status is RunStatus.OK
+    report = json.loads(r.text or "")
+    names = report["env"]
+    assert _forbidden(names) == []
+    assert "SOME_UNRELATED_VARIABLE" not in names
+    assert {n.upper() for n in names} >= {"PATH", "FAKE_CODEX_MODE"}
+    assert all(n.upper() in {*CHILD_ENV, *FAKE_NAMES} for n in names), names
+    cwd = Path(report["cwd"])
+    assert report["cwd_entries"] == []  # a fresh, empty directory
+    assert not cwd.resolve().is_relative_to(REPO)  # never the repository (or the private folder in it)
+    assert cwd.name.startswith("hub-model-")
+    assert not cwd.exists()  # removed after the run
+
+
+def test_each_run_gets_its_own_directory(
+    fake_settings: Callable[..., Settings], fake_env: Callable[..., Path]
+) -> None:
+    fake_env("env")
+    r = runner(fake_settings())
+    first, second = (json.loads(r.run("p").text or "")["cwd"] for _ in range(2))
+    assert first != second
+
+
+def test_the_version_call_is_isolated_too(
+    fake_settings: Callable[..., Settings], fake_env: Callable[..., Path], parent_secrets: None
+) -> None:
+    fake_env("env")
+    line = runner(fake_settings()).version()
+    assert line is not None
+    report = json.loads(line.split(" ", 2)[2])
+    assert _forbidden(report["env"]) == [] and "SOME_UNRELATED_VARIABLE" not in report["env"]
+    assert not Path(report["cwd"]).exists() and not Path(report["cwd"]).resolve().is_relative_to(REPO)
+
+
+def test_child_env_never_passes_a_refused_name() -> None:
+    parent = {"PATH": "p", "HUB_X": "s", "PGHOST": "s", "GOOGLE_X": "s", "MY_PASSWORD": "s", "Path": "q",
+              "CODEX_HOME": "h", "OTHER": "o"}  # fmt: skip
+    got = child_env(parent, ["HUB_X", "PGHOST", "MY_PASSWORD", "OTHER"])
+    assert got == {"PATH": "p", "Path": "q", "CODEX_HOME": "h", "OTHER": "o"}
+
+
+@pytest.mark.parametrize(
+    "names",
+    ["HUB_DATABASE_URL", "hub_log_salt", "PGPASSWORD", "GOOGLE_APPLICATION_CREDENTIALS", "MY_SECRET",
+     "DB_PASSWORD", "SUPABASE_KEY", "OK_NAME,HUB_X", "bad name", "1ABC"],
+)  # fmt: skip
+def test_a_pass_list_with_our_settings_or_secrets_is_refused(names: str) -> None:
+    from hub_worker.config import ConfigError, load_settings
+
+    with pytest.raises(ConfigError, match="HUB_CODEX_ENV_PASS"):
+        load_settings({"HUB_CODEX_ENV_PASS": names})
+
+
+def test_an_ordinary_pass_list_is_accepted() -> None:
+    from hub_worker.config import load_settings
+
+    assert load_settings({"HUB_CODEX_ENV_PASS": "HTTPS_PROXY, SSL_CERT_FILE"}).codex_env_pass == (
+        "HTTPS_PROXY",
+        "SSL_CERT_FILE",
+    )
+    assert load_settings({}).codex_env_pass == ()
+

@@ -168,6 +168,7 @@ begin
         select l.owner_name_raw, count(*) as n
         from private.lead l
         where l.owner_person_id is null
+          and l.removed_at is null  -- a removed lead is out of the app (private.in_scope)
         group by l.owner_name_raw
         order by count(*) desc, l.owner_name_raw
         limit 500
@@ -180,6 +181,7 @@ begin
         from private.lead l
         join private.person p on p.person_id = l.owner_person_id
         where l.manager_person_id is null
+          and l.removed_at is null
         group by p.person_id, p.name, p.email
         order by count(*) desc, p.name
         limit 500

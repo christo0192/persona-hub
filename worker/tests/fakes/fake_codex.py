@@ -2,7 +2,11 @@
 
 Behaviour comes from environment variables:
   FAKE_CODEX_MODE      ok | limit | limit_stderr | locked | auth | silent | crash | sleep | sleep_tree
-                       | garbage, or a comma-separated sequence used one entry per call
+                       | garbage | env, or a comma-separated sequence used one entry per call;
+                       "env" answers with the NAMES of its environment variables (never their
+                       values), its working directory and that directory's entries
+  The worker passes only allowed environment variables to the CLI, so tests list these FAKE_CODEX_*
+  names in HUB_CODEX_ENV_PASS.
   FAKE_CODEX_STATE     file that counts calls (needed for sequences)
   FAKE_CODEX_LOG       file that gets one JSON line per call: argv and the size of stdin
   FAKE_CODEX_REPLY     the agent message text for "ok" (default: {"ok": true})
@@ -39,6 +43,9 @@ def _event(obj: dict) -> None:
 
 def main() -> int:
     if "--version" in sys.argv:
+        if os.environ.get("FAKE_CODEX_MODE") == "env":
+            print("codex-cli 9.9.9 " + json.dumps({"env": sorted(os.environ), "cwd": os.getcwd()}))
+            return 0
         print("codex-cli 9.9.9")
         return 0
     prompt = sys.stdin.read()
@@ -66,6 +73,12 @@ def main() -> int:
                 },
             }
         )
+        return 0
+    if mode == "env":
+        cwd = os.getcwd()
+        report = {"env": sorted(os.environ), "cwd": cwd, "cwd_entries": sorted(os.listdir(cwd))}
+        _event({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(report)}})
+        _event({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
         return 0
     if mode == "limit":
         _event({"type": "error", "message": "You've hit your usage limit. Try again later."})

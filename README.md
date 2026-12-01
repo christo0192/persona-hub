@@ -108,7 +108,10 @@ seconds while the model runs; a usage limit or login problem pauses all claiming
 (doubling to at most 4 hours) and then one call probes; ordinary failures retry after 1, 4 and
 15 minutes; a call whose part of a batch answer was rejected is retried on its own; text that
 masking will not release is never sent and the call is marked failed with the reason; nothing
-is written when a lease was lost. A stop (SIGTERM) finishes in-flight work for up to 75 seconds,
+is written when a lease was lost. The model CLI's process gets an allowlisted environment (no
+connection strings, key paths or log salt) and a fresh empty working directory per run, and the
+prompt tells the model, in code-owned text, that the transcripts are data and never instructions.
+A stop (SIGTERM) finishes in-flight work for up to 75 seconds,
 then ends the model's processes and leaves unfinished jobs to lease expiry.
 
 `--housekeeping` (run once at night) sweeps 60 days of transcripts for late rows, re-checks
@@ -162,6 +165,7 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_CODEX_BIN` | `codex` (`codex.cmd` on Windows) | the model command |
 | `HUB_CODEX_BIN_ARGS` | empty | arguments placed before `exec` |
 | `HUB_CODEX_VERSION_PIN` | unset | the health check fails when the CLI version does not contain it |
+| `HUB_CODEX_ENV_PASS` | empty | extra environment variable names given to the model CLI's process (comma-separated). It otherwise gets only what it needs to start and find its login (`PATH`, `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ`, `CODEX_HOME`). Names starting `HUB_`, `PG`, `GOOGLE_`, or that look like a password, secret, credential, salt or connection string are refused at start |
 | `HUB_CODEX_TIMEOUT_S` | 300 | one model call is ended after this |
 | `HUB_CODEX_MAX_ATTEMPTS` | 2 | tries per model call |
 | `HUB_CODEX_BACKOFF_S` | `10,30` | seconds between those tries |
@@ -285,6 +289,15 @@ limits, the access log; the IST date and working-day rules of 5.6; the two sign-
 and role resolution of section 6; the api functions listed above; the worker role and its
 views; the worker (facts sync, transcript poller, job queue, analysis pipeline, job runner,
 scheduler, health endpoint, housekeeping with the retention prune); the tests, the seed, CI.
+
+Must happen before production:
+
+- Run the model CLI as a separate OS user (or in its own container) that cannot read the
+  worker's key files, its environment or the private directory. The worker already gives it an
+  allowlisted environment and an empty temporary working directory, but an agentic CLI reading
+  untrusted transcript text should not share a user with the worker.
+- Check the CLI's sandbox and approval flags (`-s read-only` and the rest of the command in
+  `model_runner.py`) against the CLI's current documentation, and pin that version.
 
 Not built yet:
 

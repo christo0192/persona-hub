@@ -19,6 +19,7 @@ from hub_worker.config import Settings, load_settings
 WORKER = Path(__file__).resolve().parents[1]
 EXAMPLE_DIR = WORKER / "private.example"
 FAKE_CODEX = Path(__file__).resolve().parent / "fakes" / "fake_codex.py"
+FAKE_ENV_PASS = "FAKE_CODEX_MODE,FAKE_CODEX_STATE,FAKE_CODEX_LOG,FAKE_CODEX_REPLY,FAKE_CODEX_PIDFILE"
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +50,8 @@ def fake_settings() -> Callable[..., Settings]:
             "HUB_CODEX_BIN_ARGS": shlex.join([str(FAKE_CODEX)]),
             "HUB_CODEX_TIMEOUT_S": "20",
             "HUB_CODEX_BACKOFF_S": "0",
+            # the CLI's process gets only allowed variables; the fake needs its own
+            "HUB_CODEX_ENV_PASS": FAKE_ENV_PASS,
         }
         env.update({k: str(v) for k, v in overrides.items()})
         return load_settings(env)
