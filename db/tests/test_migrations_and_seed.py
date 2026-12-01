@@ -1,0 +1,127 @@
+"""Migrations apply up, down and up again cleanly in a separate database; the synthetic
+seed fills a fresh database and the api works on it."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+import psycopg
+
+import pgtest
+from helpers import ROOT, Api, User, uid
+
+sys.path.insert(0, str(ROOT / "db" / "seed"))
+
+import seed  # noqa: E402
+
+
+def objects(url: str) -> dict:
+    with psycopg.connect(url) as conn:
+        return {
+            "schemas": sorted(r[0] for r in conn.execute(
+                "select nspname from pg_namespace where nspname in ('private', 'api', 'app')").fetchall()),
+            "owned": conn.execute(
+                "select count(*) from pg_class where relowner = (select oid from pg_roles where rolname = 'hub_api')"
+            ).fetchone()[0] if conn.execute("select 1 from pg_roles where rolname = 'hub_api'").fetchone() else 0,
+            "functions": conn.execute(
+                "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace "
+                "where n.nspname in ('private', 'api', 'app')").fetchone()[0],
+            "default_acl": conn.execute(
+                "select count(*) from pg_default_acl d join pg_roles r on r.oid = d.defaclrole "
+                "where r.rolname = 'hub_api'").fetchone()[0],
+        }
+
+
+def test_up_down_up(server):
+    name = f"hub_test_{os.getpid()}_updown"
+    url = pgtest.create_database(server, name)
+    try:
+        pgtest.bootstrap(url)
+        pgtest.migrate_up(url)
+        first = objects(url)
+        assert first["schemas"] == ["api", "app", "private"]
+        assert first["functions"] > 30
+
+        pgtest.migrate_down(url)
+        down = objects(url)
+        assert down["schemas"] == []
+        assert down["owned"] == 0
+        assert down["functions"] == 0
+        assert down["default_acl"] == 0
+
+        pgtest.migrate_up(url)
+        assert objects(url) == first
+    finally:
+        pgtest.drop_database(server, name)
+
+
+def test_each_down_undoes_only_its_own_migration(server):
+    name = f"hub_test_{os.getpid()}_steps"
+    url = pgtest.create_database(server, name)
+    try:
+        pgtest.bootstrap(url)
+        ups = pgtest.migration_files()
+        downs = {p.name: p for p in pgtest.down_files()}
+        snapshots = [objects(url)]
+        for path in ups:
+            pgtest.apply_files(url, [path])
+            snapshots.append(objects(url))
+        # walk back one step at a time and compare with the state before that migration
+        for i in range(len(ups) - 1, -1, -1):
+            pgtest.apply_files(url, [downs[ups[i].name]])
+            now = objects(url)
+            before = snapshots[i]
+            assert now["schemas"] == before["schemas"], ups[i].name
+            assert now["functions"] == before["functions"], ups[i].name
+            assert now["owned"] == before["owned"], ups[i].name
+    finally:
+        pgtest.drop_database(server, name)
+
+
+def test_seed_fills_a_fresh_database(server):
+    name = f"hub_test_{os.getpid()}_seed"
+    url = pgtest.fresh_hub_database(name, server)
+    try:
+        counts = seed.main(["--database-url", url, "--leads", "300", "--set-domain"])
+        assert counts["leads"] == 300
+        assert counts["calls"] > 300
+        # running again replaces the synthetic rows instead of adding to them
+        again = seed.main(["--database-url", url, "--leads", "300"])
+        assert again == counts
+
+        with psycopg.connect(url, autocommit=True) as conn:
+            assert conn.execute("select count(*) from private.lead").fetchone()[0] == 300
+            assert conn.execute(
+                "select count(*) from private.lead where lead_id not like 'SYN-%'").fetchone()[0] == 0
+            leader = User("leader", "synthetic.leader001@example.test", uid("seed-leader"), "leadership")
+            advisor_email = "synthetic.advisor001@example.test"
+            advisor = User("advisor", advisor_email, uid("seed-advisor"), "pa")
+            for user in (leader, advisor):
+                conn.execute("insert into private.app_user (user_id, email) values (%s, %s)",
+                             [user.user_id, user.email])
+            assert Api(conn, leader).call("home_counts")["in_scope"] == 300
+            owned = conn.execute(
+                "select count(*) from private.lead l join private.person p on p.person_id = l.owner_person_id "
+                "where p.email = %s", [advisor_email]).fetchone()[0]
+            assert Api(conn, advisor).call("home_counts")["in_scope"] == owned
+            page = Api(conn, leader).call("list_leads", p_size=100)
+            assert len(page["rows"]) == 100 and page["total"] == 300
+    finally:
+        pgtest.drop_database(server, name)
+
+
+def test_seed_refuses_a_database_with_real_looking_leads(server):
+    name = f"hub_test_{os.getpid()}_guard"
+    url = pgtest.fresh_hub_database(name, server)
+    try:
+        with psycopg.connect(url, autocommit=True) as conn:
+            conn.execute("insert into private.lead (lead_id, status_bucket, stage) values ('REAL-1', 'dcd', 'new')")
+        try:
+            seed.main(["--database-url", url, "--leads", "10"])
+        except SystemExit as exc:
+            assert "refusing to seed" in str(exc)
+        else:
+            raise AssertionError("seed ran on a database with non-synthetic leads")
+    finally:
+        pgtest.drop_database(server, name)

@@ -1,0 +1,240 @@
+"""Typed settings read from the environment.
+
+Every setting has one environment variable. Invalid values fail at start-up with the variable
+named, never later in a job. Secrets for the database and BigQuery are added with the code that
+needs them.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import time
+from pathlib import Path
+
+WORKER_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_PRIVATE_DIR = WORKER_ROOT / "private"
+
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
+
+# The only environment variables the model CLI's process receives (besides the names an operator
+# adds with HUB_CODEX_ENV_PASS): what it needs to start and to find its own login. Transcripts
+# are untrusted text handed to an agentic CLI, so nothing of the worker's own (connection
+# strings, key paths, the log salt) may reach it.
+CHILD_ENV_BASE = (
+    "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "COMSPEC", "PATHEXT",
+    "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "TZ", "CODEX_HOME",
+)  # fmt: skip
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+# names that are, or may hold, the worker's own settings or secrets: never passed to the CLI
+_REFUSED_PREFIXES = ("HUB_", "PG", "GOOGLE_", "GCLOUD", "CLOUDSDK_", "SUPABASE", "DATABASE", "BIGQUERY")
+_REFUSED_PARTS = ("PASSWORD", "PASSWD", "SECRET", "CREDENTIAL", "SALT", "DSN", "CONNECTION")
+
+
+def refused_env_name(name: str) -> bool:
+    """True for a name that must never reach the model CLI's process."""
+    upper = name.upper()
+    return upper.startswith(_REFUSED_PREFIXES) or any(part in upper for part in _REFUSED_PARTS)
+
+
+class ConfigError(ValueError):
+    """A setting is missing or has an invalid value."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    # private content (prompt, taxonomy, rule tables, status map, masking word lists)
+    private_dir: Path
+    # model command line
+    codex_bin: str
+    codex_bin_args: tuple[str, ...]
+    model: str
+    effort: str
+    codex_timeout_s: float
+    codex_max_attempts: int
+    codex_backoff_s: tuple[float, ...]
+    codex_version_pin: str | None
+    # extra environment variable names passed to the model CLI (see CHILD_ENV_BASE)
+    codex_env_pass: tuple[str, ...]
+    # health check (design 7.9 and review note N2)
+    health_fresh_s: float
+    # extraction
+    prompt_version: str
+    batch_max_calls: int
+    # masking
+    mask_require_ner: bool
+    spacy_model: str
+    # to-do rules (design 5.6; owner decision O9 may change them)
+    promise_default_workdays: int
+    going_quiet_days: int
+    # logging
+    log_level: str
+    log_salt: str | None
+    # analysis pipeline (design 7.4, 7.11, 7.12)
+    min_transcript_chars: int
+    analysis_max_attempts: int
+    item_method: str
+    # process: working hours in IST (design 7.12), drain on stop, health endpoint
+    work_start: time
+    work_stop: time
+    drain_timeout_s: float
+    heartbeat_stale_s: float
+    health_host: str
+    health_port: int
+
+    @property
+    def codex_command(self) -> tuple[str, ...]:
+        """The executable and any leading arguments, before the `exec` arguments."""
+        return (self.codex_bin, *self.codex_bin_args)
+
+
+def _get(env: Mapping[str, str], name: str, default: str | None) -> str | None:
+    value = env.get(name)
+    if value is None or value.strip() == "":
+        return default
+    return value.strip()
+
+
+def _int(env: Mapping[str, str], name: str, default: int, lo: int, hi: int) -> int:
+    raw = _get(env, name, str(default))
+    try:
+        value = int(raw)  # type: ignore[arg-type]
+    except ValueError as e:
+        raise ConfigError(f"{name} must be an integer, got {raw!r}") from e
+    if not lo <= value <= hi:
+        raise ConfigError(f"{name} must be between {lo} and {hi}, got {value}")
+    return value
+
+
+def _float(env: Mapping[str, str], name: str, default: float, lo: float, hi: float) -> float:
+    raw = _get(env, name, str(default))
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except ValueError as e:
+        raise ConfigError(f"{name} must be a number, got {raw!r}") from e
+    if not lo <= value <= hi:
+        raise ConfigError(f"{name} must be between {lo} and {hi}, got {value}")
+    return value
+
+
+def _bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = _get(env, name, None)
+    if raw is None:
+        return default
+    low = raw.lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{name} must be true or false, got {raw!r}")
+
+
+def _backoff(env: Mapping[str, str], name: str, default: str) -> tuple[float, ...]:
+    raw = _get(env, name, default) or ""
+    try:
+        values = tuple(float(x) for x in raw.split(",") if x.strip())
+    except ValueError as e:
+        raise ConfigError(f"{name} must be comma-separated seconds, got {raw!r}") from e
+    if not values or any(v < 0 or v > 3600 for v in values):
+        raise ConfigError(f"{name} must hold one or more values from 0 to 3600 seconds, got {raw!r}")
+    return values
+
+
+def _clock_time(env: Mapping[str, str], name: str, default: str) -> time:
+    raw = _get(env, name, default) or default
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", raw)
+    if not m:
+        raise ConfigError(f"{name} must be a time of day as HH:MM, got {raw!r}")
+    return time(int(m.group(1)), int(m.group(2)))
+
+
+def default_codex_bin() -> str:
+    return "codex.cmd" if os.name == "nt" else "codex"
+
+
+def load_settings(env: Mapping[str, str] | None = None) -> Settings:
+    """Read settings from `env` (default: the process environment)."""
+    env = os.environ if env is None else env
+
+    private_raw = _get(env, "HUB_PRIVATE_DIR", None)
+    private_dir = Path(private_raw).expanduser().resolve() if private_raw else DEFAULT_PRIVATE_DIR
+
+    effort = (_get(env, "HUB_MODEL_EFFORT", "low") or "").lower()
+    if effort not in EFFORTS:
+        raise ConfigError(f"HUB_MODEL_EFFORT must be one of {', '.join(EFFORTS)}, got {effort!r}")
+
+    model = _get(env, "HUB_MODEL", "gpt-5.6-luna") or ""
+    if not model or any(c.isspace() for c in model):
+        raise ConfigError(f"HUB_MODEL must be a single model name, got {model!r}")
+
+    log_level = (_get(env, "HUB_LOG_LEVEL", "INFO") or "").upper()
+    if log_level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
+        raise ConfigError(f"HUB_LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR, got {log_level!r}")
+
+    item_method = _get(env, "HUB_ITEM_METHOD", "v6_call_low_luna") or ""
+    if not re.fullmatch(r"[a-z0-9_]{1,64}", item_method):
+        raise ConfigError(f"HUB_ITEM_METHOD must be 1 to 64 of a-z, 0-9 and _, got {item_method!r}")
+
+    work_start = _clock_time(env, "HUB_WORK_START", "08:00")
+    work_stop = _clock_time(env, "HUB_WORK_STOP", "22:00")
+    if not work_start < work_stop:
+        raise ConfigError(f"HUB_WORK_STOP must be after HUB_WORK_START, got {work_start} and {work_stop}")
+
+    health_host = _get(env, "HUB_HEALTH_HOST", "127.0.0.1") or "127.0.0.1"
+    if any(c.isspace() for c in health_host):
+        raise ConfigError(f"HUB_HEALTH_HOST must be one address, got {health_host!r}")
+
+    try:
+        bin_args = tuple(shlex.split(_get(env, "HUB_CODEX_BIN_ARGS", "") or "", posix=True))
+    except ValueError as e:
+        raise ConfigError(f"HUB_CODEX_BIN_ARGS could not be split: {e}") from e
+
+    env_pass = tuple(n.strip() for n in (_get(env, "HUB_CODEX_ENV_PASS", "") or "").split(",") if n.strip())
+    bad_names = [n for n in env_pass if not _ENV_NAME.fullmatch(n)]
+    if bad_names:
+        raise ConfigError(f"HUB_CODEX_ENV_PASS holds names that are not variable names: {bad_names}")
+    refused = [n for n in env_pass if refused_env_name(n)]
+    if refused:
+        raise ConfigError(
+            "HUB_CODEX_ENV_PASS may not pass the worker's own settings or secrets to the model CLI: "
+            f"{refused}"
+        )
+
+    return Settings(
+        private_dir=private_dir,
+        codex_bin=_get(env, "HUB_CODEX_BIN", default_codex_bin()) or default_codex_bin(),
+        codex_bin_args=bin_args,
+        model=model,
+        effort=effort,
+        # design 4.7: a single model call is cancelled after 5 minutes
+        codex_timeout_s=_float(env, "HUB_CODEX_TIMEOUT_S", 300.0, 1.0, 3600.0),
+        codex_max_attempts=_int(env, "HUB_CODEX_MAX_ATTEMPTS", 2, 1, 5),
+        codex_backoff_s=_backoff(env, "HUB_CODEX_BACKOFF_S", "10,30"),
+        codex_version_pin=_get(env, "HUB_CODEX_VERSION_PIN", None),
+        codex_env_pass=env_pass,
+        health_fresh_s=_float(env, "HUB_HEALTH_FRESH_S", 900.0, 60.0, 86400.0),
+        prompt_version=_get(env, "HUB_PROMPT_VERSION", "v6") or "v6",
+        batch_max_calls=_int(env, "HUB_BATCH_MAX_CALLS", 3, 1, 3),
+        mask_require_ner=_bool(env, "HUB_MASK_REQUIRE_NER", True),
+        spacy_model=_get(env, "HUB_SPACY_MODEL", "en_core_web_sm") or "en_core_web_sm",
+        promise_default_workdays=_int(env, "HUB_PROMISE_DEFAULT_WORKDAYS", 2, 0, 30),
+        going_quiet_days=_int(env, "HUB_GOING_QUIET_DAYS", 3, 1, 60),
+        log_level=log_level,
+        log_salt=_get(env, "HUB_LOG_SALT", None),
+        # design 7.4: a call is read when its transcript holds at least 300 characters
+        min_transcript_chars=_int(env, "HUB_MIN_TRANSCRIPT_CHARS", 300, 1, 100_000),
+        # design 7.12: after 3 attempts a job becomes failed
+        analysis_max_attempts=_int(env, "HUB_ANALYSIS_MAX_ATTEMPTS", 3, 1, 20),
+        item_method=item_method,
+        work_start=work_start,
+        work_stop=work_stop,
+        # design 7.12: fly sends SIGTERM with kill_timeout 90 s; in-flight work gets 75 s
+        drain_timeout_s=_float(env, "HUB_DRAIN_TIMEOUT_S", 75.0, 0.0, 600.0),
+        # design 7.12: /healthz fails when a loop's heartbeat is older than 2 minutes
+        heartbeat_stale_s=_float(env, "HUB_HEARTBEAT_STALE_S", 120.0, 5.0, 3600.0),
+        health_host=health_host,
+        health_port=_int(env, "HUB_HEALTH_PORT", 8080, 0, 65535),
+    )

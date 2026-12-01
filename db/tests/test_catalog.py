@@ -1,0 +1,252 @@
+"""Catalog checks: every api function obeys the rules of design 5.2, the private schema is
+closed to the API roles, and the exposed schemas are api and app only."""
+
+from __future__ import annotations
+
+import re
+import tomllib
+
+import pytest
+
+from helpers import ROOT
+
+EXPECTED_API = {
+    "list_leads", "search_leads", "home_counts", "open_lead", "lead_activity", "recent_calls",
+    "call_card", "mark_promise", "data_freshness",
+    "admin_list_leadership", "admin_add_leadership", "admin_remove_leadership",
+    "admin_set_user_disabled", "admin_unmatched_owners", "admin_add_owner_alias", "admin_set_work_day",
+}
+
+API_ROLES = ("anon", "authenticated", "service_role")
+
+
+def api_functions(su):
+    return su.execute(
+        """select p.oid, p.proname, p.oid::regprocedure::text, p.prosecdef, p.proconfig,
+                  pg_get_userbyid(p.proowner), p.prosrc, l.lanname, p.provolatile, p.proacl is null
+           from pg_proc p
+           join pg_namespace n on n.oid = p.pronamespace
+           join pg_language l on l.oid = p.prolang
+           where n.nspname = 'api'
+           order by p.proname"""
+    ).fetchall()
+
+
+def test_api_function_set_is_exactly_the_built_list(su):
+    assert {row[1] for row in api_functions(su)} == EXPECTED_API
+
+
+@pytest.mark.parametrize("name", sorted(EXPECTED_API))
+def test_api_function_rules(su, name):
+    rows = [r for r in api_functions(su) if r[1] == name]
+    assert len(rows) == 1, f"{name}: overloads are not allowed"
+    oid, _, signature, secdef, config, owner, src, lang, volatility, acl_is_null = rows[0]
+
+    assert secdef, f"{signature} must be security definer"
+    assert config == ['search_path=""'], f"{signature} must set search_path = '' (got {config})"
+    assert owner == "hub_api", f"{signature} must be owned by hub_api"
+    assert lang == "plpgsql"
+    assert volatility == "v", "api functions write the rate counter and the log, so they are volatile"
+
+    # Grants: no default ACL (null means execute for public), nothing for public or anon.
+    assert not acl_is_null, f"{signature} still has the default ACL (execute for public)"
+    public_exec = su.execute(
+        "select count(*) from aclexplode((select proacl from pg_proc where oid = %s)) a "
+        "where a.grantee = 0 and a.privilege_type = 'EXECUTE'",
+        [oid],
+    ).fetchone()[0]
+    assert public_exec == 0, f"{signature}: execute granted to public"
+    for role, expected in (("anon", False), ("service_role", False), ("authenticated", True)):
+        got = su.execute("select has_function_privilege(%s, %s, 'execute')", [role, oid]).fetchone()[0]
+        assert got is expected, f"{signature}: execute for {role} should be {expected}"
+
+    body = src.lower()
+    # No dynamic SQL.
+    assert not re.search(r"\bexecute\b", body), f"{signature} contains EXECUTE"
+    assert not re.search(r"\bformat\s*\(", body), f"{signature} contains format("
+    # First statement is the access check, second the rate limit; the declare section does no work.
+    match = re.match(r"\s*declare(?P<decl>.*?)\bbegin\b(?P<rest>.*)$", body, re.S)
+    assert match, f"{signature}: expected DECLARE ... BEGIN"
+    decl = match.group("decl")
+    assert "private." not in decl.replace("private.access_ctx", "").replace("private.lead%rowtype", "").replace(
+        "private.call%rowtype", ""
+    ), f"{signature}: the declare section must not read anything"
+    assert ":=" not in decl, f"{signature}: no initialisers in the declare section"
+    assert re.match(
+        r"\s*v\s*:=\s*private\.current_access\(\)\s*;\s*perform\s+private\.rate_check\(v,\s*'[a-z]+'\)\s*;",
+        match.group("rest"),
+    ), f"{signature}: must start with current_access() then rate_check()"
+
+
+LEAD_FUNCTIONS = {"list_leads", "search_leads", "home_counts", "open_lead", "lead_activity", "recent_calls",
+                  "call_card", "mark_promise"}
+
+
+@pytest.mark.parametrize("name", sorted(LEAD_FUNCTIONS))
+def test_lead_functions_filter_through_in_scope(su, name):
+    src = next(r[6] for r in api_functions(su) if r[1] == name).lower()
+    assert "private.in_scope(" in src
+
+
+def test_private_schema_is_closed(su):
+    for role in API_ROLES:
+        usage = su.execute("select has_schema_privilege(%s, 'private', 'usage')", [role]).fetchone()[0]
+        assert usage is False, f"{role} has usage on schema private"
+    assert su.execute("select has_schema_privilege('authenticated', 'api', 'usage')").fetchone()[0]
+    assert su.execute("select has_schema_privilege('authenticated', 'app', 'usage')").fetchone()[0]
+    assert not su.execute("select has_schema_privilege('anon', 'api', 'usage')").fetchone()[0]
+    assert not su.execute("select has_schema_privilege('anon', 'app', 'usage')").fetchone()[0]
+    for schema in ("private", "api", "app"):
+        owner = su.execute(
+            "select pg_get_userbyid(nspowner) from pg_namespace where nspname = %s", [schema]
+        ).fetchone()[0]
+        assert owner == "hub_api"
+
+
+def private_tables(su):
+    return [
+        r[0]
+        for r in su.execute(
+            "select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace "
+            "where n.nspname = 'private' and c.relkind in ('r', 'p') order by 1"
+        ).fetchall()
+    ]
+
+
+def test_every_private_table_has_rls_no_policies_no_grants(su):
+    tables = private_tables(su)
+    assert len(tables) >= 27
+    for table in tables:
+        rls, owner = su.execute(
+            "select c.relrowsecurity, pg_get_userbyid(c.relowner) from pg_class c "
+            "join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'private' and c.relname = %s",
+            [table],
+        ).fetchone()
+        assert rls, f"private.{table}: RLS not enabled"
+        assert owner == "hub_api", f"private.{table}: owner {owner}"
+        policies = su.execute(
+            "select count(*) from pg_policies where schemaname = 'private' and tablename = %s", [table]
+        ).fetchone()[0]
+        assert policies == 0, f"private.{table} has policies"
+        for role in API_ROLES:
+            for privilege in ("select", "insert", "update", "delete", "truncate", "references", "trigger"):
+                got = su.execute(
+                    "select has_table_privilege(%s, %s, %s)", [role, f"private.{table}", privilege]
+                ).fetchone()[0]
+                assert got is False, f"{role} has {privilege} on private.{table}"
+
+
+def test_hub_api_is_not_powerful(su):
+    row = su.execute(
+        "select rolsuper, rolcanlogin, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication "
+        "from pg_roles where rolname = 'hub_api'"
+    ).fetchone()
+    assert row == (False, False, False, False, False, False)
+
+
+def test_private_functions_are_not_executable_by_api_roles(su):
+    rows = su.execute(
+        """select p.oid, p.oid::regprocedure::text, pg_get_userbyid(p.proowner), p.prosecdef, p.proconfig
+           from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+           where n.nspname = 'private'"""
+    ).fetchall()
+    assert rows
+    hooks = {"private.hook_before_user_created(jsonb)", "private.hook_custom_access_token(jsonb)"}
+    for oid, signature, owner, secdef, config in rows:
+        assert owner == "hub_api", signature
+        if secdef:
+            assert config == ['search_path=""'], f"{signature}: definer without search_path"
+        for role in API_ROLES:
+            got = su.execute("select has_function_privilege(%s, %s, 'execute')", [role, oid]).fetchone()[0]
+            assert got is False, f"{role} can execute {signature}"
+        auth_admin = su.execute(
+            "select has_function_privilege('supabase_auth_admin', %s, 'execute')", [oid]
+        ).fetchone()[0]
+        assert auth_admin is (signature in hooks), signature
+
+
+def test_worker_schema_functions_are_narrow(su):
+    """The worker schema holds exactly one function: the retention prune. It runs as hub_api with
+    an empty search path, takes no arguments, and only hub_worker may execute it."""
+    rows = su.execute(
+        """select p.oid, p.oid::regprocedure::text, pg_get_userbyid(p.proowner), p.prosecdef, p.proconfig,
+                  p.pronargs, p.prosrc
+           from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+           where n.nspname = 'worker'"""
+    ).fetchall()
+    assert [r[1] for r in rows] == ["worker.prune_retention()"]
+    oid, signature, owner, secdef, config, nargs, src = rows[0]
+    assert owner == "hub_api" and secdef and config == ['search_path=""'] and nargs == 0
+    body = src.lower()
+    assert not re.search(r"\bexecute\b", body) and not re.search(r"\bformat\s*\(", body)
+    public = su.execute(
+        "select count(*) from aclexplode((select proacl from pg_proc where oid = %s)) a where a.grantee = 0", [oid]
+    ).fetchone()[0]
+    assert public == 0, f"{signature}: granted to public"
+    for role in API_ROLES:
+        assert not su.execute("select has_function_privilege(%s, %s, 'execute')", [role, oid]).fetchone()[0]
+    assert su.execute("select has_function_privilege('hub_worker', %s, 'execute')", [oid]).fetchone()[0]
+    for schema in ("api", "private", "app"):
+        granted = su.execute(
+            """select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+               where n.nspname = %s and has_function_privilege('hub_worker', p.oid, 'execute')""",
+            [schema],
+        ).fetchone()[0]
+        assert granted == 0, f"hub_worker can execute a function in schema {schema}"
+
+
+def test_app_reference_tables(su):
+    tables = [
+        r[0]
+        for r in su.execute(
+            "select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace "
+            "where n.nspname = 'app' and c.relkind = 'r' order by 1"
+        ).fetchall()
+    ]
+    assert set(tables) == {"persona", "persona_stat", "approach_stat", "program_fact", "playbook_snippet"}
+    for table in tables:
+        rls = su.execute(
+            "select relrowsecurity from pg_class where oid = %s::regclass", [f"app.{table}"]
+        ).fetchone()[0]
+        assert rls
+        policies = su.execute(
+            "select roles::text[], cmd, qual from pg_policies where schemaname = 'app' and tablename = %s", [table]
+        ).fetchall()
+        assert len(policies) == 1
+        roles, cmd, qual = policies[0]
+        assert roles == ["authenticated"] and cmd == "SELECT"
+        assert "can_read_reference" in qual
+        assert su.execute("select has_table_privilege('authenticated', %s, 'select')", [f"app.{table}"]).fetchone()[0]
+        for privilege in ("insert", "update", "delete", "truncate"):
+            assert not su.execute(
+                "select has_table_privilege('authenticated', %s, %s)", [f"app.{table}", privilege]
+            ).fetchone()[0]
+        for role in ("anon", "service_role"):
+            assert not su.execute(
+                "select has_table_privilege(%s, %s, 'select')", [role, f"app.{table}"]
+            ).fetchone()[0]
+
+
+def test_new_functions_start_without_execute(su):
+    """Default privileges: a function hub_api creates later starts with no grants at all."""
+    with su.transaction(force_rollback=True):
+        su.execute("set local role hub_api")
+        su.execute("create function api.tmp_probe() returns int language sql as 'select 1'")
+        su.execute("reset role")
+        for role in ("anon", "authenticated", "service_role"):
+            got = su.execute("select has_function_privilege(%s, 'api.tmp_probe()', 'execute')", [role]).fetchone()[0]
+            assert got is False, role
+
+
+def test_config_exposes_only_api_and_app():
+    config = tomllib.loads((ROOT / "supabase" / "config.toml").read_text(encoding="utf-8"))
+    assert config["api"]["schemas"] == ["api", "app"]
+    assert "public" not in config["api"].get("extra_search_path", [])
+
+
+def test_migration_files_named_for_the_cli():
+    names = sorted(p.name for p in (ROOT / "supabase" / "migrations").glob("*.sql"))
+    downs = sorted(p.name for p in (ROOT / "supabase" / "migrations_down").glob("*.sql"))
+    assert names and names == downs
+    for name in names:
+        assert re.match(r"^\d{14}_[a-z0-9_]+\.sql$", name), name

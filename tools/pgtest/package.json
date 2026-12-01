@@ -1,0 +1,12 @@
+{
+  "name": "persona-hub-pgtest",
+  "private": true,
+  "description": "Project-local Postgres 17 binaries for the database tests. Installed with npm ci; nothing is installed system-wide.",
+  "license": "UNLICENSED",
+  "optionalDependencies": {
+    "@embedded-postgres/windows-x64": "17.11.0-beta.19",
+    "@embedded-postgres/linux-x64": "17.11.0-beta.19",
+    "@embedded-postgres/darwin-arm64": "17.11.0-beta.19",
+    "@embedded-postgres/darwin-x64": "17.11.0-beta.19"
+  }
+}

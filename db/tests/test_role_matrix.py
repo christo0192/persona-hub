@@ -1,0 +1,103 @@
+"""Every api function against every kind of caller: pa, manager, leadership, admin,
+role none, inactive in HR, disabled by an admin, outside the domain, and anon."""
+
+from __future__ import annotations
+
+from datetime import date
+
+import pytest
+
+from helpers import ApiError, World
+
+LEAD_FUNCTIONS = ["list_leads", "search_leads", "home_counts", "open_lead", "lead_activity", "recent_calls",
+                  "call_card", "mark_promise", "data_freshness"]
+ALLOWLIST_FUNCTIONS = ["admin_list_leadership", "admin_add_leadership", "admin_remove_leadership"]
+ADMIN_ONLY = ["admin_set_user_disabled", "admin_unmatched_owners", "admin_add_owner_alias", "admin_set_work_day"]
+ALL_FUNCTIONS = LEAD_FUNCTIONS + ALLOWLIST_FUNCTIONS + ADMIN_ONLY
+
+ACTIVE = ["pa_a1", "mgr_a", "leader", "admin"]
+DENIED = ["pa_left", "pa_disabled", "nobody", "outsider"]
+
+
+def lead_for(world: World, key: str) -> str:
+    """An in-scope lead with calls and an open promise that the user owns or manages."""
+    candidates = sorted(world.scope.get(key, set()) & set(world.open_promise)) or sorted(world.open_promise)
+    return candidates[0]
+
+
+def args_for(world: World, fn: str, key: str) -> dict:
+    lead = lead_for(world, key if key in ACTIVE else "pa_a1")
+    return {
+        "list_leads": {"p_filters": {}},
+        "search_leads": {"p_q": "commonword"},
+        "home_counts": {},
+        "open_lead": {"p_lead_id": lead},
+        "lead_activity": {"p_lead_id": lead},
+        "recent_calls": {},
+        "call_card": {"p_call_id": world.calls[lead][0]},
+        "mark_promise": {"p_lead_id": lead, "p_promise_key": world.open_promise[lead], "p_mark": "sent"},
+        "data_freshness": {},
+        "admin_list_leadership": {},
+        "admin_add_leadership": {"p_email": "new.leader@example.test"},
+        "admin_remove_leadership": {"p_email": "leader@example.test"},
+        "admin_set_user_disabled": {"p_email": "pa.a2@example.test", "p_disabled": True},
+        "admin_unmatched_owners": {},
+        "admin_add_owner_alias": {"p_alias": "Unmatched Owner One", "p_person_id": world.person_ids["pa_a1"]},
+        "admin_set_work_day": {"p_day": date(2026, 12, 25), "p_is_working": False},
+    }[fn]
+
+
+def allowed(fn: str, role: str) -> bool:
+    if fn == "mark_promise":
+        return role in ("pa", "manager")  # owner or the owner's manager only
+    if fn in LEAD_FUNCTIONS:
+        return role in ("pa", "manager", "leadership", "admin")
+    if fn in ALLOWLIST_FUNCTIONS:
+        return role in ("leadership", "admin")
+    return role == "admin"
+
+
+@pytest.mark.parametrize("fn", ALL_FUNCTIONS)
+@pytest.mark.parametrize("key", ACTIVE + DENIED)
+def test_role_matrix(as_user, world, fn, key):
+    user = world.users[key]
+    api = as_user(key)
+    kwargs = args_for(world, fn, key)
+    if user.role != "denied" and allowed(fn, user.role):
+        result = api.call(fn, rollback=True, **kwargs)
+        assert result is not None
+    else:
+        with pytest.raises(ApiError) as info:
+            api.call(fn, rollback=True, **kwargs)
+        assert info.value.message == "not_authorised", info.value
+        assert info.value.sqlstate == "42501"
+
+
+@pytest.mark.parametrize("fn", ALL_FUNCTIONS)
+def test_anon_cannot_call_anything(as_user, world, fn):
+    api = as_user(None)
+    with pytest.raises(ApiError) as info:
+        api.call(fn, rollback=True, **args_for(world, fn, "pa_a1"))
+    assert info.value.sqlstate == "42501"
+    assert "permission denied" in info.value.message
+
+
+@pytest.mark.parametrize("fn", ALL_FUNCTIONS)
+def test_signed_in_token_for_unknown_user_is_refused(conn, world, fn):
+    from helpers import Api, User, uid
+
+    ghost = User(key="ghost", email="ghost@example.test", user_id=uid("ghost"), role="denied")
+    with pytest.raises(ApiError) as info:
+        Api(conn, ghost).call(fn, rollback=True, **args_for(world, fn, "pa_a1"))
+    assert info.value.message == "not_authorised"
+
+
+def test_missing_subject_claim_is_refused(as_user):
+    api = as_user("pa_a1", sub="")
+    with pytest.raises(ApiError) as info:
+        api.call("home_counts")
+    assert info.value.message == "not_authorised"
+    api = as_user("pa_a1", sub="not-a-uuid")
+    with pytest.raises(ApiError) as info:
+        api.call("home_counts")
+    assert info.value.message == "not_authorised"

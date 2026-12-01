@@ -1,0 +1,5 @@
+{
+  "format": "mask_words/1",
+  "_note": "Invented words for tests. The real list lives in worker/private/mask_words.json.",
+  "keep": ["speaker", "prospect", "sales rep", "sales", "rep", "acme academy", "acme", "brightpath", "python", "kotlin", "cloudy"]
+}

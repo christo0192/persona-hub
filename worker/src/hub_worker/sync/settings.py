@@ -1,0 +1,61 @@
+"""Settings for the transcript poller and the facts sync, read like `hub_worker.config`."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import timedelta
+
+from hub_worker.config import _float, _int
+
+
+@dataclass(frozen=True)
+class PollerSettings:
+    # design 7.3 (B1): poll partitions from 48 hours ago, no upper bound; sweep 60 days
+    window: timedelta = timedelta(hours=48)
+    sweep_window: timedelta = timedelta(days=60)
+    # design 7.3 (B2a): processing_timestamp > watermark - 30 minutes
+    overlap: timedelta = timedelta(minutes=30)
+    # design 7.3 (B2b): close unknown leads after 48 hours, unqualified leads after 60 days
+    pending_close_after: timedelta = timedelta(hours=48)
+    waiting_close_after: timedelta = timedelta(days=60)
+    # design 7.4: a lead qualifies at its first call over 5 minutes
+    qualify_ms: int = 300_000
+
+
+@dataclass(frozen=True)
+class FactsSettings:
+    # design 4.2: calls and activity are read from the watermark minus 2 days
+    overlap: timedelta = timedelta(days=2)
+    # design 4.7: write in batches of 1,000 rows
+    batch_size: int = 1000
+    # design 4.5: a lead missing from 3 consecutive runs is removed (soft delete)
+    missing_runs_to_remove: int = 3
+    # guard: a full-read source that returns fewer than this share of last run's rows fails the run
+    shrink_guard_ratio: float = 0.8
+    # the guard applies once the last good run had at least this many rows
+    shrink_guard_min_rows: int = 20
+
+
+def load_poller_settings(env: Mapping[str, str] | None = None) -> PollerSettings:
+    env = os.environ if env is None else env
+    return PollerSettings(
+        window=timedelta(hours=_int(env, "HUB_POLL_WINDOW_H", 48, 1, 24 * 30)),
+        sweep_window=timedelta(days=_int(env, "HUB_SWEEP_DAYS", 60, 1, 400)),
+        overlap=timedelta(minutes=_int(env, "HUB_POLL_OVERLAP_MIN", 30, 0, 24 * 60)),
+        pending_close_after=timedelta(hours=_int(env, "HUB_PENDING_CLOSE_H", 48, 1, 24 * 30)),
+        waiting_close_after=timedelta(days=_int(env, "HUB_WAITING_CLOSE_D", 60, 1, 400)),
+        qualify_ms=_int(env, "HUB_QUALIFY_MS", 300_000, 1, 3_600_000),
+    )
+
+
+def load_facts_settings(env: Mapping[str, str] | None = None) -> FactsSettings:
+    env = os.environ if env is None else env
+    return FactsSettings(
+        overlap=timedelta(days=_int(env, "HUB_FACTS_OVERLAP_D", 2, 0, 60)),
+        batch_size=_int(env, "HUB_FACTS_BATCH", 1000, 1, 50_000),
+        missing_runs_to_remove=_int(env, "HUB_FACTS_MISSING_RUNS", 3, 1, 100),
+        shrink_guard_ratio=_float(env, "HUB_FACTS_SHRINK_RATIO", 0.8, 0.0, 1.0),
+        shrink_guard_min_rows=_int(env, "HUB_FACTS_SHRINK_MIN_ROWS", 20, 0, 10_000_000),
+    )

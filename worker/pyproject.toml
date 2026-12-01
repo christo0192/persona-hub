@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hub-worker"
+version = "0.1.0"
+description = "Persona Hub worker: facts sync and per-call transcript analysis"
+requires-python = ">=3.12"
+dependencies = ["psycopg[binary]>=3.2,<4"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+# The real BigQuery transcript source. Imported lazily, so tests and CI never need it.
+bigquery = ["google-cloud-bigquery>=3.20"]
+# Name detection in masking. Optional: the regex layer works without it, and the
+# worker refuses to send text to the model without it unless told otherwise.
+ner = ["spacy>=3.7"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+extend-exclude = ["private", "private.example"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]

@@ -1,0 +1,55 @@
+# Supabase CLI project settings. Used by `supabase db push` and by a local stack;
+# the hosted project's API settings must match (Dashboard: API settings, exposed schemas).
+project_id = "persona-hub"
+
+[api]
+enabled = true
+port = 54321
+# Only the function door and the reference tables are reachable over HTTP.
+schemas = ["api", "app"]
+extra_search_path = ["extensions"]
+max_rows = 1000
+
+[db]
+port = 54322
+major_version = 17
+
+[db.migrations]
+enabled = true
+
+[db.seed]
+# The synthetic seed is a Python script (db/seed/seed.py), not seed.sql.
+enabled = false
+
+[auth]
+enabled = true
+site_url = "env(PERSONA_HUB_SITE_URL)"
+# New accounts are created only through Google sign-in; the before-user-created hook
+# refuses anyone outside the allowed domain.
+enable_signup = true
+enable_anonymous_sign_ins = false
+jwt_expiry = 3600
+
+[auth.email]
+enable_signup = false
+enable_confirmations = true
+# An email change must be confirmed from both addresses. (The token hook also keeps a
+# user id bound to its first email, so a change never picks up another person's role.)
+double_confirm_changes = true
+
+[auth.sms]
+enable_signup = false
+
+[auth.external.google]
+enabled = true
+client_id = "env(GOOGLE_OAUTH_CLIENT_ID)"
+secret = "env(GOOGLE_OAUTH_CLIENT_SECRET)"
+skip_nonce_check = false
+
+[auth.hook.before_user_created]
+enabled = true
+uri = "pg-functions://postgres/private/hook_before_user_created"
+
+[auth.hook.custom_access_token]
+enabled = true
+uri = "pg-functions://postgres/private/hook_custom_access_token"

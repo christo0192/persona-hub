@@ -1,0 +1,50 @@
+{
+  "format": "taxonomy/1",
+  "version": "example-taxonomy-1",
+  "_note": "Invented categories for tests. The real taxonomy lives in worker/private/taxonomy.json.",
+  "dimensions": {
+    "pain_points": {
+      "label": "Pain point",
+      "definition": "an ongoing problem in the person's career",
+      "categories": [
+        {"id": "PAIN_E01", "name": "Out of work", "definition": "has no job now", "includes": "lost a job", "excludes": "worried about losing one"},
+        {"id": "PAIN_E02", "name": "Pay stuck", "definition": "pay has not moved", "includes": "no raise", "excludes": "wants a new field"},
+        {"id": "PAIN_E03", "name": "No future in role", "definition": "role leads nowhere", "includes": "dead end", "excludes": "pay only"},
+        {"id": "PAIN_E09", "name": "Long commute", "definition": "travel is wearing them down", "includes": "commute", "excludes": "workload"}
+      ]
+    },
+    "motivations": {
+      "label": "Motivation",
+      "definition": "why now",
+      "categories": [
+        {"id": "MOT_E01", "name": "Just lost the job", "definition": "a recent job loss", "includes": "this month", "excludes": "long ago"},
+        {"id": "MOT_E02", "name": "Review went badly", "definition": "a poor review", "includes": "rating", "excludes": "no review"},
+        {"id": "MOT_E03", "name": "Saw a friend switch", "definition": "a peer moved", "includes": "friend", "excludes": "news"},
+        {"id": "MOT_E04", "name": "Team is shrinking", "definition": "the team is being cut", "includes": "cuts", "excludes": "own job lost"},
+        {"id": "MOT_E09", "name": "New city", "definition": "moving home", "includes": "relocation", "excludes": "travel"}
+      ]
+    },
+    "objections": {
+      "label": "Objection",
+      "definition": "a reason not to go ahead",
+      "categories": [
+        {"id": "OBJ_E01", "name": "Fee too high", "definition": "the fee feels too much", "includes": "costly", "excludes": "a question about the fee"},
+        {"id": "OBJ_E02", "name": "No time", "definition": "cannot fit the schedule", "includes": "weekends busy", "excludes": "fee"}
+      ]
+    },
+    "skill_gaps": {
+      "label": "Skill gap",
+      "definition": "what they cannot do yet",
+      "categories": [
+        {"id": "GAP_E01", "name": "Weak at puzzles", "definition": "struggles with problem solving", "includes": "puzzles", "excludes": "design"}
+      ]
+    },
+    "target_outcomes": {
+      "label": "Target outcome",
+      "definition": "where they want to end up",
+      "categories": [
+        {"id": "OUT_E01", "name": "Bigger company", "definition": "move to a larger firm", "includes": "large firm", "excludes": "same firm"}
+      ]
+    }
+  }
+}

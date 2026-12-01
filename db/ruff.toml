@@ -1,0 +1,14 @@
+line-length = 120
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+ignore = [
+  "S101",  # assert is how pytest checks
+  "S608",  # SQL is built from fixed identifiers with psycopg.sql, never from input
+  "S603",  # subprocess calls use fixed argument lists
+  "S311",  # the seed uses a seeded random generator on purpose
+]
+
+[lint.isort]
+known-first-party = ["helpers", "pgtest", "seed"]

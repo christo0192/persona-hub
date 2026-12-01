@@ -1,0 +1,510 @@
+"""Strict validation of the model's answer for a prompt of 1 to 3 calls (design 7.6, 7.8).
+
+Two levels:
+1. Shape. The answer must be one JSON object `{"calls": [...]}` and every call section must match
+   the v6 schema exactly (no missing or extra fields, right types and ranges). A call whose
+   section fails, is missing, or appears twice is rejected whole and can be retried alone.
+   Sections with keys the prompt did not use are ignored and counted.
+2. Content, per call, all deterministic, against that call's own masked transcript only:
+   - every quote must be verbatim after normalisation; an item whose quote fails is dropped and
+     counted, so a quote attributed to the wrong call in a batch is caught;
+   - a category code that is not in the approved taxonomy for its list becomes "none" (counted);
+   - at most one primary per list: later flags are cleared (counted);
+   - a lead-confirmed summary needs both quotes verbatim and the lead's turn directly after the
+     advisor's, else it is dropped;
+   - the advisor's reply to an objection is cut from the transcript by code from the minutes the
+     model gives; the model never supplies that text;
+   - promise update keys must be keys the prompt passed; "delivered" and "replaced" need a
+     verbatim quote; anything else is dropped and the promise stays open;
+   - due and callback dates are resolved by code, and only from wording found in the call;
+   - quantities keep their value only when the quote is verbatim and the spoken figure (`raw`)
+     is inside the quote;
+   - the one-line summary is dropped if it holds a number, a month or weekday, an amount word or
+     a program name that the call does not contain.
+Item minutes are taken from the transcript line that holds the quote where there is one.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any
+
+from hub_worker.extraction.dates import resolve_due
+from hub_worker.extraction.prompt import CallInput, Prompt
+from hub_worker.extraction.schema import CALL_OUTPUT, CODED_LISTS, KIND_OF
+from hub_worker.extraction.schema_check import validate as schema_validate
+from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
+from hub_worker.extraction.transcript import Transcript, norm
+from hub_worker.persona import HINT_NONE, CallSignal, Item
+
+# "may" is left out: in a summary it is almost always the verb
+_MONTH_WORDS = frozenset(
+    [
+        "january",
+        "february",
+        "march",
+        "april",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+    ]
+)
+_DAY_WORDS = frozenset("monday tuesday wednesday thursday friday saturday sunday".split())  # noqa: SIM905
+_AMOUNT_WORDS = frozenset(("lakh", "lakhs", "crore", "crores", "lpa"))
+_CHECKED_WORDS = _MONTH_WORDS | _DAY_WORDS | _AMOUNT_WORDS
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+
+
+def parse_json_answer(text: str | None) -> Any | None:
+    """The JSON object in a model answer (pipeline 08 `extract_json`: tolerate a fence or prose
+    around one object; nothing else is repaired)."""
+    if not text:
+        return None
+    t = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    try:
+        return json.loads(t)
+    except ValueError:
+        pass
+    i, j = t.find("{"), t.rfind("}")
+    if 0 <= i < j:
+        try:
+            return json.loads(t[i : j + 1])
+        except ValueError:
+            return None
+    return None
+
+
+@dataclass(frozen=True)
+class ExtractedItem:
+    list_name: str
+    kind: str
+    what: str
+    quote: str
+    minute: float | None
+    category: str | None  # None for questions and for "none"
+    is_primary: bool
+    speaker: str | None  # lead | advisor | generic | unknown, or None when not on one line
+    source: str | None = None  # skill gaps
+    # the quote lies only in advisor turns: not the lead's words, so never scored for a persona
+    in_advisor_turn: bool = False
+    outcome: str | None = None  # objections
+    advisor_turn: str | None = None  # objections: cut from the transcript by code
+    advisor_turn_check: str | None = None
+    answered: bool | None = None  # questions
+
+
+@dataclass(frozen=True)
+class ConfirmedSummary:
+    kind: str  # pain | motivation
+    what: str
+    category: str | None
+    advisor_quote: str
+    lead_quote: str
+    minute: float | None
+
+
+@dataclass(frozen=True)
+class ExtractedPromise:
+    made_by: str
+    what: str
+    quote: str
+    minute: float | None
+    made_on: date
+    due_on: date | None  # only when stated in the call; else the read-time default applies
+    due_source: str  # stated | default_2_working_days
+
+
+@dataclass(frozen=True)
+class PromiseUpdate:
+    key: str
+    status: str  # delivered | replaced | still_open
+    quote: str | None
+
+
+@dataclass(frozen=True)
+class NextStep:
+    what: str
+    quote: str
+    minute: float | None
+    callback_on: date | None
+
+
+@dataclass(frozen=True)
+class CallAnalysis:
+    call_id: str
+    call_key: str
+    summary: str | None
+    role_source: str
+    logistics_only: bool
+    persona_hint: str | None
+    items: tuple[ExtractedItem, ...]
+    confirmed: tuple[ConfirmedSummary, ...]
+    promises: tuple[ExtractedPromise, ...]
+    promise_updates: tuple[PromiseUpdate, ...]
+    next_step: NextStep | None
+    ctc: Mapping[str, Any]
+    price: Mapping[str, Any]
+    checks: Mapping[str, int] = field(default_factory=dict)
+
+    @property
+    def quote_pass_rate(self) -> float | None:
+        checked = self.checks.get("quotes_checked", 0)
+        return None if not checked else self.checks.get("quotes_passed", 0) / checked
+
+    def persona_items(self, lead_id: str, started_at: datetime) -> list[Item]:
+        out = [
+            Item(
+                lead_id,
+                self.call_id,
+                started_at,
+                x.kind,
+                x.category,
+                x.is_primary,
+                "advisor_turn" if x.in_advisor_turn else "stated",
+            )
+            for x in self.items
+        ]
+        out += [
+            Item(lead_id, self.call_id, started_at, c.kind, c.category, False, "confirmed_summary")
+            for c in self.confirmed
+        ]
+        return out
+
+    def call_signal(self, started_at: datetime) -> CallSignal:
+        return CallSignal(self.call_id, started_at, self.logistics_only, self.persona_hint)
+
+
+@dataclass(frozen=True)
+class CallRejected:
+    call_id: str
+    call_key: str
+    errors: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class BatchResult:
+    results: Mapping[str, CallAnalysis | CallRejected]  # by call id
+    unexpected_sections: int = 0
+    answer_error: str | None = None
+
+    @property
+    def rejected(self) -> list[str]:
+        return [cid for cid, r in self.results.items() if isinstance(r, CallRejected)]
+
+
+class _Checker:
+    def __init__(self, call: CallInput, transcript: Transcript) -> None:
+        self.call = call
+        self.t = transcript
+        self.counts: Counter[str] = Counter()
+
+    def quote_ok(self, quote: str | None) -> bool:
+        self.counts["quotes_checked"] += 1
+        ok = self.t.contains(quote)
+        self.counts["quotes_passed"] += ok
+        return ok
+
+    def minute(self, quote: str, fallback: float | None) -> float | None:
+        found = self.t.minute_of(quote)
+        return found if found is not None else fallback
+
+    def in_call(self, text: str | None) -> bool:
+        return bool(norm(text)) and norm(text) in self.t.norm_text
+
+
+def _category(value: str, dimension: str, taxonomy: Taxonomy, chk: _Checker) -> str | None:
+    if value == "none":
+        return None
+    if value in taxonomy.codes(dimension):
+        return value
+    chk.counts["unknown_category"] += 1
+    return None
+
+
+def _items(section: dict[str, Any], taxonomy: Taxonomy, chk: _Checker) -> list[ExtractedItem]:
+    out: list[ExtractedItem] = []
+    for list_name, kind in KIND_OF.items():
+        kept: list[ExtractedItem] = []
+        has_primary = False
+        for x in section[list_name]:
+            if not chk.quote_ok(x["quote"]):
+                chk.counts[f"dropped_quote_{list_name}"] += 1
+                continue
+            minute = chk.minute(x["quote"], x["minute"])
+            category = (
+                _category(x["category"], CODED_LISTS[list_name], taxonomy, chk)
+                if list_name in CODED_LISTS
+                else None
+            )
+            primary = bool(x.get("is_primary"))
+            if primary and has_primary:
+                chk.counts["extra_primary"] += 1
+                primary = False
+            has_primary = has_primary or primary
+            advisor_turn = check = None
+            if list_name == "objections":
+                advisor_turn, check = chk.t.cut_reply(x["reply_start_minute"], x["reply_end_minute"], minute)
+                chk.counts[f"reply_{check}"] += 1
+            kept.append(
+                ExtractedItem(
+                    list_name=list_name,
+                    kind=kind,
+                    what=x["what"],
+                    quote=x["quote"],
+                    minute=minute,
+                    category=category,
+                    is_primary=primary,
+                    speaker=chk.t.speaker_of(x["quote"]),
+                    in_advisor_turn=chk.t.only_in_advisor_turns(x["quote"]),
+                    source=x.get("source"),
+                    outcome=x.get("outcome"),
+                    advisor_turn=advisor_turn,
+                    advisor_turn_check=check,
+                    answered=x.get("answered"),
+                )
+            )
+        out.extend(kept)
+    return out
+
+
+def _confirmed(section: dict[str, Any], taxonomy: Taxonomy, chk: _Checker) -> list[ConfirmedSummary]:
+    out = []
+    for x in section["confirmed_summaries"]:
+        both = chk.quote_ok(x["advisor_quote"]) & chk.quote_ok(x["lead_quote"])
+        if not both or not chk.t.confirmed_pair(x["advisor_quote"], x["lead_quote"]):
+            chk.counts["confirmed_dropped"] += 1
+            continue
+        dim = "pain_points" if x["kind"] == "pain_point" else "motivations"
+        out.append(
+            ConfirmedSummary(
+                kind="pain" if x["kind"] == "pain_point" else "motivation",
+                what=x["what"],
+                category=_category(x["category"], dim, taxonomy, chk),
+                advisor_quote=x["advisor_quote"],
+                lead_quote=x["lead_quote"],
+                minute=chk.minute(x["advisor_quote"], x["advisor_minute"]),
+            )
+        )
+    return out
+
+
+def _promises(section: dict[str, Any], chk: _Checker) -> list[ExtractedPromise]:
+    out = []
+    made_on = chk.call.call_date
+    for x in section["promises"]:
+        if not chk.quote_ok(x["quote"]):
+            chk.counts["promise_dropped"] += 1
+            continue
+        due_on = None
+        if x["due_text"]:
+            if chk.in_call(x["due_text"]):
+                due_on = resolve_due(x["due_text"], made_on)
+                if due_on is None:
+                    chk.counts["due_text_unresolved"] += 1
+            else:
+                chk.counts["due_text_not_in_call"] += 1
+        out.append(
+            ExtractedPromise(
+                made_by=x["made_by"],
+                what=x["what"],
+                quote=x["quote"],
+                minute=chk.minute(x["quote"], x["minute"]),
+                made_on=made_on,
+                due_on=due_on,
+                due_source="stated" if due_on else "default_2_working_days",
+            )
+        )
+    return out
+
+
+def _updates(section: dict[str, Any], chk: _Checker) -> list[PromiseUpdate]:
+    allowed = {p.key for p in chk.call.context.open_promises}
+    out: list[PromiseUpdate] = []
+    seen: set[str] = set()
+    for x in section["promise_updates"]:
+        key, status, quote = x["key"], x["status"], x["quote"]
+        if key not in allowed or key in seen:
+            chk.counts["update_dropped"] += 1
+            continue
+        if status in ("delivered", "replaced") and not chk.quote_ok(quote):
+            chk.counts["update_dropped"] += 1
+            continue
+        seen.add(key)
+        out.append(PromiseUpdate(key, status, quote if status != "still_open" else None))
+    return out
+
+
+def _next_step(section: dict[str, Any], chk: _Checker) -> NextStep | None:
+    x = section["next_step"]
+    if x is None:
+        return None
+    if not chk.quote_ok(x["quote"]):
+        chk.counts["next_step_dropped"] += 1
+        return None
+    callback = None
+    if x["callback_text"]:
+        if chk.in_call(x["callback_text"]):
+            callback = resolve_due(x["callback_text"], chk.call.call_date)
+        else:
+            chk.counts["callback_text_not_in_call"] += 1
+    return NextStep(x["what"], x["quote"], chk.minute(x["quote"], x["minute"]), callback)
+
+
+def _value(x: dict[str, Any] | None, chk: _Checker, lo: str, hi: str) -> dict[str, Any] | None:
+    if x is None:
+        return None
+    ok = chk.quote_ok(x["quote"]) and norm(x["raw"]) in norm(x["quote"])
+    if ok and x.get(lo) is not None and x.get(hi) is not None and x[lo] > x[hi]:
+        ok = False
+    if not ok:
+        chk.counts["value_dropped"] += 1
+        return None
+    return dict(x, minute=chk.minute(x["quote"], x["minute"]))
+
+
+def _price(section: dict[str, Any], chk: _Checker) -> dict[str, Any]:
+    p = section["price"]
+    discounts = []
+    for d in p["discounts"]:
+        if chk.quote_ok(d["quote"]):
+            discounts.append(dict(d, minute=chk.minute(d["quote"], d["minute"])))
+        else:
+            chk.counts["value_dropped"] += 1
+    asks = []
+    for a in p["discount_asks"]:
+        if chk.quote_ok(a["quote"]):
+            asks.append(dict(a, minute=chk.minute(a["quote"], a["minute"])))
+        else:
+            chk.counts["value_dropped"] += 1
+    return {
+        "quoted": _value(p["quoted"], chk, "range_min", "range_max"),
+        "monthly_emi": _value(p["monthly_emi"], chk, "range_min", "range_max"),
+        "discounts": discounts,
+        "discount_asks": asks,
+    }
+
+
+def summary_ok(summary: str, transcript: Transcript, program_names: Iterable[str]) -> bool:
+    """Numbers, dates, amount words and program names in the summary must be in the call. Only
+    what was said counts: speaker labels and timestamps are left out."""
+    hay = " ".join(u.norm_text for u in transcript.utterances)
+    said = set(_NUMBER.findall(hay))
+    said_plain = {n.replace(",", "") for n in said}
+    for num in _NUMBER.findall(summary):
+        if num not in said and num.replace(",", "") not in said_plain:
+            return False
+    words = set(re.findall(r"[a-z]+", summary.lower()))
+    hay_words = set(re.findall(r"[a-z]+", hay))
+    for w in words & _CHECKED_WORDS:
+        if w not in hay_words:
+            return False
+    low = norm(summary)
+    return all(not (norm(name) in low and norm(name) not in hay) for name in program_names)
+
+
+def _analyse(
+    section: dict[str, Any],
+    call: CallInput,
+    taxonomy: Taxonomy,
+    persona_codes: frozenset[str],
+    terms: SummaryTerms,
+) -> CallAnalysis:
+    chk = _Checker(call, Transcript.parse(call.transcript.text))
+    items = _items(section, taxonomy, chk)
+    confirmed = _confirmed(section, taxonomy, chk)
+    promises = _promises(section, chk)
+    updates = _updates(section, chk)
+    next_step = _next_step(section, chk)
+    ctc = {k: _value(section["ctc"][k], chk, "min", "max") for k in ("current", "expected")}
+    price = _price(section, chk)
+    summary: str | None = section["summary"]
+    if summary is not None and not summary_ok(summary, chk.t, terms.program_names):
+        chk.counts["summary_dropped"] += 1
+        summary = None
+    hint = section["persona_hint"]
+    if hint is not None and hint != HINT_NONE and hint not in persona_codes:
+        chk.counts["persona_hint_dropped"] += 1
+        hint = None
+    return CallAnalysis(
+        call_id=call.call_id,
+        call_key=section["call_key"],
+        summary=summary,
+        role_source=section["role_source"],
+        logistics_only=section["logistics_only"],
+        persona_hint=hint,
+        items=tuple(items),
+        confirmed=tuple(confirmed),
+        promises=tuple(promises),
+        promise_updates=tuple(updates),
+        next_step=next_step,
+        ctc=ctc,
+        price=price,
+        checks={k: v for k, v in sorted(chk.counts.items()) if v},
+    )
+
+
+def validate_answer(
+    answer: str | None,
+    prompt: Prompt,
+    taxonomy: Taxonomy,
+    persona_codes: Iterable[str],
+    terms: SummaryTerms,
+) -> BatchResult:
+    """Validate the model's answer to `prompt`; one result per call of the prompt."""
+    codes = frozenset(persona_codes)
+    obj = parse_json_answer(answer)
+
+    def reject_all(reason: str) -> BatchResult:
+        return BatchResult(
+            {c.call_id: CallRejected(c.call_id, k, (reason,)) for k, c in prompt.keys.items()},
+            answer_error=reason,
+        )
+
+    if not isinstance(obj, dict):
+        return reject_all("the answer is not one JSON object")
+    if set(obj) != {"calls"} or not isinstance(obj["calls"], list):
+        return reject_all("the answer must be an object with only a calls list")
+
+    by_key: dict[str, list[Any]] = {}
+    unexpected = 0
+    for section in obj["calls"]:
+        key = section.get("call_key") if isinstance(section, dict) else None
+        if key not in prompt.keys:
+            unexpected += 1
+            continue
+        by_key.setdefault(str(key), []).append(section)
+
+    results: dict[str, CallAnalysis | CallRejected] = {}
+    for key, call in prompt.keys.items():
+        sections = by_key.get(key, [])
+        if len(sections) != 1:
+            why = "no section for this call" if not sections else "more than one section for this call"
+            results[call.call_id] = CallRejected(call.call_id, key, (why,))
+            continue
+        errors = schema_validate(sections[0], CALL_OUTPUT)
+        if errors:
+            results[call.call_id] = CallRejected(call.call_id, key, tuple(errors[:20]))
+            continue
+        results[call.call_id] = _analyse(sections[0], call, taxonomy, codes, terms)
+    return BatchResult(results, unexpected_sections=unexpected)

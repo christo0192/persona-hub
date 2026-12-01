@@ -1,0 +1,322 @@
+"""Fill a Persona Hub database with invented data for the dev environment.
+
+Everything written here is synthetic: people are "Synthetic Advisor 014" and similar,
+emails use the reserved .test domain unless --domain says otherwise, lead ids start with
+SYN-, and every quote is an invented sentence that says it is synthetic.
+
+    python db/seed/seed.py --database-url postgresql://... [--leads 2000] [--seed 7]
+                           [--domain example.test] [--set-domain]
+
+Run it with a role that owns or is a member of hub_api (the migration role). It refuses
+to run when the database holds any lead that is not synthetic. Re-running replaces the
+previous synthetic rows.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import random
+import sys
+from datetime import datetime, timedelta, timezone
+
+import psycopg
+from psycopg import sql
+from psycopg.types.json import Jsonb
+
+IST = timezone(timedelta(hours=5, minutes=30))
+PREFIX = "SYN-"
+
+PODS = ["Pod Alpha", "Pod Bravo", "Pod Charlie", "Pod Delta", "Pod Echo", "Pod Foxtrot"]
+STATUSES = {
+    "dcd": [("Discovery call done", "followup")],
+    "fu": [("Follow up", "followup"), ("Follow up - callback", "followup")],
+    "int": [("Interested - ready to enrol", "rte"), ("Interested - enrol later", "later"),
+            ("Interested - follow up", "followup")],
+    "ni": [("Not interested - price", "lost"), ("Not interested - timing", "lost"),
+           ("Not interested - other", "lost")],
+    "other": [("New", "new"), ("Junk", "archived"), ("Old inactive", "archived")],
+}
+BUCKET_WEIGHTS = {"dcd": 20, "fu": 25, "int": 15, "ni": 20, "other": 20}
+DOMAINS = ["Synthetic domain: software", "Synthetic domain: data", "Synthetic domain: testing",
+           "Synthetic domain: operations", "Synthetic domain: support"]
+BANDS = ["0-2 years", "3-5 years", "6-9 years", "10+ years"]
+CITIES = ["Sample City North", "Sample City South", "Sample City East", "Sample City West", "Sample Town"]
+CHANNELS = ["Sample channel A", "Sample channel B", "Sample channel C"]
+COURSES = ["Sample course 1", "Sample course 2", "Sample course 3"]
+PERSONAS = [f"P{i:02d}" for i in range(1, 11)]
+GROUPS = ["PROV", "NCP", "LOG", "NMP"]
+PAINS = ["PAIN_C01", "PAIN_C02", "PAIN_C03", "PAIN_C04", "PAIN_C05"]
+MOTIVATIONS = ["MOT_C01", "MOT_C02", "MOT_C03"]
+OBJECTIONS = ["OBJ_C01", "OBJ_C02", "OBJ_C03", "OBJ_C04", "OBJ_C05"]
+APPROACHES = ["APP_C01", "APP_C02", "APP_C03"]
+QUOTES = {
+    "pain": [
+        "Synthetic quote: my current work feels repetitive and I want more depth.",
+        "Synthetic quote: I keep getting stuck at the same interview round.",
+        "Synthetic quote: my team changed and I am not sure where I fit now.",
+    ],
+    "motivation": [
+        "Synthetic quote: I would like a role with more structured learning.",
+        "Synthetic quote: I want to be ready for a bigger move next year.",
+    ],
+    "objection": [
+        "Synthetic quote: the fee feels high for me right now.",
+        "Synthetic quote: I am not sure I can find the time each week.",
+        "Synthetic quote: I need to talk to my family before deciding.",
+    ],
+    "question": ["Synthetic quote: how long does the programme run?"],
+}
+PROMISES = ["Send the synthetic brochure", "Share a sample schedule", "Call back after the weekend",
+            "Send the payment plan outline"]
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--database-url", default=os.environ.get("HUB_SEED_DATABASE_URL"))
+    parser.add_argument("--leads", type=int, default=2000)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--domain", default="example.test")
+    parser.add_argument("--set-domain", action="store_true",
+                        help="also set the allowed sign-in domain to --domain")
+    args = parser.parse_args(argv)
+    if not args.database_url:
+        parser.error("--database-url (or HUB_SEED_DATABASE_URL) is required")
+    if not 1 <= args.leads <= 50000:
+        parser.error("--leads must be 1 to 50000")
+    return args
+
+
+def guard(conn: psycopg.Connection) -> None:
+    real = conn.execute("select count(*) from private.lead where lead_id not like %s", [PREFIX + "%"]).fetchone()[0]
+    if real:
+        raise SystemExit(f"refusing to seed: the database holds {real} leads that are not synthetic")
+
+
+def clear(conn: psycopg.Connection, domain: str) -> None:
+    conn.execute("delete from private.lead where lead_id like %s", [PREFIX + "%"])
+    conn.execute("delete from private.india_lead_id where lead_id like %s", [PREFIX + "%"])
+    conn.execute("delete from private.leadership_allowlist where email like %s", ["synthetic.%@" + domain])
+    conn.execute("delete from private.admin_email where email like %s", ["synthetic.%@" + domain])
+    conn.execute("delete from private.owner_alias where alias like 'Synthetic %'")
+    conn.execute("delete from private.app_user where email like %s", ["synthetic.%@" + domain])
+    conn.execute("delete from private.person where email like %s", ["synthetic.%@" + domain])
+    conn.execute("delete from private.sync_run where error = 'synthetic'")
+    conn.execute("delete from app.persona where name like 'Synthetic persona %'")
+
+
+def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str) -> dict[str, int]:
+    def email(kind: str, n: int) -> str:
+        return f"synthetic.{kind}{n:03d}@{domain}"
+
+    today = datetime.now(IST).date()
+
+    # People: managers, advisors, leadership (allowlist), one admin.
+    people: list[dict] = []
+    for m in range(1, 13):
+        people.append({"email": email("manager", m), "name": f"Synthetic Manager {m:02d}", "level": "L4",
+                       "role_hr": "Manager", "pod": PODS[(m - 1) % len(PODS)], "manager_email": None,
+                       "active": True})
+    for p in range(1, 61):
+        manager = None if p in (59, 60) else email("manager", (p - 1) % 12 + 1)
+        people.append({"email": email("advisor", p), "name": f"Synthetic Advisor {p:03d}", "level": "L2",
+                       "role_hr": "IC", "pod": PODS[(p - 1) % 12 % len(PODS)], "manager_email": manager,
+                       "active": p != 58})
+    ids: dict[str, int] = {}
+    for person in people:
+        row = conn.execute(
+            """insert into private.person (email, name, pa_name, manager_email, level, role_hr, pod, is_active)
+               values (%s, %s, %s, %s, %s, %s, %s, %s) returning person_id""",
+            [person["email"], person["name"], person["name"], person["manager_email"], person["level"],
+             person["role_hr"], person["pod"], person["active"]],
+        ).fetchone()
+        ids[person["email"]] = row[0]
+        conn.execute(
+            "insert into private.owner_alias (alias, person_id, source) values (%s, %s, 'hr_name')",
+            [person["name"], row[0]],
+        )
+    for n in range(1, 4):
+        conn.execute("insert into private.leadership_allowlist (email, added_by, note) values (%s, 'seed', %s)",
+                     [email("leader", n), "Synthetic leadership account"])
+    conn.execute("insert into private.admin_email (email, note) values (%s, 'Synthetic admin')", [email("admin", 1)])
+
+    for i, pid in enumerate(PERSONAS, start=1):
+        conn.execute(
+            """insert into app.persona (pid, name, one_liner, rule, discovery_questions, how_to_sell, tier)
+               values (%s, %s, %s, %s, %s, %s, %s) on conflict (pid) do nothing""",
+            [pid, f"Synthetic persona {i:02d}", f"Synthetic one-line description {i:02d}",
+             f"Synthetic placement rule {i:02d}", Jsonb([f"Synthetic question {i}a", f"Synthetic question {i}b"]),
+             Jsonb([f"Synthetic selling note {i}"]), "core" if i <= 6 else "emerging"],
+        )
+
+    advisors = [p for p in people if p["level"] == "L2"]
+    managers = [p for p in people if p["level"] == "L4"]
+    manager_of = {p["email"]: p["manager_email"] for p in people}
+
+    leads, personas, insights, items, calls, analyses, events, promises, exchanges = ([] for _ in range(9))
+    buckets = list(BUCKET_WEIGHTS)
+    weights = list(BUCKET_WEIGHTS.values())
+    for n in range(1, n_leads + 1):
+        lead_id = f"{PREFIX}{n:06d}"
+        roll = rnd.random()
+        if roll < 0.04:
+            owner, owner_raw = None, f"Synthetic Unmatched Owner {rnd.randint(1, 5)}"
+        elif roll < 0.05:
+            owner = rnd.choice(managers)["email"]
+            owner_raw = next(p["name"] for p in people if p["email"] == owner)
+        else:
+            owner = rnd.choice(advisors)["email"]
+            owner_raw = next(p["name"] for p in people if p["email"] == owner)
+        owner_id = ids.get(owner) if owner else None
+        manager_email = manager_of.get(owner) if owner else None
+        manager_id = ids.get(manager_email) if manager_email else None
+        pod = next((p["pod"] for p in people if p["email"] == owner), None) if owner else None
+
+        bucket = rnd.choices(buckets, weights)[0]
+        status, stage = rnd.choice(STATUSES[bucket])
+        enrolled = bucket == "int" and rnd.random() < 0.15
+        if enrolled:
+            stage = "enrolled"
+        entry = today - timedelta(days=rnd.randint(1, 120))
+        n_calls = 0 if bucket == "other" and rnd.random() < 0.5 else rnd.randint(1, 6)
+        call_days = [entry + timedelta(days=rnd.randint(0, max(0, (today - entry).days - 1))) for _ in range(n_calls)]
+        call_times = sorted(
+            datetime.combine(day, datetime.min.time(), IST)
+            + timedelta(hours=rnd.randint(10, 19), minutes=rnd.randint(0, 59))
+            for day in call_days
+        )
+        connected_flags = [rnd.random() < 0.6 for _ in call_times]
+        connected_times = [t for t, c in zip(call_times, connected_flags, strict=True) if c]
+        leads.append((
+            lead_id, f"00Q{n:015d}", owner_raw, owner_id, manager_id, pod, status, bucket, stage, entry,
+            entry + timedelta(days=rnd.randint(5, 40)) if enrolled else None, enrolled, rnd.random() < 0.03,
+            n_calls, len(connected_times), call_times[0] if call_times else None,
+            call_times[-1] if call_times else None, connected_times[-1] if connected_times else None,
+            today + timedelta(days=rnd.randint(-3, 5)) if bucket == "fu" and rnd.random() < 0.3 else None,
+            today + timedelta(days=rnd.randint(1, 30)) if stage == "later" else None,
+            rnd.choice(DOMAINS), rnd.choice(BANDS), rnd.choice(CITIES), rnd.choice(CHANNELS), rnd.choice(COURSES),
+        ))
+
+        analysed = n_calls > 0 and rnd.random() < 0.7
+        if analysed:
+            code = rnd.choice(PERSONAS) if rnd.random() < 0.8 else rnd.choice(GROUPS)
+            personas.append((lead_id, code, rnd.choice(PERSONAS) if code in GROUPS else None,
+                             Jsonb({"anchor": rnd.choice(PAINS), "how": "synthetic"}), call_times[0], "synthetic_v1",
+                             "synthetic-rules-1"))
+            pain = rnd.choice(QUOTES["pain"])
+            objection = rnd.choice(QUOTES["objection"])
+            insights.append((
+                lead_id,
+                Jsonb({"summary": f"Synthetic summary for {lead_id}: lead weighing a course against current work.",
+                       "pains": [{"category": rnd.choice(PAINS), "quote": pain}],
+                       "objections": [{"category": rnd.choice(OBJECTIONS), "quote": objection}]}),
+                Jsonb({"anchor": rnd.choice(PAINS)}), "synthetic-model", "synthetic-prompt-1", "synthetic-tax-1",
+                "synthetic-rules-1", [f"C-{lead_id}-{k}" for k in range(1, n_calls + 1)], call_times[-1],
+            ))
+            for k, kind in enumerate(["pain", "motivation", "objection", "objection", "question"], start=1):
+                if kind == "objection" and k == 4 and rnd.random() < 0.5:
+                    continue
+                category = {"pain": rnd.choice(PAINS), "motivation": rnd.choice(MOTIVATIONS),
+                            "objection": rnd.choice(OBJECTIONS), "question": "QST_C01"}[kind]
+                items.append((f"{lead_id}-i{k}", lead_id, f"C-{lead_id}-1", call_times[0], kind, category,
+                              rnd.choice(QUOTES[kind]), rnd.randint(1, 30), k <= 2, "synthetic_v1", False))
+            exchanges.append((
+                f"{lead_id}-x1", lead_id, f"C-{lead_id}-1", code, rnd.choice(OBJECTIONS), objection,
+                "Synthetic reply summary: advisor explained the payment plan.",
+                "Synthetic advisor turn: we can look at a plan that fits your month.",
+                rnd.choice(["advanced", "pushback", "neutral", "unanswered"]), rnd.choice(APPROACHES), True, enrolled,
+            ))
+
+        for k, started in enumerate(call_times, start=1):
+            call_id = f"C-{lead_id}-{k}"
+            connected = connected_flags[k - 1]
+            state = "ready" if analysed and connected else ("logged" if k == n_calls else "no_transcript")
+            calls.append((call_id, lead_id, owner_id, started, rnd.randint(30, 2400) * 1000, connected,
+                          connected and rnd.random() < 0.7, state, k))
+            if state == "ready":
+                analyses.append((call_id, 1, lead_id,
+                                 Jsonb({"summary": f"Synthetic call summary {k} for {lead_id}."}),
+                                 Jsonb({"seen": started.isoformat()}), Jsonb({"quote_pass_rate": 1.0})))
+            events.append(("transcript" if connected else "salesforce", f"EV-{call_id}", lead_id, started,
+                           "call_logged", owner_id, "Synthetic call logged", Jsonb({"connected": connected})))
+        if n_calls:
+            events.append(("salesforce", f"EV-{lead_id}-status", lead_id, call_times[-1] + timedelta(minutes=5),
+                           "status_change", owner_id, f"Synthetic status change to {status}", Jsonb({})))
+            if bucket in ("dcd", "fu", "int") and not enrolled and rnd.random() < 0.35:
+                made_on = call_times[-1].date()
+                stated = rnd.random() < 0.4
+                promises.append((lead_id, f"pk-{lead_id}-1", rnd.choice(["advisor", "lead"]), rnd.choice(PROMISES),
+                                 "Synthetic quote: I will send that over shortly.", f"C-{lead_id}-{n_calls}", n_calls,
+                                 rnd.randint(1, 30), made_on,
+                                 made_on + timedelta(days=rnd.randint(1, 5)) if stated else None,
+                                 "stated" if stated else "default_2_working_days"))
+
+    with conn.cursor() as cur:
+        copy_rows(cur, "private.lead", (
+            "lead_id", "sf_record_id", "owner_name_raw", "owner_person_id", "manager_person_id", "pod", "lead_status",
+            "status_bucket", "stage", "entry_date", "sale_date", "enrolled", "prior_customer", "n_attempts",
+            "n_connected", "first_attempt_at", "last_attempt_at", "last_connected_at", "followup_on", "recontact_on",
+            "role_domain", "experience_band", "city", "channel", "course"), leads)
+        copy_rows(cur, "private.india_lead_id", ("lead_id", "in_working_set"), [(row[0], True) for row in leads])
+        cur.executemany(
+            """insert into private.lead_persona (lead_id, persona_code, persona_suggested, placement, qualified_at,
+                   method, rules_version) values (%s, %s, %s, %s, %s, %s, %s)""", personas)
+        cur.executemany(
+            """insert into private.lead_insight (lead_id, card, placement, model, prompt_version, taxonomy_version,
+                   rules_version, source_calls, analysed_through) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            insights)
+        copy_rows(cur, "private.lead_item", (
+            "item_id", "lead_id", "call_id", "call_started_at", "kind", "category", "quote", "minute", "is_primary",
+            "method", "provisional"), items)
+        copy_rows(cur, "private.call", (
+            "call_id", "lead_id", "pa_person_id", "started_at", "duration_ms", "connected", "connected_3min",
+            "analysis_state", "call_no"), calls)
+        cur.executemany(
+            """insert into private.call_analysis (call_id, version, lead_id, card, timings, checks)
+               values (%s, %s, %s, %s, %s, %s)""", analyses)
+        cur.executemany(
+            """insert into private.activity_event (source, source_id, lead_id, occurred_at, kind, actor_person_id,
+                   title, detail) values (%s, %s, %s, %s, %s, %s, %s, %s)""", events)
+        cur.executemany(
+            """insert into private.promise (lead_id, promise_key, made_by, what, quote, call_id, call_no, minute,
+                   made_on, due_on, due_source) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""", promises)
+        cur.executemany(
+            """insert into private.objection_exchange (exchange_id, lead_id, call_id, persona_code, objection_theme,
+                   lead_quote, advisor_reply_summary, advisor_turn, outcome, approach_code, before_sale,
+                   lead_enrolled) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""", exchanges)
+
+    conn.execute(
+        """insert into private.sync_run (lane, started_at, finished_at, status, rows, error)
+           values ('facts', now() - interval '20 minutes', now() - interval '15 minutes', 'ok', %s, 'synthetic')""",
+        [Jsonb({"leads": len(leads)})],
+    )
+    return {"people": len(people), "leads": len(leads), "calls": len(calls), "items": len(items),
+            "promises": len(promises), "events": len(events), "insights": len(insights)}
+
+
+def copy_rows(cur: psycopg.Cursor, table: str, columns: tuple[str, ...], rows: list[tuple]) -> None:
+    schema, name = table.split(".")
+    statement = sql.SQL("copy {}.{} ({}) from stdin").format(
+        sql.Identifier(schema), sql.Identifier(name), sql.SQL(", ").join(sql.Identifier(c) for c in columns))
+    with cur.copy(statement) as copy:
+        for row in rows:
+            copy.write_row(row)
+
+
+def main(argv: list[str] | None = None) -> dict[str, int]:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    rnd = random.Random(args.seed)
+    with psycopg.connect(args.database_url) as conn:
+        with conn.transaction():
+            guard(conn)
+            clear(conn, args.domain)
+            if args.set_domain:
+                conn.execute("update private.app_flag set value = %s, updated_at = now() "
+                             "where name = 'allowed_email_domain'", [Jsonb(args.domain)])
+            counts = seed(conn, args.leads, rnd, args.domain)
+    print(", ".join(f"{k}: {v}" for k, v in counts.items()))
+    return counts
+
+
+if __name__ == "__main__":
+    main()

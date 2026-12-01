@@ -1,0 +1,995 @@
+"""The facts sync (design section 4): people from HR, leads, every India lead id, calls and
+activity, from a `FactsSource` into Supabase through the worker views.
+
+One run:
+1. A `sync_run` row is opened (status running) in its own short transaction.
+2. The source is read outside any transaction. Shrink guard: a full-read source (people, leads,
+   India ids) that returns fewer than `shrink_guard_ratio` of the rows of the last good run fails
+   the run before anything is written.
+3. Everything is written in ONE transaction: a failure anywhere rolls all of it back and leaves
+   the previous data as it was. The run row is then closed as failed in a separate transaction.
+4. Writes use explicit column lists and touch only rows whose content changed (lead rows by
+   `row_hash`, other tables by comparing values), so the same snapshot applied twice writes
+   nothing the second time.
+
+What the sync never writes: `lead_persona`, `lead_insight`, `lead_item`, `promise`,
+`objection_exchange`, `call_analysis`, and on `call` the analysis columns (transcript and
+analysis state). Manual owner aliases are never changed.
+
+Rules applied here (design 4.1, 4.5):
+- one lead row per lead id: the latest cycle, keeping a sale if any cycle has one; enrolment is
+  `sale_date is not null`, never the status;
+- `status_bucket` and `stage` through `status_map`;
+- owner through `owner_alias` (case and spacing ignored), manager through the owner's HR row; an
+  owner that matches nobody, or matches two people, gives null owner and null manager;
+- one call row per call id (the longest);
+- a lead missing from the working set but still in the India id list is present (outside the
+  working set); a lead missing from both gets `missing_since` and one more `missing_runs`; after
+  `missing_runs_to_remove` runs, and only if a direct lookup by id also misses it, it gets
+  `removed_at` (soft delete; nothing is hard-deleted, so its analysis survives);
+- leads under erasure suppression are never loaded;
+- people absent from HR, or marked inactive there, are set inactive (leavers);
+- a change of lead status or owner on a lead that already exists writes an `activity_event`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime
+from typing import Any
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from hub_worker.db import bookkeeping
+from hub_worker.db.connection import DEFAULT_TIMEOUTS, Timeouts, transaction
+from hub_worker.logs import get_logger
+from hub_worker.sources.facts import ACTIVITY_KINDS, ActivityRow, CallRow, FactsSource, LeadRow, PersonRow
+from hub_worker.status_map import StatusMap, StatusMapper
+from hub_worker.sync.settings import FactsSettings
+
+log = get_logger(__name__)
+
+LANE = "facts"
+HASH_VERSION = "v1"
+_LEAD_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_CALL_ID_RE = _LEAD_ID_RE
+_SF_ID_RE = re.compile(r"[A-Za-z0-9]{15,18}")
+_EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_ACTIVITY_SOURCES = ("salesforce", "transcript")
+
+
+class SourceShrank(RuntimeError):
+    """A full-read source returned far fewer rows than the last good run."""
+
+
+@dataclass
+class FactsReport:
+    run_id: int
+    ok: bool = False
+    counts: Counter[str] = field(default_factory=Counter)
+    unknown_statuses: list[tuple[str, int]] = field(default_factory=list)
+    error: str | None = None
+
+    @property
+    def rows_written(self) -> int:
+        return sum(v for k, v in self.counts.items() if k.endswith(("_inserted", "_updated", "_written")))
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers
+# ---------------------------------------------------------------------------
+
+
+def alias_key(text: str | None) -> str | None:
+    """Owner names match ignoring case and runs of spaces."""
+    if text is None:
+        return None
+    key = " ".join(text.split()).casefold()
+    return key or None
+
+
+def _clip(text: str | None, limit: int) -> str | None:
+    if text is None:
+        return None
+    text = " ".join(text.split()) if "\n" in text or "\r" in text else text.strip()
+    return text[:limit] or None
+
+
+def _aware(value: datetime | None, what: str) -> datetime | None:
+    if value is not None and (value.tzinfo is None or value.tzinfo.utcoffset(value) is None):
+        raise ValueError(f"{what}: naive datetime from the source; every instant needs its offset")
+    return value
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC).isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return value
+
+
+LEAD_FACT_COLUMNS = (
+    "sf_record_id", "owner_name_raw", "owner_person_id", "manager_person_id", "pod", "lead_status",
+    "status_bucket", "stage", "entry_date", "sale_date", "enrolled", "prior_customer", "l10x",
+    "n_attempts", "n_connected", "first_attempt_at", "last_attempt_at", "last_connected_at",
+    "followup_on", "recontact_on", "role_domain", "experience_band", "city", "channel", "course",
+    "laid_off",
+)  # fmt: skip
+
+
+def lead_row_hash(values: dict[str, Any]) -> str:
+    """Hash over the facts columns only (design H4), in a fixed order."""
+    payload = json.dumps([_jsonable(values[c]) for c in LEAD_FACT_COLUMNS], separators=(",", ":"))
+    return f"{HASH_VERSION}:{hashlib.sha256(payload.encode('utf-8')).hexdigest()}"
+
+
+def dedupe_leads(rows: Iterable[LeadRow]) -> tuple[list[LeadRow], int]:
+    """One row per lead id: the latest cycle by `cycle_created_at`, keeping the latest sale date
+    of any cycle when the latest cycle has none (DATA-MAP 7.2 item 1). Ties break on the row's
+    own values so the result never depends on source order. Returns (rows, rows collapsed)."""
+    groups: dict[str, list[LeadRow]] = defaultdict(list)
+    for row in rows:
+        groups[row.lead_id].append(row)
+    out = []
+    for lead_id in sorted(groups):
+        cycles = groups[lead_id]
+        chosen = max(
+            cycles,
+            key=lambda r: (
+                r.cycle_created_at or _EPOCH,
+                r.sale_date is not None,
+                r.lead_status or "",
+                r.owner_name or "",
+                repr(r),
+            ),
+        )
+        if chosen.sale_date is None:
+            sales = [r.sale_date for r in cycles if r.sale_date is not None]
+            if sales:
+                chosen = replace(chosen, sale_date=max(sales))
+        out.append(chosen)
+    return out, sum(len(v) - 1 for v in groups.values())
+
+
+def dedupe_calls(rows: Iterable[CallRow]) -> tuple[list[CallRow], int]:
+    """One row per call id: the longest; ties by later start, then the row's values."""
+    best: dict[str, CallRow] = {}
+    total = 0
+    for row in rows:
+        total += 1
+        old = best.get(row.call_id)
+        if old is None or _call_rank(row) > _call_rank(old):
+            best[row.call_id] = row
+    return [best[k] for k in sorted(best)], total - len(best)
+
+
+def _call_rank(row: CallRow) -> tuple:
+    return (row.duration_ms if row.duration_ms is not None else -1, row.started_at, repr(row))
+
+
+@dataclass(frozen=True)
+class _Person:
+    email: str
+    name: str
+    pa_name: str | None
+    manager_email: str | None
+    manager_name_raw: str | None
+    level: str | None
+    role_hr: str | None
+    pod: str | None
+    is_active: bool
+
+    def values(self) -> tuple:
+        return (self.name, self.pa_name, self.manager_email, self.manager_name_raw, self.level,
+                self.role_hr, self.pod, self.is_active)  # fmt: skip
+
+
+def normalise_people(rows: Iterable[PersonRow]) -> tuple[list[_Person], int, set[str]]:
+    """Clean HR rows: lower-case emails, one row per email (active first), manager email from the
+    manager's name when HR gives only a name. Returns (people, rejected, ambiguous name keys)."""
+    by_email: dict[str, PersonRow] = {}
+    rejected = 0
+    for row in rows:
+        email = (row.email or "").strip().lower()
+        name = _clip(row.name, 200)
+        if not _EMAIL_RE.fullmatch(email) or not name:
+            rejected += 1
+            continue
+        old = by_email.get(email)
+        if old is None or (row.is_active, row.name) > (old.is_active, old.name):
+            by_email[email] = replace(row, email=email)
+    # name -> emails, to turn a manager's name into an email and to find names two people share
+    owners_of: dict[str, set[str]] = defaultdict(set)
+    for email, row in by_email.items():
+        for text in (row.name, row.pa_name):
+            key = alias_key(text)
+            if key:
+                owners_of[key].add(email)
+    ambiguous = {k for k, v in owners_of.items() if len(v) > 1}
+    people = []
+    for email in sorted(by_email):
+        row = by_email[email]
+        manager_email = (row.manager_email or "").strip().lower() or None
+        if manager_email is not None and not _EMAIL_RE.fullmatch(manager_email):
+            manager_email = None
+        if manager_email is None:
+            candidates = owners_of.get(alias_key(row.manager_name) or "", set())
+            manager_email = next(iter(candidates)) if len(candidates) == 1 else None
+        people.append(
+            _Person(
+                email=email,
+                name=_clip(row.name, 200) or email,
+                pa_name=_clip(row.pa_name, 200),
+                manager_email=manager_email if manager_email != email else None,
+                manager_name_raw=_clip(row.manager_name, 200),
+                level=_clip(row.level, 20),
+                role_hr=_clip(row.role_hr, 100),
+                pod=_clip(row.pod, 100),
+                is_active=bool(row.is_active),
+            )
+        )
+    return people, rejected, ambiguous
+
+
+# ---------------------------------------------------------------------------
+# SQL (every statement a constant; values as parameters only)
+# ---------------------------------------------------------------------------
+
+_PEOPLE_EXISTING = """
+select email, name, pa_name, manager_email, manager_name_raw, level, role_hr, pod, is_active
+  from worker.person
+"""
+
+_PERSON_UPSERT = """
+insert into worker.person as t
+       (email, name, pa_name, manager_email, manager_name_raw, level, role_hr, pod, is_active, hr_synced_at)
+values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+on conflict (email) do update
+   set name = excluded.name, pa_name = excluded.pa_name, manager_email = excluded.manager_email,
+       manager_name_raw = excluded.manager_name_raw, level = excluded.level, role_hr = excluded.role_hr,
+       pod = excluded.pod, is_active = excluded.is_active, hr_synced_at = excluded.hr_synced_at
+ where (t.name, t.pa_name, t.manager_email, t.manager_name_raw, t.level, t.role_hr, t.pod, t.is_active)
+       is distinct from
+       (excluded.name, excluded.pa_name, excluded.manager_email, excluded.manager_name_raw, excluded.level,
+        excluded.role_hr, excluded.pod, excluded.is_active)
+"""
+
+_PERSON_DEACTIVATE = """
+update worker.person set is_active = false, hr_synced_at = %s
+ where email = any(%s) and is_active
+"""
+
+_ALIAS_UPSERT = """
+insert into worker.owner_alias as t (alias, person_id, source, updated_at)
+values (%s, %s, %s, %s)
+on conflict (alias) do update
+   set person_id = excluded.person_id, source = excluded.source, updated_at = excluded.updated_at
+ where t.source <> 'manual'
+   and (t.person_id, t.source) is distinct from (excluded.person_id, excluded.source)
+"""
+
+_LEADS_EXISTING = """
+select lead_id, row_hash, lead_status, owner_name_raw, owner_person_id, manager_person_id,
+       missing_since, missing_runs, removed_at
+  from worker.lead
+"""
+
+_LEAD_UPSERT = """
+insert into worker.lead as t
+       (lead_id, sf_record_id, owner_name_raw, owner_person_id, manager_person_id, pod, lead_status,
+        status_bucket, stage, entry_date, sale_date, enrolled, prior_customer, l10x, n_attempts,
+        n_connected, first_attempt_at, last_attempt_at, last_connected_at, followup_on, recontact_on,
+        role_domain, experience_band, city, channel, course, laid_off, missing_since, missing_runs,
+        removed_at, row_hash, synced_at)
+values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+        %s, %s, %s, null, 0, null, %s, %s)
+on conflict (lead_id) do update
+   set sf_record_id = excluded.sf_record_id, owner_name_raw = excluded.owner_name_raw,
+       owner_person_id = excluded.owner_person_id, manager_person_id = excluded.manager_person_id,
+       pod = excluded.pod, lead_status = excluded.lead_status, status_bucket = excluded.status_bucket,
+       stage = excluded.stage, entry_date = excluded.entry_date, sale_date = excluded.sale_date,
+       enrolled = excluded.enrolled, prior_customer = excluded.prior_customer, l10x = excluded.l10x,
+       n_attempts = excluded.n_attempts, n_connected = excluded.n_connected,
+       first_attempt_at = excluded.first_attempt_at, last_attempt_at = excluded.last_attempt_at,
+       last_connected_at = excluded.last_connected_at, followup_on = excluded.followup_on,
+       recontact_on = excluded.recontact_on, role_domain = excluded.role_domain,
+       experience_band = excluded.experience_band, city = excluded.city, channel = excluded.channel,
+       course = excluded.course, laid_off = excluded.laid_off,
+       missing_since = null, missing_runs = 0, removed_at = null,
+       row_hash = excluded.row_hash, synced_at = excluded.synced_at
+ where t.row_hash is distinct from excluded.row_hash
+    or t.missing_since is not null or t.missing_runs <> 0 or t.removed_at is not null
+"""
+
+_LEAD_OWNER_FIX = """
+update worker.lead set owner_person_id = %s, manager_person_id = %s
+ where lead_id = %s
+   and (owner_person_id, manager_person_id) is distinct from (%s::bigint, %s::bigint)
+"""
+
+_LEAD_PRESENT = """
+update worker.lead set missing_since = null, missing_runs = 0, removed_at = null
+ where lead_id = any(%s) and (missing_since is not null or missing_runs <> 0 or removed_at is not null)
+"""
+
+_LEAD_MISSING = """
+update worker.lead set missing_since = coalesce(missing_since, %s), missing_runs = missing_runs + 1
+ where lead_id = any(%s) and removed_at is null
+"""
+
+_LEAD_REMOVE = """
+update worker.lead set removed_at = %s
+ where lead_id = any(%s) and removed_at is null
+"""
+
+_EVENT_INSERT = """
+insert into worker.activity_event
+       (source, source_id, lead_id, occurred_at, kind, actor_person_id, title, detail)
+values ('persona_hub', %s, %s, %s, %s, null, %s, %s)
+on conflict (source, source_id) do nothing
+"""
+
+_INDIA_EXISTING = "select lead_id, in_working_set from worker.india_lead_id"
+
+_INDIA_UPSERT = """
+insert into worker.india_lead_id as t (lead_id, in_working_set, seen_at)
+select u.lead_id, u.in_working_set, %s
+  from unnest(%s::text[], %s::boolean[]) as u (lead_id, in_working_set)
+on conflict (lead_id) do update
+   set in_working_set = excluded.in_working_set, seen_at = excluded.seen_at
+ where t.in_working_set is distinct from excluded.in_working_set
+"""
+
+_CALLS_EXISTING = """
+select call_id, lead_id, pa_person_id, started_at, duration_ms, connected, connected_3min
+  from worker.call where call_id = any(%s)
+"""
+
+_CALL_UPSERT = """
+insert into worker.call as t
+       (call_id, lead_id, pa_person_id, started_at, duration_ms, connected, connected_3min)
+values (%s, %s, %s, %s, %s, %s, %s)
+on conflict (call_id) do update
+   set lead_id = excluded.lead_id, pa_person_id = excluded.pa_person_id, started_at = excluded.started_at,
+       duration_ms = excluded.duration_ms, connected = excluded.connected,
+       connected_3min = excluded.connected_3min
+ where (t.lead_id, t.pa_person_id, t.started_at, t.duration_ms, t.connected, t.connected_3min)
+       is distinct from
+       (excluded.lead_id, excluded.pa_person_id, excluded.started_at, excluded.duration_ms,
+        excluded.connected,
+        excluded.connected_3min)
+"""
+
+# design 7.7 (R-call): call_no is the rank by start time, recomputed when a call is added
+_CALL_NUMBERS = """
+update worker.call c set call_no = r.n
+  from (select x.call_id, row_number() over (partition by x.lead_id order by x.started_at, x.call_id) as n
+          from worker.call x where x.lead_id = any(%s)) as r
+ where c.call_id = r.call_id and c.call_no is distinct from r.n
+"""
+
+_ACTIVITY_EXISTING = """
+select source, source_id, lead_id, occurred_at, kind, actor_person_id, title, detail
+  from worker.activity_event
+ where (source, source_id) in (select u.s, u.i from unnest(%s::text[], %s::text[]) as u (s, i))
+"""
+
+_ACTIVITY_UPSERT = """
+insert into worker.activity_event as t
+       (source, source_id, lead_id, occurred_at, kind, actor_person_id, title, detail)
+values (%s, %s, %s, %s, %s, %s, %s, %s)
+on conflict (source, source_id) do update
+   set lead_id = excluded.lead_id, occurred_at = excluded.occurred_at, kind = excluded.kind,
+       actor_person_id = excluded.actor_person_id, title = excluded.title, detail = excluded.detail
+ where (t.lead_id, t.occurred_at, t.kind, t.actor_person_id, t.title, t.detail)
+       is distinct from
+       (excluded.lead_id, excluded.occurred_at, excluded.kind, excluded.actor_person_id, excluded.title,
+        excluded.detail)
+"""
+
+_PENDING_LEAD_IDS = """
+select distinct hubspot_id from worker.transcript_seen
+ where state = 'pending_lead' and hubspot_id is not null
+"""
+
+
+# ---------------------------------------------------------------------------
+# The run
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Snapshot:
+    people: list[PersonRow]
+    leads: list[LeadRow]
+    india_ids: set[str]
+    calls: list[CallRow]
+    activity: list[ActivityRow]
+
+
+def _trim_calls(rows: Iterable[CallRow]) -> list[CallRow]:
+    return [replace(c, call_id=(c.call_id or "").strip(), lead_id=(c.lead_id or "").strip()) for c in rows]
+
+
+def _trim_ids(snap: _Snapshot) -> _Snapshot:
+    """Ids are compared as text everywhere (design 4.1); surrounding spaces are not part of an id."""
+    return _Snapshot(
+        people=snap.people,
+        leads=[replace(r, lead_id=(r.lead_id or "").strip()) for r in snap.leads],
+        india_ids={(i or "").strip() for i in snap.india_ids},
+        calls=_trim_calls(snap.calls),
+        activity=[replace(a, lead_id=(a.lead_id or "").strip()) for a in snap.activity],
+    )
+
+
+def _chunks(seq: Sequence[Any], size: int) -> Iterable[Sequence[Any]]:
+    for i in range(0, len(seq), size):
+        yield seq[i : i + size]
+
+
+def _executemany(conn: psycopg.Connection, sql: str, rows: Sequence[Sequence[Any]], size: int) -> None:
+    with conn.cursor() as cur:
+        for chunk in _chunks(rows, size):
+            cur.executemany(sql, chunk)
+
+
+def _guard(name: str, rows: int, last: dict[str, Any], settings: FactsSettings, report: FactsReport) -> None:
+    report.counts[f"{name}_read"] = rows
+    previous = last.get("rows")
+    if not isinstance(previous, int) or previous < settings.shrink_guard_min_rows:
+        return
+    if rows < previous * settings.shrink_guard_ratio:
+        raise SourceShrank(
+            f"{name}: the source returned {rows} rows against {previous} in the last good run "
+            f"(below {settings.shrink_guard_ratio:.0%}); run refused, previous data kept"
+        )
+
+
+def run_facts_sync(
+    conn: psycopg.Connection,
+    source: FactsSource,
+    status_map: StatusMap,
+    settings: FactsSettings | None = None,
+    *,
+    now: datetime | None = None,
+    timeouts: Timeouts | None = None,
+    allow_shrink: bool = False,
+) -> FactsReport:
+    """One facts run. Returns the report of a successful run; on failure the run is logged as
+    failed in `sync_run` and the exception is raised again (the caller decides on retries with
+    `hub_worker.db.is_transient`). `allow_shrink` lets an operator accept a smaller source once."""
+    settings = settings or FactsSettings()
+    write_timeouts = timeouts or Timeouts(
+        statement_ms=300_000, lock_ms=30_000, idle_in_transaction_ms=600_000
+    )
+
+    with transaction(conn, DEFAULT_TIMEOUTS):
+        run_id = bookkeeping.start_run(conn, LANE)
+        db_now = conn.execute("select now()").fetchone()[0]  # type: ignore[index]
+        states = {
+            name: bookkeeping.get_state(conn, LANE, name)
+            for name in ("people", "leads", "india_ids", "calls", "activity")
+        }
+        suppressed = {r[0] for r in conn.execute("select lead_id from worker.erasure_suppression").fetchall()}
+    now = now or db_now
+    report = FactsReport(run_id=run_id)
+
+    try:
+        _aware(now, "now")
+        calls_since = states["calls"].watermark - settings.overlap if states["calls"].watermark else None
+        activity_since = (
+            states["activity"].watermark - settings.overlap if states["activity"].watermark else None
+        )
+        snap = _trim_ids(
+            _Snapshot(
+                people=source.people(),
+                leads=source.leads(),
+                india_ids=source.india_lead_ids(),
+                calls=source.calls(calls_since),
+                activity=source.activity(activity_since),
+            )
+        )
+        people, rejected_people, ambiguous_names = normalise_people(snap.people)
+        report.counts["people_rejected"] = rejected_people
+        leads, collapsed = dedupe_leads(r for r in snap.leads if r.lead_id not in suppressed)
+        report.counts["leads_deduped"] = collapsed
+        india_ids = {i for i in snap.india_ids if _LEAD_ID_RE.fullmatch(i or "") and i not in suppressed}
+        report.counts["india_ids_rejected"] = len(snap.india_ids) - len(india_ids)
+        if not allow_shrink:
+            _guard("people", len(people), states["people"].detail, settings, report)
+            _guard("leads", len(leads), states["leads"].detail, settings, report)
+            _guard("india_ids", len(india_ids), states["india_ids"].detail, settings, report)
+        else:
+            report.counts.update(
+                people_read=len(people), leads_read=len(leads), india_ids_read=len(india_ids)
+            )
+
+        # Leads outside the working set that need a direct lookup: India leads named by a pending
+        # transcript, and leads about to be removed (the lookup must confirm they are gone).
+        working = {r.lead_id for r in leads if _LEAD_ID_RE.fullmatch(r.lead_id)}
+        with transaction(conn, DEFAULT_TIMEOUTS):
+            existing_rows = conn.execute(
+                "select lead_id, missing_runs, removed_at from worker.lead"
+            ).fetchall()
+            pending = {r[0] for r in conn.execute(_PENDING_LEAD_IDS).fetchall()}
+        existing_ids = {r[0] for r in existing_rows}
+        to_pull = sorted((pending & india_ids) - working - existing_ids - suppressed)
+        to_confirm = sorted(
+            lead_id
+            for lead_id, runs, removed in existing_rows
+            if removed is None
+            and lead_id not in working
+            and lead_id not in india_ids
+            and runs + 1 >= settings.missing_runs_to_remove
+        )
+        looked_up = (
+            [replace(r, lead_id=(r.lead_id or "").strip()) for r in source.lookup_leads(to_pull + to_confirm)]
+            if (to_pull or to_confirm)
+            else []
+        )
+        found = {r.lead_id for r in looked_up}
+        # A lead the direct lookup finds is present in the view (so an India lead), even when the
+        # full read missed it; it is refreshed from the looked-up row and never counted missing.
+        pulled_rows, _ = dedupe_leads(
+            r for r in looked_up if r.lead_id not in suppressed and _LEAD_ID_RE.fullmatch(r.lead_id)
+        )
+        pulled_ids = {r.lead_id for r in pulled_rows}
+        india_ids |= pulled_ids
+        pulled_calls = _trim_calls(source.lookup_calls(sorted(pulled_ids))) if pulled_ids else []
+        confirmed_gone = set(to_confirm) - found
+
+        mapper = StatusMapper(status_map)
+        with transaction(conn, write_timeouts):
+            person_ids = _write_people(conn, people, now, settings, report)
+            owner_of = _write_aliases(conn, people, person_ids, ambiguous_names, now, settings, report)
+            manager_of = {
+                person_ids[p.email]: person_ids.get(p.manager_email) if p.manager_email else None
+                for p in people
+                if p.email in person_ids
+            }
+            # People who stay in the table but are not in this HR snapshot keep their manager link.
+            for pid, manager in conn.execute(
+                "select p.person_id, m.person_id from worker.person p"
+                " left join worker.person m on m.email = p.manager_email"
+            ).fetchall():
+                manager_of.setdefault(pid, manager)
+
+            lead_ids_now = _write_leads(
+                conn,
+                leads + [r for r in pulled_rows if r.lead_id not in working],
+                working | pulled_ids,
+                india_ids,
+                confirmed_gone,
+                owner_of,
+                manager_of,
+                mapper,
+                run_id,
+                now,
+                settings,
+                report,
+            )
+            report.counts["leads_pulled"] = len(pulled_ids - working)
+            _write_india_ids(conn, india_ids, working, now, settings, report)
+            _write_calls(
+                conn,
+                list(snap.calls) + pulled_calls,
+                lead_ids_now,
+                suppressed,
+                person_ids,
+                owner_of,
+                settings,
+                report,
+            )
+            _write_activity(
+                conn, snap.activity, lead_ids_now, suppressed, person_ids, owner_of, settings, report
+            )
+
+            unknown = mapper.unknown_report()
+            report.unknown_statuses = unknown[:20]
+            report.counts["unknown_statuses"] = sum(n for _, n in unknown)
+            for name, n in (("people", len(people)), ("leads", len(leads)), ("india_ids", len(india_ids))):
+                bookkeeping.put_state(conn, LANE, name, watermark=None, detail={"rows": n})
+            call_stamps = [c.started_at for c in snap.calls if c.started_at is not None]
+            if call_stamps:
+                bookkeeping.put_state(conn, LANE, "calls", watermark=max(call_stamps), detail={})
+            activity_stamps = [a.row_added_at for a in snap.activity if a.row_added_at is not None]
+            if activity_stamps:
+                bookkeeping.put_state(conn, LANE, "activity", watermark=max(activity_stamps), detail={})
+            report.ok = True
+            bookkeeping.finish_run(conn, run_id, ok=True, rows=_run_rows(report))
+    except BaseException as exc:
+        report.ok = False
+        report.error = bookkeeping.describe_exception(exc)
+        try:
+            with transaction(conn, DEFAULT_TIMEOUTS):
+                bookkeeping.finish_run(conn, run_id, ok=False, rows=_run_rows(report), error=report.error)
+        except Exception:
+            log.error("facts run %d failed and could not be recorded as failed", run_id)
+        log.error("facts run %d failed: %s", run_id, report.error)
+        raise
+    log.info("facts run %d ok: %d rows written", run_id, report.rows_written)
+    return report
+
+
+def _run_rows(report: FactsReport) -> dict[str, Any]:
+    rows: dict[str, Any] = dict(sorted(report.counts.items()))
+    if report.unknown_statuses:
+        rows["unknown_status_values"] = [[s, n] for s, n in report.unknown_statuses]
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Writers (all inside the run's transaction)
+# ---------------------------------------------------------------------------
+
+
+def _write_people(
+    conn: psycopg.Connection,
+    people: list[_Person],
+    now: datetime,
+    settings: FactsSettings,
+    report: FactsReport,
+) -> dict[str, int]:
+    existing = {r[0]: tuple(r[1:]) for r in conn.execute(_PEOPLE_EXISTING).fetchall()}
+    changed = [p for p in people if existing.get(p.email) != p.values()]
+    report.counts["people_inserted"] = sum(1 for p in changed if p.email not in existing)
+    report.counts["people_updated"] = sum(1 for p in changed if p.email in existing)
+    _executemany(conn, _PERSON_UPSERT, [(p.email, *p.values(), now) for p in changed], settings.batch_size)
+    in_hr = {p.email for p in people}
+    leavers = sorted(email for email, values in existing.items() if email not in in_hr and values[-1])
+    if leavers:
+        conn.execute(_PERSON_DEACTIVATE, [now, leavers])
+    report.counts["people_deactivated"] = len(leavers)
+    return dict(conn.execute("select email, person_id from worker.person").fetchall())
+
+
+def _write_aliases(
+    conn: psycopg.Connection,
+    people: list[_Person],
+    person_ids: dict[str, int],
+    ambiguous: set[str],
+    now: datetime,
+    settings: FactsSettings,
+    report: FactsReport,
+) -> dict[str, int | None]:
+    """Keep hr_name and pa_name aliases in step with HR, never touching manual ones, and return
+    the owner lookup: alias key -> person id (None when ambiguous)."""
+    existing = {
+        r[0]: (r[1], r[2])
+        for r in conn.execute("select alias, person_id, source from worker.owner_alias").fetchall()
+    }
+    wanted: dict[str, tuple[int, str]] = {}
+    for person in people:
+        pid = person_ids[person.email]
+        for text, source in ((person.name, "hr_name"), (person.pa_name, "pa_name")):
+            key = alias_key(text)
+            if key is None or key in ambiguous or text is None:
+                continue
+            alias = " ".join(text.split())
+            if alias not in wanted or source == "hr_name":
+                wanted[alias] = (pid, source)
+    writes = [
+        (alias, pid, source, now)
+        for alias, (pid, source) in sorted(wanted.items())
+        if alias not in existing or (existing[alias][1] != "manual" and existing[alias] != (pid, source))
+    ]
+    _executemany(conn, _ALIAS_UPSERT, writes, settings.batch_size)
+    report.counts["aliases_written"] = len(writes)
+
+    by_key: dict[str, set[int]] = defaultdict(set)
+    manual: dict[str, set[int]] = defaultdict(set)
+    for alias, pid, source in conn.execute(
+        "select alias, person_id, source from worker.owner_alias"
+    ).fetchall():
+        key = alias_key(alias)
+        if key is None:
+            continue
+        by_key[key].add(pid)
+        if source == "manual":
+            manual[key].add(pid)
+    owner_of: dict[str, int | None] = {}
+    for key, pids in by_key.items():
+        if len(manual.get(key, ())) == 1:
+            owner_of[key] = next(iter(manual[key]))  # an admin's mapping wins
+        elif len(pids) == 1 and key not in ambiguous:
+            owner_of[key] = next(iter(pids))
+        else:
+            owner_of[key] = None
+    return owner_of
+
+
+def _resolve_owner(
+    owner_name: str | None, owner_of: dict[str, int | None], manager_of: dict[int, int | None]
+) -> tuple[int | None, int | None]:
+    owner = owner_of.get(alias_key(owner_name) or "")
+    if owner is None:
+        return None, None
+    return owner, manager_of.get(owner)
+
+
+def _lead_values(
+    row: LeadRow,
+    owner_of: dict[str, int | None],
+    manager_of: dict[int, int | None],
+    mapper: StatusMapper,
+) -> dict[str, Any]:
+    for name in ("cycle_created_at", "first_attempt_at", "last_attempt_at", "last_connected_at"):
+        _aware(getattr(row, name), f"lead {name}")
+    enrolled = row.sale_date is not None
+    status = _clip(row.lead_status, 200)
+    result = mapper.classify(status, enrolled)
+    owner_raw = _clip(row.owner_name, 200)
+    owner, manager = _resolve_owner(owner_raw, owner_of, manager_of)
+    sf_id = (row.sf_record_id or "").strip()
+    return {
+        "sf_record_id": sf_id if _SF_ID_RE.fullmatch(sf_id) else None,
+        "owner_name_raw": owner_raw,
+        "owner_person_id": owner,
+        "manager_person_id": manager,
+        "pod": _clip(row.pod, 100),
+        "lead_status": status,
+        "status_bucket": result.bucket,
+        "stage": result.stage,
+        "entry_date": row.entry_date,
+        "sale_date": row.sale_date,
+        "enrolled": enrolled,
+        "prior_customer": bool(row.prior_customer),
+        "l10x": bool(row.l10x),
+        "n_attempts": max(int(row.n_attempts or 0), 0),
+        "n_connected": max(int(row.n_connected or 0), 0),
+        "first_attempt_at": row.first_attempt_at,
+        "last_attempt_at": row.last_attempt_at,
+        "last_connected_at": row.last_connected_at,
+        "followup_on": row.followup_on,
+        "recontact_on": row.recontact_on,
+        "role_domain": _clip(row.role_domain, 200),
+        "experience_band": _clip(row.experience_band, 100),
+        "city": _clip(row.city, 200),
+        "channel": _clip(row.channel, 200),
+        "course": _clip(row.course, 200),
+        "laid_off": bool(row.laid_off),
+    }
+
+
+def _write_leads(
+    conn: psycopg.Connection,
+    rows: list[LeadRow],
+    present_rows: set[str],
+    india_ids: set[str],
+    confirmed_gone: set[str],
+    owner_of: dict[str, int | None],
+    manager_of: dict[int, int | None],
+    mapper: StatusMapper,
+    run_id: int,
+    now: datetime,
+    settings: FactsSettings,
+    report: FactsReport,
+) -> set[str]:
+    """Upsert the given lead rows; mark the rest present, missing or removed. Returns every lead
+    id in the table afterwards."""
+    existing = {r[0]: r[1:] for r in conn.execute(_LEADS_EXISTING).fetchall()}
+    writes, events = [], []
+    rejected = 0
+    for row in rows:
+        lead_id = (row.lead_id or "").strip()
+        if not _LEAD_ID_RE.fullmatch(lead_id):
+            rejected += 1
+            continue
+        values = _lead_values(row, owner_of, manager_of, mapper)
+        row_hash = lead_row_hash(values)
+        old = existing.get(lead_id)
+        if old is not None:
+            old_hash, old_status, old_owner, old_owner_id, _, missing_since, missing_runs, removed_at = old
+            if old_hash == row_hash and missing_since is None and missing_runs == 0 and removed_at is None:
+                continue
+            if old_status != values["lead_status"]:
+                events.append(
+                    (
+                        f"status_change:{run_id}:{lead_id}",
+                        lead_id,
+                        now,
+                        "status_change",
+                        "Status changed",
+                        Jsonb({"from": old_status, "to": values["lead_status"]}),
+                    )
+                )
+            if old_owner != values["owner_name_raw"]:
+                events.append(
+                    (
+                        f"owner_change:{run_id}:{lead_id}",
+                        lead_id,
+                        now,
+                        "owner_change",
+                        "Owner changed",
+                        Jsonb(
+                            {
+                                "from": old_owner,
+                                "to": values["owner_name_raw"],
+                                "from_person_id": old_owner_id,
+                                "to_person_id": values["owner_person_id"],
+                            }
+                        ),
+                    )
+                )
+        writes.append((lead_id, *(values[c] for c in LEAD_FACT_COLUMNS), row_hash, now))
+    report.counts["leads_rejected"] = rejected
+    report.counts["leads_inserted"] = sum(1 for w in writes if w[0] not in existing)
+    report.counts["leads_updated"] = sum(1 for w in writes if w[0] in existing)
+    report.counts["leads_unchanged"] = len(rows) - rejected - len(writes)
+    _executemany(conn, _LEAD_UPSERT, writes, settings.batch_size)
+    _executemany(conn, _EVENT_INSERT, events, settings.batch_size)
+    report.counts["status_change_events_written"] = sum(1 for e in events if e[3] == "status_change")
+    report.counts["owner_change_events_written"] = sum(1 for e in events if e[3] == "owner_change")
+
+    # Leads not refreshed by this run.
+    present, missing, owner_fixes = [], [], []
+    for lead_id, (_, _, owner_raw, owner_id, manager_id, missing_since, runs, removed_at) in existing.items():
+        if lead_id in present_rows:
+            continue
+        if lead_id in india_ids:
+            if missing_since is not None or runs != 0 or removed_at is not None:
+                present.append(lead_id)
+        elif removed_at is None:
+            missing.append(lead_id)
+        if removed_at is None or lead_id in india_ids:
+            owner, manager = _resolve_owner(owner_raw, owner_of, manager_of)
+            if (owner, manager) != (owner_id, manager_id):
+                owner_fixes.append((owner, manager, lead_id, owner, manager))
+    if present:
+        conn.execute(_LEAD_PRESENT, [present])
+    if missing:
+        conn.execute(_LEAD_MISSING, [now, missing])
+        gone = [
+            lead_id
+            for lead_id in missing
+            if existing[lead_id][6] + 1 >= settings.missing_runs_to_remove and lead_id in confirmed_gone
+        ]
+        if gone:
+            conn.execute(_LEAD_REMOVE, [now, gone])
+        report.counts["leads_removed"] = len(gone)
+    _executemany(conn, _LEAD_OWNER_FIX, owner_fixes, settings.batch_size)
+    report.counts["leads_marked_present"] = len(present)
+    report.counts["leads_missing"] = len(missing)
+    report.counts["lead_owners_updated"] = len(owner_fixes)
+    return set(existing) | {w[0] for w in writes}
+
+
+def _write_india_ids(
+    conn: psycopg.Connection,
+    india_ids: set[str],
+    working: set[str],
+    now: datetime,
+    settings: FactsSettings,
+    report: FactsReport,
+) -> None:
+    """Every India lead id (never deleted: a transcript row can only be matched against an id
+    that is kept). `in_working_set` follows this run's working set."""
+    existing = dict(conn.execute(_INDIA_EXISTING).fetchall())
+    wanted = {i: (i in working) for i in india_ids}
+    for lead_id, flag in existing.items():
+        if lead_id not in wanted and flag:
+            wanted[lead_id] = False  # no longer in the view's working set; the id is kept
+    writes = sorted((i, f) for i, f in wanted.items() if existing.get(i) is not f)
+    for chunk in _chunks(writes, settings.batch_size):
+        conn.execute(_INDIA_UPSERT, [now, [w[0] for w in chunk], [w[1] for w in chunk]])
+    report.counts["india_ids_inserted"] = sum(1 for i, _ in writes if i not in existing)
+    report.counts["india_ids_updated"] = sum(1 for i, _ in writes if i in existing)
+
+
+def _person_for(
+    email: str | None, name: str | None, person_ids: dict[str, int], owner_of: dict[str, int | None]
+) -> int | None:
+    if email:
+        pid = person_ids.get(email.strip().lower())
+        if pid is not None:
+            return pid
+    return owner_of.get(alias_key(name) or "")
+
+
+def _write_calls(
+    conn: psycopg.Connection,
+    rows: list[CallRow],
+    lead_ids: set[str],
+    suppressed: set[str],
+    person_ids: dict[str, int],
+    owner_of: dict[str, int | None],
+    settings: FactsSettings,
+    report: FactsReport,
+) -> None:
+    valid, rejected, unknown_lead = [], 0, 0
+    for row in rows:
+        _aware(row.started_at, "call started_at")
+        if row.started_at is None or not _CALL_ID_RE.fullmatch(row.call_id or ""):
+            rejected += 1
+        elif row.lead_id in suppressed or row.lead_id not in lead_ids:
+            unknown_lead += 1
+        else:
+            valid.append(row)
+    calls, collapsed = dedupe_calls(valid)
+    report.counts.update(
+        calls_read=len(rows),
+        calls_rejected=rejected,
+        calls_unknown_lead=unknown_lead,
+        calls_deduped=collapsed,
+    )
+    wanted = {}
+    for c in calls:
+        duration = c.duration_ms if c.duration_ms is not None and c.duration_ms >= 0 else None
+        wanted[c.call_id] = (
+            c.lead_id,
+            _person_for(c.pa_email, c.pa_name, person_ids, owner_of),
+            c.started_at,
+            duration,
+            bool(c.connected),
+            bool(c.connected_3min),
+        )
+    existing: dict[str, tuple] = {}
+    for chunk in _chunks(sorted(wanted), settings.batch_size):
+        existing.update({r[0]: tuple(r[1:]) for r in conn.execute(_CALLS_EXISTING, [list(chunk)]).fetchall()})
+    writes = [(cid, *vals) for cid, vals in sorted(wanted.items()) if existing.get(cid) != vals]
+    _executemany(conn, _CALL_UPSERT, writes, settings.batch_size)
+    report.counts["calls_inserted"] = sum(1 for w in writes if w[0] not in existing)
+    report.counts["calls_updated"] = sum(1 for w in writes if w[0] in existing)
+    touched = sorted({w[1] for w in writes} | {existing[w[0]][0] for w in writes if w[0] in existing})
+    for chunk in _chunks(touched, settings.batch_size):
+        conn.execute(_CALL_NUMBERS, [list(chunk)])
+
+
+def _write_activity(
+    conn: psycopg.Connection,
+    rows: list[ActivityRow],
+    lead_ids: set[str],
+    suppressed: set[str],
+    person_ids: dict[str, int],
+    owner_of: dict[str, int | None],
+    settings: FactsSettings,
+    report: FactsReport,
+) -> None:
+    wanted: dict[tuple[str, str], tuple] = {}
+    rejected = unknown_lead = 0
+    for row in rows:
+        _aware(row.occurred_at, "activity occurred_at")
+        _aware(row.row_added_at, "activity row_added_at")
+        if (
+            row.source not in _ACTIVITY_SOURCES
+            or row.kind not in ACTIVITY_KINDS
+            or not row.source_id
+            or len(row.source_id) > 128
+            or row.occurred_at is None
+        ):
+            rejected += 1
+            continue
+        if row.lead_id in suppressed or row.lead_id not in lead_ids:
+            unknown_lead += 1
+            continue
+        detail = json.loads(json.dumps(row.detail or {}, default=_jsonable))
+        wanted[(row.source, row.source_id)] = (
+            row.lead_id,
+            row.occurred_at,
+            row.kind,
+            _person_for(row.actor_email, row.actor_name, person_ids, owner_of),
+            _clip(row.title, 500),
+            detail,
+        )
+    report.counts.update(
+        activity_read=len(rows), activity_rejected=rejected, activity_unknown_lead=unknown_lead
+    )
+    existing: dict[tuple[str, str], tuple] = {}
+    keys = sorted(wanted)
+    for chunk in _chunks(keys, settings.batch_size):
+        for r in conn.execute(_ACTIVITY_EXISTING, [[k[0] for k in chunk], [k[1] for k in chunk]]).fetchall():
+            existing[(r[0], r[1])] = tuple(r[2:])
+    writes = [
+        (*key, *vals[:5], Jsonb(vals[5])) for key, vals in sorted(wanted.items()) if existing.get(key) != vals
+    ]
+    _executemany(conn, _ACTIVITY_UPSERT, writes, settings.batch_size)
+    report.counts["activity_inserted"] = sum(1 for w in writes if (w[0], w[1]) not in existing)
+    report.counts["activity_updated"] = sum(1 for w in writes if (w[0], w[1]) in existing)

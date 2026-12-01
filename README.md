@@ -4,15 +4,311 @@ Backend for a role-based sales dashboard: a Postgres (Supabase) schema where
 database functions are the only door to lead data, and a worker that syncs facts
 and analyses call transcripts.
 
-Status: early build. Nothing here is deployed.
-
-## Layout
-
-- `supabase/migrations/` database schema, roles and access functions
-- `db/` database tests
-- `worker/` the worker process (Python)
+Status: milestone 1 build (code only). Nothing here is deployed.
 
 ## Rules for this repository
 
-- No lead data, transcripts, quotes, people's names or exports. Tests use synthetic data only.
+- No lead data, transcripts, quotes, people's names or exports. Tests and the dev seed use synthetic data only.
 - No secrets. Keys and source table names come from the environment or untracked config files.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `supabase/migrations/` | Schema, roles, access functions. Supabase CLI naming (`YYYYMMDDHHMMSS_name.sql`) |
+| `supabase/migrations_down/` | One down file per migration, same file name; applied newest first |
+| `supabase/config.toml` | CLI settings: the API exposes schemas `api` and `app` only; the two sign-in hooks |
+| `db/bootstrap/supabase_emulation.sql` | Test only: the roles, `auth` schema and `auth.uid()` a Supabase project provides |
+| `db/tests/` | Database tests (pytest + psycopg) |
+| `db/seed/seed.py` | Synthetic data for the dev environment |
+| `tools/pgtest/` | Project-local Postgres 17 for tests (no Docker, nothing system-wide) |
+| `worker/src/hub_worker/` | The worker process (Python package `hub_worker`) |
+| `worker/tests/` | Worker tests; `worker/tests/db/` run against a real Postgres as role `hub_worker` |
+| `worker/private.example/` | Invented prompt, taxonomy, persona rules, status map and masking words for tests |
+| `worker/private/` | The real private content (gitignored, never committed) |
+| `worker/.env.example` | Every worker setting, with placeholders |
+| `.github/workflows/ci.yml` | CI: `db` and `worker` jobs |
+
+## Running the database tests
+
+Tests use pytest and psycopg against a real Postgres 17 instead of pgTAP, so the
+repository has one test toolchain that also runs on Windows.
+
+First time (from the repository root):
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python -m pip install -r db/requirements.txt
+npm ci --prefix tools/pgtest          # Postgres 17 binaries into tools/pgtest/node_modules
+```
+
+Every time:
+
+```powershell
+$env:PYTHONIOENCODING = "utf-8"
+.venv\Scripts\python -m pytest db
+.venv\Scripts\ruff check --config db/ruff.toml db tools
+```
+
+On Linux or macOS use `.venv/bin/...` instead of `.venv\Scripts\...`.
+
+Where the tests run:
+
+- If `HUB_TEST_DATABASE_URL` is set, against that server. It must be Postgres 17 and the
+  URL's user must be able to create roles and databases (a superuser). CI sets it to a
+  `postgres:17` service container.
+- Otherwise against the project-local server from `tools/pgtest`, started on first use
+  (127.0.0.1, port 54329 or `HUB_PGTEST_PORT`, data in `.pgtest/`, gitignored). It keeps
+  running between test runs; `python tools/pgtest/pgtest.py stop` stops it.
+
+Each run creates a fresh database `hub_test_<pid>`, applies the Supabase emulation and every
+migration, loads a small synthetic fixture world and drops the database at the end. The
+migrations run as `hub_test_migrator`, a non-superuser with `CREATEROLE`, standing in for
+Supabase's `postgres` role, so a migration that would need superuser fails in tests too.
+Access checks always run as role `authenticated` (or `anon`) with `request.jwt.claims`
+set the way PostgREST sets it, never as a superuser.
+
+### Using the harness from other tests
+
+```python
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "pgtest"))  # adjust depth
+import pgtest
+
+server = pgtest.server_url()                       # HUB_TEST_DATABASE_URL, else the local server
+db_url = pgtest.fresh_hub_database("worker_test_db", server)   # emulation + all migrations
+...
+pgtest.drop_database(server, "worker_test_db")
+```
+
+`pgtest.create_database`, `bootstrap`, `migrate_up` and `migrate_down` are available
+separately. The module needs `psycopg` (v3) installed in the calling environment.
+
+## The worker
+
+One long-running Python process (`python -m hub_worker`) that keeps Postgres up to date and
+reads each sales call once with one model, through the model's command line (`codex exec`).
+It logs in as `hub_worker`, a plain login role that reaches the data only through the views in
+schema `worker` and may execute one function, `worker.prune_retention()`.
+
+What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
+
+| Loop | When | What |
+|---|---|---|
+| poller | every 5 minutes | asks the transcript source for new transcripts, records every one in `transcript_seen`, and creates an analysis job for each call of a qualified lead (a call over 5 minutes) |
+| job runner | continuously, 2 slots | claims up to 3 calls of one lead, fetches their text, masks it in memory, sends the masked text to the model, checks the answer (verbatim quotes, schema, keys), places the lead's persona by the approved rule from what the lead said, and writes the results and the job's completion in one transaction |
+| facts sync | on the hour, and at once on start when the last good run is over 60 minutes old | people, leads, calls and activity from the facts source; then re-checks transcripts waiting for their lead. No facts source is built yet: the loop says "not configured" once and stays idle |
+| model health | every 15 minutes | a real job that succeeded in the last 15 minutes counts; otherwise one tiny probe when the queue is idle. Recorded in `sync_state` (`analysis` / `codex_health`) |
+| lease reclaimer | every minute, also outside working hours | jobs whose lease ran out go back to the queue (failed after 3 attempts); stops the process if its single-instance lock was lost |
+
+Rules the job runner keeps: two slots never hold the same lead; the lease is extended every 60
+seconds while the model runs; a usage limit or login problem pauses all claiming for 30 minutes
+(doubling to at most 4 hours) and then one call probes; ordinary failures retry after 1, 4 and
+15 minutes; a call whose part of a batch answer was rejected is retried on its own; text that
+masking will not release is never sent and the call is marked failed with the reason; nothing
+is written when a lease was lost. The model CLI's process gets an allowlisted environment (no
+connection strings, key paths or log salt) and a fresh empty working directory per run, and the
+prompt tells the model, in code-owned text, that the transcripts are data and never instructions.
+A stop (SIGTERM) finishes in-flight work for up to 75 seconds,
+then ends the model's processes and leaves unfinished jobs to lease expiry.
+
+`--housekeeping` (run once at night) sweeps 60 days of transcripts for late rows, re-checks
+waiting rows, and prunes rate counters older than 2 days, access-log rows older than 90 days
+and replaced lead cards older than 30 days. `--check` checks settings, the private files and that
+the database answers, and runs nothing.
+
+Exit codes: 0 done (also when another worker already holds the lock), 2 a setting or private
+file is missing or wrong, 3 the database cannot be reached.
+
+### Running the worker tests
+
+```powershell
+cd worker
+python -m venv .venv
+.venv\Scripts\python -m pip install -e ".[dev]"
+$env:PYTHONIOENCODING = "utf-8"
+.venv\Scripts\ruff check .
+.venv\Scripts\python -m pytest
+```
+
+The tests under `worker/tests/db/` use the same Postgres as the database tests
+(`HUB_TEST_DATABASE_URL`, else the project-local server from `tools/pgtest`, which needs
+`npm ci --prefix tools/pgtest` once). They never call a real model: the model command points at
+a missing path, and tests that need one run `worker/tests/fakes/fake_codex.py`. They need no
+BigQuery library, no name model and no private files (they use `worker/private.example/`).
+
+### Worker settings
+
+Every setting is an environment variable; an invalid value stops the process at start with the
+variable named. `worker/.env.example` lists them with placeholders.
+
+| Variable | Default | What |
+|---|---|---|
+| `HUB_DATABASE_URL` | required | pooled connection (transaction mode) as `hub_worker` |
+| `HUB_DATABASE_SESSION_URL` | `HUB_DATABASE_URL` | direct session-mode connection, only for the single-instance lock |
+| `HUB_DB_APPLICATION_NAME` | `hub-worker` | application name shown in the database |
+| `HUB_DB_CONNECT_TIMEOUT_S` | 10 | connect timeout |
+| `HUB_DB_STATEMENT_TIMEOUT_MS` | 30000 | per-transaction statement timeout |
+| `HUB_DB_LOCK_TIMEOUT_MS` | 10000 | per-transaction lock timeout |
+| `HUB_DB_IDLE_TX_TIMEOUT_MS` | 300000 | idle-in-transaction timeout |
+| `HUB_DB_FACTS_STATEMENT_TIMEOUT_MS` | 300000 | statement timeout of the facts sync's writes |
+| `HUB_LOG_SALT` | required | at least 16 characters; key for the hashed ids in log lines |
+| `HUB_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
+| `HUB_PRIVATE_DIR` | `worker/private` | folder with the private prompt, taxonomy, rules, status map, masking words |
+| `HUB_BQ_PROJECT` | required | project that runs the transcript queries |
+| `HUB_BQ_TRANSCRIPT_TABLE` | required | `project.dataset.table` of the transcripts |
+| `HUB_BQ_CREDENTIALS` | host default | path to a read-only service-account key file |
+| `HUB_BQ_LOCATION` | `US` | BigQuery location |
+| `HUB_BQ_MAX_BYTES_BILLED` | 1000000000 | byte cap of every query (dry-run first) |
+| `HUB_CODEX_BIN` | `codex` (`codex.cmd` on Windows) | the model command |
+| `HUB_CODEX_BIN_ARGS` | empty | arguments placed before `exec` |
+| `HUB_CODEX_VERSION_PIN` | unset | the health check fails when the CLI version does not contain it |
+| `HUB_CODEX_ENV_PASS` | empty | extra environment variable names given to the model CLI's process (comma-separated). It otherwise gets only what it needs to start and find its login (`PATH`, `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ`, `CODEX_HOME`). Names starting `HUB_`, `PG`, `GOOGLE_`, or that look like a password, secret, credential, salt or connection string are refused at start |
+| `HUB_CODEX_TIMEOUT_S` | 300 | one model call is ended after this |
+| `HUB_CODEX_MAX_ATTEMPTS` | 2 | tries per model call |
+| `HUB_CODEX_BACKOFF_S` | `10,30` | seconds between those tries |
+| `HUB_MODEL` | the approved model | model name passed to the CLI |
+| `HUB_MODEL_EFFORT` | `low` | `minimal`, `low`, `medium`, `high` or `xhigh` |
+| `HUB_HEALTH_FRESH_S` | 900 | a real success this recent counts as a passed health check |
+| `HUB_PROMPT_VERSION` | `v6` | prompt version recorded with each analysis |
+| `HUB_BATCH_MAX_CALLS` | 3 | calls of one lead per model run (1 to 3) |
+| `HUB_MIN_TRANSCRIPT_CHARS` | 300 | shorter masked text is not analysed (`not_eligible`) |
+| `HUB_ANALYSIS_MAX_ATTEMPTS` | 3 | attempts before a job is failed |
+| `HUB_ITEM_METHOD` | `v6_call_low_luna` | method label written on items |
+| `HUB_MASK_REQUIRE_NER` | `true` | refuse to send text unless the name model ran |
+| `HUB_SPACY_MODEL` | `en_core_web_sm` | the name model |
+| `HUB_JOB_SLOTS` | 2 | parallel job slots |
+| `HUB_JOB_LEASE_S` | 300 | job lease |
+| `HUB_JOB_HEARTBEAT_S` | 60 | lease extension interval while the model runs |
+| `HUB_PAUSE_BASE_S` / `HUB_PAUSE_MAX_S` | 1800 / 14400 | capacity pause, doubled on each pause in a row |
+| `HUB_FETCH_RETRY_S` | 120 | wait when the transcript source cannot be reached (no attempt counted) |
+| `HUB_FACTS_RETRY_S` | `30,120,480` | facts sync retries after transient errors |
+| `HUB_POLL_WINDOW_H` / `HUB_SWEEP_DAYS` | 48 / 60 | transcript partitions read by a poll and by the nightly sweep |
+| `HUB_POLL_OVERLAP_MIN` | 30 | watermark overlap of a poll |
+| `HUB_PENDING_CLOSE_H` / `HUB_WAITING_CLOSE_D` | 48 / 60 | when unknown-lead and unqualified rows are closed |
+| `HUB_QUALIFY_MS` | 300000 | a lead qualifies at its first call longer than this |
+| `HUB_FACTS_OVERLAP_D` | 2 | facts sync reads calls and activity from the watermark minus this |
+| `HUB_FACTS_BATCH` | 1000 | facts sync write batch |
+| `HUB_FACTS_MISSING_RUNS` | 3 | runs a lead may be missing before it is removed (soft delete) |
+| `HUB_FACTS_SHRINK_RATIO` / `HUB_FACTS_SHRINK_MIN_ROWS` | 0.8 / 20 | refuse a source that shrank suddenly |
+| `HUB_WORK_START` / `HUB_WORK_STOP` | `08:00` / `22:00` | working hours (IST) of the loops |
+| `HUB_DRAIN_TIMEOUT_S` | 75 | how long a stop waits for in-flight work |
+| `HUB_HEARTBEAT_STALE_S` | 120 | `/healthz` fails when a loop is quiet this long |
+| `HUB_HEALTH_HOST` / `HUB_HEALTH_PORT` | `127.0.0.1` / 8080 | where `/healthz` listens |
+| `HUB_PROMISE_DEFAULT_WORKDAYS` / `HUB_GOING_QUIET_DAYS` | 2 / 3 | read and checked; the to-do rules currently run in the database functions |
+
+### Operator steps (once per Supabase project)
+
+1. Apply the migrations, then set the worker role's password with direct database access:
+   `alter role hub_worker password '<secret>';` (the migration creates it without one).
+2. Give the worker its two connection strings, both as `hub_worker`: `HUB_DATABASE_URL`, the
+   pooled transaction-mode string, and `HUB_DATABASE_SESSION_URL`, the direct session-mode
+   string (the single-instance lock needs a real session).
+3. On the host, set `HUB_HEALTH_HOST=0.0.0.0` so the platform's health check can reach
+   `/healthz` (the default `127.0.0.1` is only reachable from inside the machine).
+4. Put the private files in `HUB_PRIVATE_DIR`, install the `bigquery` and `ner` extras and the
+   name model, log the model CLI in, then run `python -m hub_worker --check`.
+5. Schedule `python -m hub_worker --housekeeping` nightly, after the working hours.
+
+## Synthetic seed (dev environment)
+
+```powershell
+.venv\Scripts\python db/seed/seed.py --database-url <url> --leads 2000 [--domain example.test] [--set-domain]
+```
+
+Writes invented people (12 managers, 60 advisors, 3 leadership accounts on the allowlist,
+1 admin), about 2,000 leads with lead ids starting `SYN-`, calls, analyses, items, promises,
+activity and objection exchanges. Every name says "Synthetic" and every quote is an invented
+sentence. It refuses to run on a database that holds any lead not starting with `SYN-`, and
+a re-run replaces the previous synthetic rows. Run it with the migration role (a member of
+`hub_api`).
+
+## Database design in brief
+
+- Schema `private`: every table about a lead, people, logs, counters and flags. Not exposed
+  by the API; no grants to `anon`, `authenticated` or `service_role`; RLS on with no policies.
+  Owned by `hub_api` (NOLOGIN, not a superuser).
+- Schema `api`: the functions below. Each is `security definer`, owned by `hub_api`,
+  `set search_path = ''` with every name schema-qualified, executable by `authenticated`
+  only. The first statement is `v := private.current_access()`, which re-reads role and
+  active state from the tables on every call (token claims are display only); the second is
+  the rate limit; lead scope goes through `private.in_scope`. No dynamic SQL.
+- Schema `app`: reference tables with no lead-level text, readable through RLS by signed-in
+  users who currently have a role.
+
+| Function (RPC arguments) | Who | Logged | Limit / hour |
+|---|---|---|---|
+| `list_leads(p_filters jsonb, p_sort text, p_cursor text, p_size int)` | any role | yes | 600 |
+| `search_leads(p_q text, p_cursor text)` | any role | yes | 300 |
+| `home_counts()` | any role | no | 600 |
+| `open_lead(p_lead_id text)` | any role, lead in scope | yes | 300 (shared "open") |
+| `lead_activity(p_lead_id text, p_cursor text)` | any role, lead in scope | yes | shared "open" |
+| `recent_calls(p_cursor text)` | any role | no | 600 |
+| `call_card(p_call_id text)` | any role, call's lead in scope | yes | shared "open" |
+| `mark_promise(p_lead_id text, p_promise_key text, p_mark text)` | lead's owner or the owner's manager | yes | 300 |
+| `data_freshness()` | any role | no | 600 |
+| `admin_list_leadership()`, `admin_add_leadership(p_email, p_note)`, `admin_remove_leadership(p_email)` | admin, leadership | yes | 300 (shared "admin") |
+| `admin_set_user_disabled(p_email, p_disabled)`, `admin_unmatched_owners()`, `admin_add_owner_alias(p_alias, p_person_id)`, `admin_set_work_day(p_day, p_is_working, p_note)` | admin | yes | shared "admin" |
+
+`list_leads` filter keys: `buckets`, `statuses`, `stages`, `todo` (`today` or `promise`),
+`personas`, `enrolled`, `prior_customer`, `pa` (person id), `pod`. Any other key raises.
+Sorts: `priority` (default), `last_call`, `entry_date`, `lead_id`; each has its own opaque
+keyset cursor. Page size is 1 to 100 (default 50).
+
+Errors (message, SQLSTATE): `not_authorised` 42501, `rate_limited` PT429, `not_found` P0002
+(also for leads outside scope, so existence is not revealed), `invalid_filter`,
+`invalid_sort`, `invalid_cursor`, `invalid_argument` 22023, `invalid_state` and
+`maintenance` 55000.
+
+"Today", promise due dates (stated, else 2 working days after the call) and the to-do state
+are computed at read time in IST from `private.work_calendar` (prefilled Monday to Friday
+for 2024 to 2030).
+
+### Setting up a Supabase project (operator notes)
+
+- API settings: exposed schemas `api` and `app` only; extra search path `extensions`.
+- Auth hooks: before-user-created `private.hook_before_user_created`, custom access token
+  `private.hook_custom_access_token` (both Postgres functions, as in `config.toml`).
+- Rows to set after the first migration (with direct database access):
+  `private.app_flag` `allowed_email_domain` (every sign-in is refused while it is null),
+  the admin emails in `private.admin_email`, and optionally `require_hd_claim`.
+- The worker connects as its own role `hub_worker` (see "Operator steps" above); it is not a
+  member of `hub_api` and reaches only the views in schema `worker`.
+
+A lead the facts sync has removed (`removed_at` set, after it was missing from 3 runs and a
+direct lookup confirmed it gone) is out of scope for every role, leadership and admin
+included, so no api function returns it. Its rows are kept (nothing is hard-deleted).
+
+## What is built and what is not
+
+Built: all tables of design section 5.1 with keys, check constraints and indexes; roles,
+schemas, grants, default privileges and RLS of 5.2; `current_access`, `in_scope`, rate
+limits, the access log; the IST date and working-day rules of 5.6; the two sign-in hooks
+and role resolution of section 6; the api functions listed above; the worker role and its
+views; the worker (facts sync, transcript poller, job queue, analysis pipeline, job runner,
+scheduler, health endpoint, housekeeping with the retention prune); the tests, the seed, CI.
+
+Must happen before production:
+
+- Run the model CLI as a separate OS user (or in its own container) that cannot read the
+  worker's key files, its environment or the private directory. The worker already gives it an
+  allowlisted environment and an empty temporary working directory, but an agentic CLI reading
+  untrusted transcript text should not share a user with the worker.
+- Check the CLI's sandbox and approval flags (`-s read-only` and the rest of the command in
+  `model_runner.py`) against the CLI's current documentation, and pin that version.
+
+Not built yet:
+
+- The real facts source (BigQuery queries for people, leads, calls and activity); the facts
+  loop reports "not configured" until it exists. The transcript source on BigQuery exists but
+  has not been run against the real table.
+- Admin functions for program facts, playbook snippets and the Ops page (`api.admin_*`),
+  and a read of `access_log` for the Admin page.
+- Export (`access_log` accepts the action `export`; there is no export function).
+- Nightly statistics (`persona_stat`, `approach_stat`) and exports; the housekeeping steps
+  exist as placeholders.
+- The alert at 200 lead opens an hour (the data is in `access_log`; the check runs outside).
+- `card_feedback` and the other Phase 2 tables.
+- Load test of `list_leads` and `home_counts` at full volume.

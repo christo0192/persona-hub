@@ -1,0 +1,17 @@
+{
+  "format": "persona_rules/1",
+  "_note": "Invented personas and rules for tests. The real tables live in worker/private/persona_rules.json.",
+  "rules_version": "example-rules-1",
+  "personas": [
+    {"code": "P91", "name": "Example Restarter", "one_liner": "Lost their job and wants back in."},
+    {"code": "P92", "name": "Example Climber", "one_liner": "Stuck and underpaid, wants the next level."},
+    {"code": "P93", "name": "Example Explorer", "one_liner": "Curious about a new field."},
+    {"code": "P94", "name": "Example Mover", "one_liner": "Wants out of a role with no future."}
+  ],
+  "pain_rules": {"PAIN_E01": "P91", "PAIN_E02": "P92"},
+  "pain_by_motivation": {
+    "PAIN_E03": {"by_motivation": {"MOT_E02": "P92", "MOT_E03": "P93"}, "default": "P94"}
+  },
+  "motivation_rules": {"MOT_E01": "P91", "MOT_E03": "P93", "MOT_E04": "P94"},
+  "form_laid_off_category": "PAIN_E01"
+}
