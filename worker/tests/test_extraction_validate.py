@@ -22,7 +22,7 @@ from hub_worker.extraction.validate import (
 from hub_worker.masking import Masker, MaskWords
 from hub_worker.persona import PersonaRules, assign_persona
 
-CODES = ["X01", "X02", "X03", "X04"]
+CODES = ["P91", "P92", "P93", "P94"]
 OPEN = LeadContext(
     open_promises=(
         OpenPromise("PR-1", "advisor", "send the brochure", date(2026, 11, 25), None),
@@ -82,7 +82,7 @@ class TestValidAnswer:
         a = one(env, section_1())
         items = a.persona_items("lead-1", CALL_1_START)
         p = assign_persona(items, env["rules"], calls=[a.call_signal(CALL_1_START)])
-        assert (p.persona_code, p.anchor_category) == ("X01", "PAIN_E01")
+        assert (p.persona_code, p.anchor_category) == ("P91", "PAIN_E01")
         assert any(i.source == "confirmed_summary" for i in items)
 
     def test_fenced_answer_is_accepted(self, env: dict[str, Any]) -> None:

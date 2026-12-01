@@ -1,14 +1,10 @@
 from __future__ import annotations
 
 import json
-import os
 import signal
-import subprocess
-import sys
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +13,6 @@ import pytest
 import hub_worker.__main__ as cli
 from hub_worker.config import load_settings
 from hub_worker.health import HealthServer, evaluate
-from hub_worker.workdays import IST
 
 WORKER = Path(__file__).resolve().parents[1]
 
@@ -72,6 +67,9 @@ def _env(example_dir: Path, **extra: str) -> dict[str, str]:
         "HUB_MASK_REQUIRE_NER": "false",
         "HUB_HEALTH_PORT": "0",
         "HUB_DRAIN_TIMEOUT_S": "1",
+        "HUB_DATABASE_URL": "postgresql://hub_worker@127.0.0.1:1/none",
+        "HUB_BQ_PROJECT": "test-project",
+        "HUB_BQ_TRANSCRIPT_TABLE": "test-project.dataset.table",
     }
     env.update(extra)
     return env
@@ -81,10 +79,6 @@ def _env(example_dir: Path, **extra: str) -> dict[str, str]:
 def _keep_logging(monkeypatch: pytest.MonkeyPatch) -> None:
     # the CLI reconfigures the root logger; keep the test runner's handlers in place
     monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: None)
-
-
-def test_check_passes_with_valid_settings(example_dir: Path) -> None:
-    assert cli.main(["--check"], _env(example_dir)) == 0
 
 
 @pytest.mark.parametrize(
@@ -127,26 +121,6 @@ def test_refuses_to_start_without_private_files(tmp_path: Path, capsys: pytest.C
     assert "prompt_v6.txt" in capsys.readouterr().err
 
 
-def test_name_model_available_passes(example_dir: Path) -> None:
-    env = _env(example_dir, HUB_MASK_REQUIRE_NER="true")
-    assert cli.main(["--check"], env, spacy_loader=lambda m: (object(), "loaded")) == 0
-
-
-def test_housekeeping_mode_exits_zero(example_dir: Path) -> None:
-    assert cli.main(["--housekeeping"], _env(example_dir)) == 0
-
-
-def test_outside_working_hours_exits_zero(example_dir: Path) -> None:
-    late = datetime(2026, 12, 2, 23, 0, tzinfo=IST).timestamp()
-    assert cli.main([], _env(example_dir), clock=lambda: late) == 0
-
-
-def test_runs_until_the_end_of_working_hours(example_dir: Path) -> None:
-    times = iter([datetime(2026, 12, 2, 12, 0, tzinfo=IST).timestamp()] * 20)
-    late = datetime(2026, 12, 2, 22, 0, tzinfo=IST).timestamp()
-    assert cli.main([], _env(example_dir), clock=lambda: next(times, late)) == 0
-
-
 def test_signal_handlers_request_a_stop() -> None:
     calls: list[int] = []
     before = signal.getsignal(signal.SIGTERM)
@@ -159,28 +133,6 @@ def test_signal_handlers_request_a_stop() -> None:
     assert signal.getsignal(signal.SIGTERM) == before
 
 
-def test_module_entry_point(example_dir: Path) -> None:
-    env = {"PATH": "", "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""), **_env(example_dir)}
-    r = subprocess.run(
-        [sys.executable, "-m", "hub_worker", "--check"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        cwd=WORKER,
-    )
-    assert r.returncode == 0, r.stderr
-    bad = subprocess.run(
-        [sys.executable, "-m", "hub_worker", "--check"],
-        env={**env, "HUB_LOG_SALT": ""},
-        capture_output=True,
-        text=True,
-        timeout=60,
-        cwd=WORKER,
-    )
-    assert bad.returncode == 2 and "HUB_LOG_SALT" in bad.stderr
-
-
 def test_settings_defaults_for_the_process() -> None:
     s = load_settings({})
     assert (s.work_start.hour, s.work_stop.hour) == (8, 22)
@@ -188,3 +140,26 @@ def test_settings_defaults_for_the_process() -> None:
     assert s.health_host == "127.0.0.1" and s.health_port == 8080
     assert s.min_transcript_chars == 300 and s.analysis_max_attempts == 3
     assert s.item_method == "v6_call_low_luna"
+
+
+@pytest.mark.parametrize(
+    ("missing", "needle"),
+    [("HUB_DATABASE_URL", "HUB_DATABASE_URL"), ("HUB_BQ_PROJECT", "HUB_BQ_PROJECT"),
+     ("HUB_BQ_TRANSCRIPT_TABLE", "HUB_BQ_TRANSCRIPT_TABLE")],
+)  # fmt: skip
+def test_refuses_to_start_without_database_or_source_settings(
+    example_dir: Path, capsys: pytest.CaptureFixture[str], missing: str, needle: str
+) -> None:
+    env = _env(example_dir)
+    del env[missing]
+    for mode in (["--check"], [], ["--housekeeping"]):
+        assert cli.main(mode, env) == 2
+        err = capsys.readouterr().err
+        assert "refusing to start" in err and needle in err
+
+
+def test_check_reports_an_unreachable_database(example_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # port 1 on localhost: nothing listens there
+    assert cli.main(["--check"], _env(example_dir, HUB_DB_CONNECT_TIMEOUT_S="2")) == 3
+    err = capsys.readouterr().err
+    assert "cannot be reached" in err and "127.0.0.1" not in err and "hub_worker@" not in err

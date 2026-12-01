@@ -1,6 +1,7 @@
--- Down for 20261202000600_worker_access.sql (drops the worker views, the added columns and,
--- when nothing else in the cluster depends on it, the hub_worker role).
+-- Down for 20261202000600_worker_access.sql (drops the prune function, the worker views, the
+-- added columns and, when nothing else in the cluster depends on it, the hub_worker role).
 
+drop function if exists worker.prune_retention();
 drop view if exists worker.approach_stat;
 drop view if exists worker.persona_stat;
 drop view if exists worker.persona;
@@ -33,11 +34,9 @@ alter table if exists private.transcript_seen
 
 drop index if exists private.analysis_job_lease_idx;
 drop index if exists private.analysis_job_lead_ready_idx;
-alter table if exists private.analysis_job drop column if exists lead_id;
-
-alter table if exists private.lead
-  drop column if exists removed_at,
-  drop column if exists missing_runs;
+alter table if exists private.analysis_job
+  drop column if exists retry_alone,
+  drop column if exists lead_id;
 
 -- The role is cluster-wide. It is dropped only when nothing in another database still
 -- depends on it.

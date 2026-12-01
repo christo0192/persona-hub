@@ -46,16 +46,16 @@ def it(
 
 class TestPlace:
     def test_pain_rule(self, rules: PersonaRules) -> None:
-        assert rules.place("pain", "PAIN_E01", []) == "X01"
+        assert rules.place("pain", "PAIN_E01", []) == "P91"
         assert rules.place("pain", "PAIN_E09", []) is None
 
     def test_pain_by_motivation_tries_motivations_in_code_order(self, rules: PersonaRules) -> None:
-        assert rules.place("pain", "PAIN_E03", ["MOT_E03", "MOT_E02"]) == "X02"
-        assert rules.place("pain", "PAIN_E03", ["MOT_E03"]) == "X03"
-        assert rules.place("pain", "PAIN_E03", ["MOT_E01"]) == "X04"  # the default
+        assert rules.place("pain", "PAIN_E03", ["MOT_E03", "MOT_E02"]) == "P92"
+        assert rules.place("pain", "PAIN_E03", ["MOT_E03"]) == "P93"
+        assert rules.place("pain", "PAIN_E03", ["MOT_E01"]) == "P94"  # the default
 
     def test_motivation_rule(self, rules: PersonaRules) -> None:
-        assert rules.place("motivation", "MOT_E04", []) == "X04"
+        assert rules.place("motivation", "MOT_E04", []) == "P94"
         assert rules.place("motivation", "MOT_E02", []) is None
 
     def test_coverage(self, rules: PersonaRules) -> None:
@@ -67,7 +67,7 @@ class TestApprovedLeadRule:
     def test_primary_item_counts_double(self, rules: PersonaRules) -> None:
         items = [it(1, "pain", "PAIN_E01"), it(2, "pain", "PAIN_E02", primary=True)]
         p = assign_persona(items, rules, method="approved_lead")
-        assert (p.anchor_category, p.persona_code, p.how) == ("PAIN_E02", "X02", "pain")
+        assert (p.anchor_category, p.persona_code, p.how) == ("PAIN_E02", "P92", "pain")
         assert [r.score for r in p.scores["pain"]] == [2, 1]
 
     def test_covered_beats_a_higher_score(self, rules: PersonaRules) -> None:
@@ -168,12 +168,12 @@ class TestRCall:
 class TestFallThrough:
     def test_motivation_anchor_needs_a_covered_motivation(self, rules: PersonaRules) -> None:
         p = assign_persona([it(1, "motivation", "MOT_E02"), it(2, "motivation", "MOT_E04")], rules)
-        assert (p.persona_code, p.how, p.anchor_kind) == ("X04", "motivation", "motivation")
+        assert (p.persona_code, p.how, p.anchor_kind) == ("P94", "motivation", "motivation")
 
     def test_pain_by_motivation_uses_the_leads_motivations(self, rules: PersonaRules) -> None:
         items = [it(1, "pain", "PAIN_E03"), it(2, "motivation", "MOT_E03")]
         p = assign_persona(items, rules)
-        assert (p.persona_code, p.motivations) == ("X03", ("MOT_E03",))
+        assert (p.persona_code, p.motivations) == ("P93", ("MOT_E03",))
 
     def test_uncovered_pain_is_no_matching_persona(self, rules: PersonaRules) -> None:
         p = assign_persona([it(1, "pain", "PAIN_E09"), it(1, "motivation", "MOT_E01")], rules)
@@ -182,7 +182,7 @@ class TestFallThrough:
     def test_lead_form_comes_after_motivation(self, rules: PersonaRules) -> None:
         items = [it(1, "motivation", "MOT_E02")]
         p = assign_persona(items, rules, laid_off=True)
-        assert (p.persona_code, p.how, p.anchor_category) == ("X01", "form", "PAIN_E01")
+        assert (p.persona_code, p.how, p.anchor_category) == ("P91", "form", "PAIN_E01")
         p2 = assign_persona([it(1, "motivation", "MOT_E03")], rules, laid_off=True)
         assert p2.how == "motivation"
 
@@ -192,11 +192,11 @@ class TestFallThrough:
 
     def test_best_fit_hint_of_the_latest_call_is_provisional(self, rules: PersonaRules) -> None:
         calls = [
-            CallSignal("call-1", T0, persona_hint="X02"),
-            CallSignal("call-2", T0 + timedelta(days=1), persona_hint="X03"),
+            CallSignal("call-1", T0, persona_hint="P92"),
+            CallSignal("call-2", T0 + timedelta(days=1), persona_hint="P93"),
         ]
         p = assign_persona([], rules, lead_id="L1", calls=calls)
-        assert (p.persona_code, p.persona_suggested, p.how) == (PROV, "X03", "best_fit")
+        assert (p.persona_code, p.persona_suggested, p.how) == (PROV, "P93", "best_fit")
         p2 = assign_persona([], rules, lead_id="L1", calls=[CallSignal("c", T0, persona_hint="NONE")])
         assert (p2.persona_code, p2.how) == (NCP, "no_clear_persona")
         with pytest.raises(ValueError, match="hint"):
@@ -206,7 +206,7 @@ class TestFallThrough:
         items = [it(1, "pain", "PAIN_E02", source="confirmed_summary"), it(1, "motivation", "MOT_E02")]
         assert assign_persona(items, rules).persona_code == INSUF
         p = assign_persona(items, rules, options=RuleOptions(confirmed_summaries=True))
-        assert (p.persona_code, p.how) == ("X02", "confirmed_summary")
+        assert (p.persona_code, p.how) == ("P92", "confirmed_summary")
         # stated evidence always ranks first; the lead form ranks before confirmed summaries
         p2 = assign_persona(items, rules, laid_off=True, options=RuleOptions(confirmed_summaries=True))
         assert p2.how == "form"
@@ -244,7 +244,7 @@ class TestValidation:
         p = assign_persona([it(1, "pain", "PAIN_E03", True), it(2, "motivation", "MOT_E02")], rules)
         rec = json.loads(json.dumps(p.to_record()))
         assert rec["anchor"] == {"kind": "pain", "category": "PAIN_E03", "call_id": "call-1"}
-        assert rec["persona_code"] == "X02" and rec["how"] == "pain" and rec["method"] == "r_call"
+        assert rec["persona_code"] == "P92" and rec["how"] == "pain" and rec["method"] == "r_call"
         assert rec["scores"]["pain"][0]["primary"] is True
 
 
@@ -253,22 +253,25 @@ class TestRulesFile:
         return {
             "format": "persona_rules/1",
             "rules_version": "t",
-            "personas": [{"code": "A"}, {"code": "B"}],
-            "pain_rules": {"P1": "A"},
+            "personas": [{"code": "P01"}, {"code": "P02"}],
+            "pain_rules": {"P1": "P01"},
             "pain_by_motivation": {},
-            "motivation_rules": {"M1": "B"},
+            "motivation_rules": {"M1": "P02"},
             "form_laid_off_category": "P1",
         }
 
     def test_valid(self) -> None:
-        assert PersonaRules.from_dict(self.base()).personas == ("A", "B")
+        assert PersonaRules.from_dict(self.base()).personas == ("P01", "P02")
 
     @pytest.mark.parametrize(
         ("change", "message"),
         [
             ({"pain_rules": {"P1": "Z"}}, "unknown persona"),
-            ({"personas": [{"code": "A"}, {"code": "A"}]}, "unique"),
-            ({"personas": [{"code": "A"}, {"code": "B"}, {"code": "PROV"}]}, "group codes"),
+            ({"personas": [{"code": "P01"}, {"code": "P01"}]}, "unique"),
+            ({"personas": [{"code": "P01"}, {"code": "P02"}, {"code": "PROV"}]}, "group codes"),
+            ({"personas": [{"code": "P01"}, {"code": "P02"}, {"code": "INSUF"}]}, "group codes"),
+            ({"personas": [{"code": "P01"}, {"code": "P02"}, {"code": "A"}]}, "look like P01"),
+            ({"personas": [{"code": "P01"}, {"code": "P02"}, {"code": "P100"}]}, "look like P01"),
             ({"pain_by_motivation": {"P1": {"by_motivation": {}, "default": None}}}, "both"),
             ({"form_laid_off_category": "P9"}, "form_laid_off_category"),
         ],

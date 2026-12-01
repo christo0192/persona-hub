@@ -154,6 +154,7 @@ class Scheduler:
         step_s: float = 1.0,
         drain_s: float = 75.0,
         drain_clock: Callable[[], float] = time.monotonic,
+        on_drain_timeout: Callable[[], None] | None = None,
     ) -> None:
         names = [lp.name for lp in loops]
         if not names or len(set(names)) != len(names):
@@ -166,6 +167,7 @@ class Scheduler:
         self.step_s = step_s
         self.drain_s = drain_s
         self._drain_clock = drain_clock
+        self._on_drain_timeout = on_drain_timeout
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
         now = clock()
@@ -276,6 +278,7 @@ class Scheduler:
 
     def _drain(self) -> int:
         deadline = self._drain_clock() + self.drain_s
+        abandoned = False
         with self._changed:
             while True:
                 busy = sorted(n for n, st in self._states.items() if st.running)
@@ -284,8 +287,16 @@ class Scheduler:
                 remaining = deadline - self._drain_clock()
                 if remaining <= 0:
                     log.warning("drain time over; leaving in-flight loops: %s", ",".join(busy))
+                    abandoned = True
                     break
                 self._changed.wait(min(remaining, 1.0))
+        if abandoned and self._on_drain_timeout is not None:
+            # e.g. end the model's child processes, so nothing outlives the process; the jobs
+            # those loops held come back through lease expiry (design 7.12)
+            try:
+                self._on_drain_timeout()
+            except Exception:
+                log.error("the drain-timeout hook failed", exc_info=True)
         log.info("scheduler stopped")
         return 0
 

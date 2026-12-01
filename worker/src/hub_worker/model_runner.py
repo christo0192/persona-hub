@@ -35,6 +35,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -179,6 +180,27 @@ class CodexRunner:
         self._sleep = sleep
         self._clock = clock
         self.last_success_at: float | None = None  # wall-clock time of the last good real job
+        # live model processes, so a stop that cannot wait can end them (design 7.12)
+        self._procs: set[subprocess.Popen[str]] = set()
+        self._procs_lock = threading.Lock()
+        self._aborted = False
+
+    @property
+    def aborted(self) -> bool:
+        return self._aborted
+
+    def terminate_all(self) -> int:
+        """End every running model process tree and refuse to start new ones. Used when the
+        process must stop before in-flight work finishes; the jobs come back by lease expiry.
+        Returns how many processes were ended."""
+        with self._procs_lock:
+            self._aborted = True
+            procs = list(self._procs)
+        for proc in procs:
+            _kill_tree(proc)
+        if procs:
+            log.warning("ended %d running model processes at stop", len(procs))
+        return len(procs)
 
     def command(self) -> list[str]:
         s = self.settings
@@ -215,17 +237,30 @@ class CodexRunner:
         )
 
     def _once(self, prompt: str) -> _Attempt:
+        with self._procs_lock:
+            if self._aborted:
+                return _Attempt(RunStatus.FAILED, None, {}, "stopping")
+            try:
+                proc = self._spawn(self.command())
+            except OSError:
+                return _Attempt(RunStatus.UNAVAILABLE, None, {}, "cli_not_started")
+            self._procs.add(proc)
         try:
-            proc = self._spawn(self.command())
-        except OSError:
-            return _Attempt(RunStatus.UNAVAILABLE, None, {}, "cli_not_started")
-        try:
-            stdout, stderr = proc.communicate(input=prompt, timeout=self.settings.codex_timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_tree(proc)
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
-                proc.communicate(timeout=15)
-            return _Attempt(None, None, {}, "timeout")
+            try:
+                stdout, stderr = proc.communicate(input=prompt, timeout=self.settings.codex_timeout_s)
+            except subprocess.TimeoutExpired:
+                _kill_tree(proc)
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+                    proc.communicate(timeout=15)
+                return _Attempt(None, None, {}, "timeout")
+            except (OSError, ValueError):
+                # the process was ended under us (terminate_all) while its pipes were in use
+                return _Attempt(RunStatus.FAILED, None, {}, "stopping")
+        finally:
+            with self._procs_lock:
+                self._procs.discard(proc)
+        if self._aborted:
+            return _Attempt(RunStatus.FAILED, None, {}, "stopping")
         text, usage, errors, other = parse_events(stdout or "")
         if text:
             return _Attempt(RunStatus.OK, text, usage, "ok")

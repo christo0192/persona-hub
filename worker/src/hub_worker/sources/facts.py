@@ -53,6 +53,8 @@ class LeadRow:
     city: str | None = None
     channel: str | None = None
     course: str | None = None
+    # the lead form says the lead was laid off (the persona rule's lead-form step)
+    laid_off: bool = False
 
 
 @dataclass(frozen=True)

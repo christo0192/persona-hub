@@ -1,0 +1,422 @@
+"""The job runner (design 7.9, 7.12): claims batches of one lead, fetches their text, runs the
+analysis pipeline and turns every outcome into its queue action, in one transaction with the
+results.
+
+One `tick()` runs `slots` slots (2 by default) in parallel. Each slot has its own database
+connection and repeats claim -> process until nothing is claimable, the process is stopping, or
+the runner is aborted. `claim_batch` never gives two slots (or two worker processes) jobs of the
+same lead at once.
+
+Per batch:
+- Jobs that cannot be analysed are settled first, without fetching anything: the call is not
+  loaded (failed), it now points at a newer transcript (skipped), its lead is missing (failed) or
+  removed (skipped), or the call belongs to another lead now (failed).
+- The text is fetched through the transcript source, bounded by the source's partition column.
+  When the source cannot be reached, the jobs are delayed a little without counting an attempt.
+  A transcript the source no longer returns is retried with the queue's backoff (then failed),
+  never taken for "no transcript".
+- While the model runs, a heartbeat on its own connection extends the leases every 60 seconds.
+- Outcomes: ready -> done; no transcript -> skipped, call no_transcript; not eligible -> skipped,
+  call not_eligible; masking refused -> failed with the reason, nothing sent; failed -> failed;
+  retry -> back to the queue with the backoff (a rejected batch section is retried alone);
+  pause (usage limit, login, CLI missing) -> the job is delayed and all claiming stops for 30
+  minutes, doubling on each pause in a row up to 4 hours; after a pause, one call at a time
+  probes until a model run gets through.
+- When the batch's leases were lost meanwhile, nothing is written and the jobs still held are
+  handed back.
+- `abort()` (the drain time is over) ends the running model processes; the slots then write
+  nothing and leave their jobs to lease expiry.
+
+Logs carry keyed references and counts only.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Protocol
+
+import psycopg
+
+from hub_worker.analysis.pipeline import Deps, PipelineError, analyse_batch
+from hub_worker.analysis.rows import WriteSet
+from hub_worker.analysis.types import CallOutcome, CallToAnalyse, Outcome
+from hub_worker.config import Settings, _float, _int
+from hub_worker.db import queue, results
+from hub_worker.db.queue import DEFAULT_RETRY_DELAYS_S, Batch, Job
+from hub_worker.db.results import LeaseLost, QueuePolicy
+from hub_worker.logs import get_logger, ref
+from hub_worker.sources.transcripts import TranscriptSource, fetch_window_start
+from hub_worker.sync.poller import transcript_keys
+
+log = get_logger(__name__)
+
+
+class Abortable(Protocol):
+    def terminate_all(self) -> int: ...
+
+
+@dataclass(frozen=True)
+class RunnerSettings:
+    slots: int = 2  # design 7.12: two job slots
+    max_calls: int = 3  # design 7.9: up to 3 calls of one lead per batch
+    lease_s: float = 300.0  # design 7.12: lease of 5 minutes
+    heartbeat_s: float = 60.0  # design 7.12: extended every 60 seconds while the model runs
+    pause_base_s: float = 1800.0  # design 7.9: pause 30 minutes on a usage limit
+    pause_max_s: float = 14400.0  # doubled on each failed probe, up to 4 hours
+    fetch_retry_s: float = 120.0  # transcript source unreachable: try again soon, no attempt counted
+    qualify_ms: int = 300_000
+    max_attempts: int = 3
+    retry_delays_s: tuple[float, ...] = DEFAULT_RETRY_DELAYS_S
+
+    @property
+    def policy(self) -> QueuePolicy:
+        return QueuePolicy(self.max_attempts, self.retry_delays_s)
+
+
+def load_runner_settings(
+    settings: Settings, *, lease_s: float, qualify_ms: int, env: Mapping[str, str] | None = None
+) -> RunnerSettings:
+    env = os.environ if env is None else env
+    return RunnerSettings(
+        slots=_int(env, "HUB_JOB_SLOTS", 2, 1, 4),
+        max_calls=settings.batch_max_calls,
+        lease_s=lease_s,
+        heartbeat_s=_float(env, "HUB_JOB_HEARTBEAT_S", 60.0, 1.0, 600.0),
+        pause_base_s=_float(env, "HUB_PAUSE_BASE_S", 1800.0, 60.0, 86400.0),
+        pause_max_s=_float(env, "HUB_PAUSE_MAX_S", 14400.0, 60.0, 86400.0),
+        fetch_retry_s=_float(env, "HUB_FETCH_RETRY_S", 120.0, 1.0, 3600.0),
+        qualify_ms=qualify_ms,
+        max_attempts=settings.analysis_max_attempts,
+    )
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class _Heartbeat:
+    """Extends the batch's leases every `every_s` seconds on its own connection while the model
+    runs, and beats the loop's heartbeat with it."""
+
+    def __init__(
+        self,
+        connect: Callable[[], psycopg.Connection],
+        batch: Batch,
+        lease_s: float,
+        every_s: float,
+        beat: Callable[[], None],
+    ) -> None:
+        self._connect = connect
+        self._batch = batch
+        self._lease_s = lease_s
+        self._every_s = every_s
+        self._beat = beat
+        self._stop = threading.Event()
+        self.lost = threading.Event()
+        self.extended = 0
+        self._thread = threading.Thread(target=self._run, name="lease-heartbeat", daemon=True)
+
+    def __enter__(self) -> _Heartbeat:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._thread.join(timeout=30)
+
+    def _run(self) -> None:
+        conn: psycopg.Connection | None = None
+        try:
+            while not self._stop.wait(self._every_s):
+                try:
+                    if conn is None or conn.closed:
+                        conn = self._connect()
+                    held = queue.heartbeat(conn, self._batch, lease_s=self._lease_s)
+                    self.extended += 1
+                    self._beat()
+                    if held < len(self._batch.jobs):
+                        self.lost.set()
+                        log.warning("batch lost a lease while the model ran; its results will not be written")
+                except Exception:
+                    log.error("lease heartbeat failed; trying again at the next beat", exc_info=True)
+                    if conn is not None:
+                        conn.close()
+                    conn = None
+        finally:
+            if conn is not None:
+                conn.close()
+
+
+@dataclass
+class TickReport:
+    batches: int = 0
+    actions: Counter[str] = field(default_factory=Counter)
+
+
+class JobRunner:
+    def __init__(
+        self,
+        connect: Callable[[], psycopg.Connection],
+        source: TranscriptSource,
+        deps: Callable[[], Deps],
+        settings: RunnerSettings | None = None,
+        *,
+        worker_id: str | None = None,
+        model: Abortable | None = None,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self._connect = connect
+        self._source = source
+        self._deps = deps
+        self.settings = settings or RunnerSettings()
+        self.worker_id = worker_id or queue.make_worker_id()
+        self._model = model
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._aborted = threading.Event()
+        self._pause_level = 0
+        self._probing = False
+
+    # ------------------------------------------------------------ state shared by the slots
+    @property
+    def aborted(self) -> bool:
+        return self._aborted.is_set()
+
+    @property
+    def probing(self) -> bool:
+        with self._lock:
+            return self._probing
+
+    def abort(self) -> None:
+        """The process must stop now: end the model processes and write nothing more. Jobs in
+        flight stay running and come back through lease expiry."""
+        self._aborted.set()
+        if self._model is not None:
+            self._model.terminate_all()
+
+    def _pause_until(self) -> datetime:
+        with self._lock:
+            self._pause_level += 1
+            self._probing = True
+            seconds = min(
+                self.settings.pause_base_s * 2 ** (self._pause_level - 1), self.settings.pause_max_s
+            )
+        return self._clock() + timedelta(seconds=seconds)
+
+    def _model_got_through(self) -> None:
+        with self._lock:
+            self._pause_level = 0
+            self._probing = False
+
+    # ------------------------------------------------------------ the loop body
+    def tick(
+        self, stopping: Callable[[], bool] = lambda: False, beat: Callable[[], None] = lambda: None
+    ) -> TickReport:
+        """Work the queue with every slot until nothing is claimable or the process stops."""
+        report = TickReport()
+        threads = [
+            threading.Thread(
+                target=self._slot, args=(i, stopping, beat, report), name=f"job-slot-{i}", daemon=True
+            )
+            for i in range(self.settings.slots)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return report
+
+    def _slot(
+        self, slot: int, stopping: Callable[[], bool], beat: Callable[[], None], report: TickReport
+    ) -> None:
+        conn: psycopg.Connection | None = None
+        try:
+            conn = self._connect()
+            while not stopping() and not self.aborted:
+                probing = self.probing
+                if probing and slot != 0:
+                    return  # after a pause one call at a time probes, on slot 0
+                batch = queue.claim_batch(
+                    conn,
+                    self.worker_id,
+                    max_calls=1 if probing else self.settings.max_calls,
+                    lease_s=self.settings.lease_s,
+                )
+                if batch is None:
+                    return
+                try:
+                    actions = self.process(conn, batch, beat)
+                except Exception:
+                    # counted as an attempt, so a batch that always breaks the runner ends as failed
+                    # (visible) instead of being claimed again for ever
+                    log.error("batch failed in the runner; its calls are retried later", exc_info=True)
+                    if not self.aborted:
+                        try:
+                            results.fail_batch(conn, batch, "runner_error", self.settings.policy)
+                        except Exception:
+                            log.error("could not settle the jobs; lease expiry will", exc_info=True)
+                    return
+                with self._lock:
+                    report.batches += 1
+                    report.actions.update(actions)
+                beat()
+        except Exception:
+            log.error("job slot %d stopped on an error", slot, exc_info=True)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    # ------------------------------------------------------------ one batch
+    def _outcome(self, job: Job, outcome: Outcome, reason: str) -> CallOutcome:
+        return CallOutcome(job.call_id, job.transcript_id, outcome, reason)
+
+    def _retry(self, job: Job, reason: str) -> CallOutcome:
+        if job.attempts + 1 >= self.settings.max_attempts:
+            return self._outcome(job, Outcome.FAILED, reason)
+        return self._outcome(job, Outcome.RETRY, reason)
+
+    def _settle(
+        self,
+        conn: psycopg.Connection,
+        batch: Batch,
+        outcomes: dict[str, CallOutcome],
+        lead_id: str,
+        write_set: WriteSet | None = None,
+        pause_until: datetime | None = None,
+    ) -> Counter[str]:
+        """Apply the outcomes of the jobs in `outcomes` (and the write set) in one transaction."""
+        jobs = tuple(j for j in batch.jobs if j.call_id in outcomes)
+        if not jobs:
+            return Counter()
+        part = Batch(batch.batch_id, batch.worker_id, jobs)
+        try:
+            applied = results.apply_batch(
+                conn,
+                part,
+                write_set or WriteSet(lead_id),
+                [outcomes[j.call_id] for j in jobs],
+                policy=self.settings.policy,
+                pause_until=pause_until,
+            )
+        except LeaseLost:
+            log.warning("batch lost its lease before writing; nothing was written")
+            results.release_batch(conn, part)
+            return Counter({"lease_lost": len(jobs)})
+        return applied.actions
+
+    def process(
+        self, conn: psycopg.Connection, batch: Batch, beat: Callable[[], None] = lambda: None
+    ) -> Counter[str]:
+        """Analyse one claimed batch and settle every job of it. Returns the queue actions taken."""
+        calls = results.load_batch_calls(conn, batch)
+        lead_id = next((j.lead_id for j in batch.jobs if j.lead_id), None)
+        if lead_id is None:
+            lead_id = next((c.lead_id for c in calls.values()), None)
+        lead = results.load_lead_facts(conn, lead_id) if lead_id else None
+
+        settled: dict[str, CallOutcome] = {}
+        eligible: list[Job] = []
+        for job in batch.jobs:
+            c = calls.get(job.call_id)
+            if c is None:
+                settled[job.call_id] = self._outcome(job, Outcome.FAILED, "call_not_loaded")
+            elif c.transcript_id != job.transcript_id:
+                settled[job.call_id] = self._outcome(job, Outcome.SKIPPED, "superseded_by_newer_transcript")
+            elif lead is None or lead_id is None:
+                settled[job.call_id] = self._outcome(job, Outcome.FAILED, "lead_not_loaded")
+            elif c.lead_id != lead_id:
+                settled[job.call_id] = self._outcome(job, Outcome.FAILED, "call_lead_mismatch")
+            elif lead.removed:
+                settled[job.call_id] = self._outcome(job, Outcome.SKIPPED, "lead_removed")
+            else:
+                eligible.append(job)
+        if not eligible:
+            return self._settle(conn, batch, settled, lead_id or "unknown")
+        assert lead_id is not None
+
+        # ---- the text, bounded by the source's partition column
+        keys = {k.call_id: k for k in transcript_keys(conn, eligible)}
+        fetchable = []
+        for job in eligible:
+            k = keys.get(job.call_id)
+            if k is None or k.transcript_id != job.transcript_id:
+                settled[job.call_id] = self._outcome(job, Outcome.FAILED, "transcript_key_missing")
+            elif k.source_call_at is None:
+                settled[job.call_id] = self._outcome(job, Outcome.FAILED, "transcript_unbounded")
+            else:
+                fetchable.append(job)
+        texts = {}
+        if fetchable:
+            try:
+                wanted = [keys[j.call_id] for j in fetchable]
+                texts = self._source.fetch_text(wanted, call_window_start=fetch_window_start(wanted))
+            except Exception:
+                log.error("transcript source failed; the batch's calls wait a little", exc_info=True)
+                until = self._clock() + timedelta(seconds=self.settings.fetch_retry_s)
+                results.delay_batch(conn, batch, fetchable, until, "transcript_source_unavailable")
+                actions = self._settle(conn, batch, settled, lead_id)
+                actions["source_delayed"] += len(fetchable)
+                return actions
+
+        to_analyse: list[CallToAnalyse] = []
+        for job in fetchable:
+            found = texts.get((job.call_id, job.transcript_id))
+            if found is None:
+                settled[job.call_id] = self._retry(job, "transcript_text_missing")
+                continue
+            c = calls[job.call_id]
+            to_analyse.append(
+                CallToAnalyse(
+                    call_id=job.call_id,
+                    transcript_id=job.transcript_id,
+                    started_at=c.started_at,
+                    transcript_text=found.text,
+                    duration_ms=c.duration_ms,
+                    call_no=c.call_no,
+                    attempts=job.attempts,
+                    analysis_version=c.analysis_version,
+                    transcript_seen_at=c.transcript_seen_at,
+                )
+            )
+        if not to_analyse:
+            return self._settle(conn, batch, settled, lead_id)
+
+        # ---- the model, with the leases kept alive
+        state = results.load_lead_state(conn, lead_id, qualify_ms=self.settings.qualify_ms)
+        deps = self._deps()
+        held = Batch(
+            batch.batch_id, batch.worker_id, tuple(j for j in batch.jobs if j.call_id not in settled)
+        )
+        with _Heartbeat(self._connect, held, self.settings.lease_s, self.settings.heartbeat_s, beat) as hb:
+            try:
+                result = analyse_batch(to_analyse, state, deps)
+            except PipelineError:
+                log.error("analysis failed for %s; its calls are retried", ref("lead", lead_id))
+                result = None
+        if self.aborted:
+            return Counter({"abandoned": len(batch.jobs)})
+        if hb.lost.is_set():
+            results.release_batch(conn, batch)
+            return Counter({"lease_lost": len(batch.jobs)})
+
+        pause_until = None
+        write_set = None
+        if result is None:
+            for c in to_analyse:
+                job = next(j for j in batch.jobs if j.call_id == c.call_id)
+                settled[c.call_id] = self._retry(job, "pipeline_error")
+        else:
+            for o in result.outcomes:
+                settled[o.call_id] = o
+            write_set = result.write_set
+            if result.pause is not None:
+                pause_until = self._pause_until()
+                log.warning("model capacity paused (%s) until %s", result.pause, pause_until.isoformat())
+            elif result.model_run is not None:
+                self._model_got_through()
+        return self._settle(conn, batch, settled, lead_id, write_set, pause_until)

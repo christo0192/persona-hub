@@ -122,17 +122,21 @@ class Outcome(StrEnum):
     PAUSE = "pause"  # usage limit, account locked, not logged in, CLI missing: pause the queue
     RETRY = "retry"  # model failure or rejected answer: retry later
     FAILED = "failed"  # cannot be analysed now (attempts used up, or a fault in the inputs)
+    # closed without analysis and without touching the call (set by the job runner, never by the
+    # pipeline): the call now points at a newer transcript, or the lead was removed
+    SKIPPED = "skipped"
 
 
 # Outcome -> new call.analysis_state; None leaves the call as it is (still "analysing")
 CALL_STATE = {
     Outcome.READY: "ready",
     Outcome.NO_TRANSCRIPT: "no_transcript",
-    Outcome.NOT_ELIGIBLE: "no_transcript",
+    Outcome.NOT_ELIGIBLE: "not_eligible",
     Outcome.MASKING_REFUSED: "failed",
     Outcome.FAILED: "failed",
     Outcome.PAUSE: None,
     Outcome.RETRY: None,
+    Outcome.SKIPPED: None,
 }
 # Outcome -> suggested analysis_job.state for the caller
 JOB_STATE = {
@@ -143,6 +147,7 @@ JOB_STATE = {
     Outcome.FAILED: "failed",
     Outcome.PAUSE: "delayed",
     Outcome.RETRY: "delayed",
+    Outcome.SKIPPED: "skipped",
 }
 
 

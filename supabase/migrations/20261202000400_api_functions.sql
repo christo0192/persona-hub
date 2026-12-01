@@ -87,7 +87,7 @@ $$;
 --   statuses       text[]  exact lead status values      ("Lead status" leaves)
 --   stages         text[]  to-do states (see private.lead_state)   ("Stage")
 --   todo           text    today | promise
---   personas       text[]  P01..P99, PROV, NCP, LOG, NMP
+--   personas       text[]  P01..P99, PROV, NCP, LOG, NMP, INSUF
 --   enrolled       boolean
 --   prior_customer boolean
 --   pa             number  owner person_id
@@ -165,8 +165,8 @@ begin
   if v_todo is not null and v_todo not in ('today', 'promise') then
     raise exception 'invalid_filter' using errcode = '22023', detail = 'todo';
   end if;
-  v_personas := private.filter_text_array(v_filters, 'personas', 4);
-  if exists (select 1 from unnest(v_personas) as p (x) where p.x !~ '^(P[0-9]{2}|PROV|NCP|LOG|NMP)$') then
+  v_personas := private.filter_text_array(v_filters, 'personas', 5);
+  if exists (select 1 from unnest(v_personas) as p (x) where p.x !~ '^(P[0-9]{2}|PROV|NCP|LOG|NMP|INSUF)$') then
     raise exception 'invalid_filter' using errcode = '22023', detail = 'personas';
   end if;
   v_enrolled := private.filter_boolean(v_filters, 'enrolled');
@@ -305,9 +305,12 @@ begin
     from page pg
     left join private.person o on o.person_id = pg.owner_person_id
     left join lateral (
-      select count(*) as n, coalesce(array_agg(distinct i.category order by i.category), '{}'::text[]) as themes
+      select count(*) as n,
+             coalesce(array_agg(distinct i.category order by i.category) filter (where i.category is not null),
+                      '{}'::text[]) as themes
       from private.lead_item i
-      where i.lead_id = pg.lead_id and i.kind = 'objection'
+      -- the lead's own objections only (an item quoted from an advisor's turn is not one)
+      where i.lead_id = pg.lead_id and i.kind = 'objection' and i.source <> 'advisor_turn'
     ) as ob on true
   ) as x;
 
@@ -616,7 +619,9 @@ begin
                'minute', i.minute,
                'is_primary', i.is_primary,
                'method', i.method,
-               'provisional', i.provisional)
+               'provisional', i.provisional,
+               'what', i.what,
+               'source', i.source)
              order by i.call_started_at nulls last, i.item_id)
       from (
         select * from private.lead_item it

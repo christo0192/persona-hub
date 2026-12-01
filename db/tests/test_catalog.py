@@ -165,6 +165,36 @@ def test_private_functions_are_not_executable_by_api_roles(su):
         assert auth_admin is (signature in hooks), signature
 
 
+def test_worker_schema_functions_are_narrow(su):
+    """The worker schema holds exactly one function: the retention prune. It runs as hub_api with
+    an empty search path, takes no arguments, and only hub_worker may execute it."""
+    rows = su.execute(
+        """select p.oid, p.oid::regprocedure::text, pg_get_userbyid(p.proowner), p.prosecdef, p.proconfig,
+                  p.pronargs, p.prosrc
+           from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+           where n.nspname = 'worker'"""
+    ).fetchall()
+    assert [r[1] for r in rows] == ["worker.prune_retention()"]
+    oid, signature, owner, secdef, config, nargs, src = rows[0]
+    assert owner == "hub_api" and secdef and config == ['search_path=""'] and nargs == 0
+    body = src.lower()
+    assert not re.search(r"\bexecute\b", body) and not re.search(r"\bformat\s*\(", body)
+    public = su.execute(
+        "select count(*) from aclexplode((select proacl from pg_proc where oid = %s)) a where a.grantee = 0", [oid]
+    ).fetchone()[0]
+    assert public == 0, f"{signature}: granted to public"
+    for role in API_ROLES:
+        assert not su.execute("select has_function_privilege(%s, %s, 'execute')", [role, oid]).fetchone()[0]
+    assert su.execute("select has_function_privilege('hub_worker', %s, 'execute')", [oid]).fetchone()[0]
+    for schema in ("api", "private", "app"):
+        granted = su.execute(
+            """select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+               where n.nspname = %s and has_function_privilege('hub_worker', p.oid, 'execute')""",
+            [schema],
+        ).fetchone()[0]
+        assert granted == 0, f"hub_worker can execute a function in schema {schema}"
+
+
 def test_app_reference_tables(su):
     tables = [
         r[0]

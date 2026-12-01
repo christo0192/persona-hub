@@ -234,6 +234,37 @@ class TestGracefulStop:
         assert code == 0 and 0.15 <= took < 2.0
         assert "drain time over" in caplog.text and "work" in caplog.text
 
+    def test_the_drain_timeout_hook_runs_only_when_work_is_abandoned(self) -> None:
+        release = threading.Event()
+        hooked: list[bool] = []
+        s = Scheduler(
+            [Loop("work", lambda ctx: release.wait(10), every_s=3600)],
+            WINDOW,
+            clock=lambda: ts(12, 0),
+            step_s=0.01,
+            drain_s=0.2,
+            on_drain_timeout=lambda: hooked.append(True),
+        )
+        t = threading.Thread(target=s.run, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 5
+        while not s.stats()["work"]["running"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        s.request_stop()
+        t.join(5)
+        release.set()
+        assert hooked == [True]
+        # a drain that finishes in time does not call it
+        quiet: list[bool] = []
+        s2 = Scheduler([Loop("work", lambda ctx: None, every_s=3600)], WINDOW, clock=lambda: ts(12, 0),
+                       step_s=0.01, drain_s=1.0, on_drain_timeout=lambda: quiet.append(True))  # fmt: skip
+        t2 = threading.Thread(target=s2.run, daemon=True)
+        t2.start()
+        time.sleep(0.1)
+        s2.request_stop()
+        t2.join(5)
+        assert quiet == []
+
     def test_no_new_ticks_after_stop(self) -> None:
         runs: Counter[str] = Counter()
         clock = FakeClock(ts(9, 0))

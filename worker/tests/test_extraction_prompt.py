@@ -29,7 +29,7 @@ def call(masker: Masker, call_id: str = "00T000000000001AAA", text: str = CALL_1
 
 def test_one_call(builder: PromptBuilder, masker: Masker) -> None:
     ctx = LeadContext(
-        persona_code="X01",
+        persona_code="P91",
         anchor_category="PAIN_E01",
         open_promises=(
             OpenPromise("PR-1", "advisor", "send the fee plan", date(2026, 11, 27), date(2026, 12, 1)),
@@ -40,11 +40,11 @@ def test_one_call(builder: PromptBuilder, masker: Masker) -> None:
     assert list(p.keys) == ["C1"] and p.keys["C1"].call_id == "00T000000000001AAA"
     assert "=== CALL C1 · 2026-11-30 · 15 min ===" in p.text
     assert "=== END CALL C1 ===" in p.text
-    assert "current persona: X01 (anchor PAIN_E01)" in p.text
+    assert "current persona: P91 (anchor PAIN_E01)" in p.text
     assert "PR-1 · made by advisor on 2026-11-27 · due 2026-12-01: send the fee plan" in p.text
     assert "previous call summary: Lead asked about the fee." in p.text
     assert "- PAIN_E01 — Out of work: has no job now INCLUDES: lost a job EXCLUDES:" in p.text
-    assert "- X03 — Example Explorer: Curious about a new field." in p.text
+    assert "- P93 — Example Explorer: Curious about a new field." in p.text
     assert "{{" not in p.text and "00T000000000001AAA" not in p.text
     assert p.version.startswith("v6@") and len(p.version) == len("v6@") + 12
 
@@ -99,7 +99,7 @@ def test_context_is_checked(builder: PromptBuilder, masker: Masker, ctx: LeadCon
 
 def test_template_tokens(example_dir: Path) -> None:
     tax = Taxonomy.load(example_dir)
-    personas = [{"code": "X01", "name": "n", "one_liner": "o"}]
+    personas = [{"code": "P91", "name": "n", "one_liner": "o"}]
     PromptBuilder("{{TAXONOMY}} {{PERSONAS}} {{CALLS}}", tax, personas)
     for bad, message in [
         ("{{TAXONOMY}} {{CALLS}}", "PERSONAS"),
@@ -112,7 +112,7 @@ def test_template_tokens(example_dir: Path) -> None:
 
 def test_inserted_text_is_not_rescanned(example_dir: Path, masker: Masker) -> None:
     tax = Taxonomy.load(example_dir)
-    personas = [{"code": "X01", "name": "has {{CALLS}} in it", "one_liner": "o"}]
+    personas = [{"code": "P91", "name": "has {{CALLS}} in it", "one_liner": "o"}]
     b = PromptBuilder("{{PERSONAS}}|{{TAXONOMY}}|{{CALLS}}", tax, personas, require_ner=False)
     text = b.build([call(masker)]).text
     assert text.count("=== CALL C1") == 1 and "has {{CALLS}} in it" in text

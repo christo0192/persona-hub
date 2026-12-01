@@ -106,6 +106,8 @@ class ExtractedItem:
     is_primary: bool
     speaker: str | None  # lead | advisor | generic | unknown, or None when not on one line
     source: str | None = None  # skill gaps
+    # the quote lies only in advisor turns: not the lead's words, so never scored for a persona
+    in_advisor_turn: bool = False
     outcome: str | None = None  # objections
     advisor_turn: str | None = None  # objections: cut from the transcript by code
     advisor_turn_check: str | None = None
@@ -171,7 +173,18 @@ class CallAnalysis:
         return None if not checked else self.checks.get("quotes_passed", 0) / checked
 
     def persona_items(self, lead_id: str, started_at: datetime) -> list[Item]:
-        out = [Item(lead_id, self.call_id, started_at, x.kind, x.category, x.is_primary) for x in self.items]
+        out = [
+            Item(
+                lead_id,
+                self.call_id,
+                started_at,
+                x.kind,
+                x.category,
+                x.is_primary,
+                "advisor_turn" if x.in_advisor_turn else "stated",
+            )
+            for x in self.items
+        ]
         out += [
             Item(lead_id, self.call_id, started_at, c.kind, c.category, False, "confirmed_summary")
             for c in self.confirmed
@@ -263,6 +276,7 @@ def _items(section: dict[str, Any], taxonomy: Taxonomy, chk: _Checker) -> list[E
                     category=category,
                     is_primary=primary,
                     speaker=chk.t.speaker_of(x["quote"]),
+                    in_advisor_turn=chk.t.only_in_advisor_turns(x["quote"]),
                     source=x.get("source"),
                     outcome=x.get("outcome"),
                     advisor_turn=advisor_turn,

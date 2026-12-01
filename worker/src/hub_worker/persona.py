@@ -31,6 +31,7 @@ The category-to-persona tables are real content and are loaded from `persona_rul
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -41,7 +42,12 @@ from typing import Any
 from hub_worker.private_content import PERSONA_RULES, PrivateContentError, PrivateDir, require_keys
 
 KINDS = ("pain", "motivation", "gap", "outcome", "objection", "question")
-SOURCES = ("stated", "confirmed_summary")
+# Whose words an item rests on. Personas come only from what the lead says: "stated" items (the
+# lead's own words) are scored; "confirmed_summary" items only under their own option (O3, off);
+# "advisor_turn" items (the quote lies in an advisor's turn) are never scored.
+SOURCES = ("stated", "confirmed_summary", "advisor_turn")
+# what private.lead_persona.persona_code and persona_suggested accept for a persona
+PERSONA_CODE_RE = re.compile(r"P[0-9]{2}")
 
 # Group codes for leads that are not counted in a persona (the prototype's codes, plus INSUF).
 PROV = "PROV"  # best fit, shown as Provisional; persona_suggested holds the suggestion
@@ -136,6 +142,12 @@ class PersonaRules:
         bad = [c for c in codes if c in (*GROUP_CODES, HINT_NONE)]
         if bad:
             raise PrivateContentError(f"{PERSONA_RULES}: persona codes clash with group codes: {bad}")
+        unstorable = [c for c in codes if not PERSONA_CODE_RE.fullmatch(c)]
+        if unstorable:
+            raise PrivateContentError(
+                f"{PERSONA_RULES}: persona codes must look like P01 (the database stores only that form): "
+                f"{unstorable}"
+            )
         known = set(codes)
 
         def target(where: str, value: object) -> str:

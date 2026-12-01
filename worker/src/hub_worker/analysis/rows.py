@@ -22,12 +22,22 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-ANALYSIS_STATES = ("logged", "waiting_transcript", "analysing", "ready", "no_transcript", "failed")
+ANALYSIS_STATES = (
+    "logged",
+    "waiting_transcript",
+    "analysing",
+    "ready",
+    "no_transcript",
+    "not_eligible",
+    "failed",
+)
 PROMISE_STATES = ("open", "kept_in_call", "superseded")
 TRANSCRIPT_SOURCE = "bq_transcript"
 EVENT_SOURCE = "persona_hub"
-# Not in the kind list of design 5.1 yet; the schema needs it (see the build report).
+# An activity kind added to the list of design 5.1 (private.activity_event.kind accepts it).
 EVENT_KIND_PERSONA_CHANGE = "persona_change"
+# lead_item.source: whose words an item rests on
+ITEM_SOURCES = ("stated", "confirmed_summary", "advisor_turn")
 
 
 @dataclass(frozen=True)

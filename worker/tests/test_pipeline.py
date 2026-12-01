@@ -102,13 +102,13 @@ class TestReadyCall:
         assert ex.advisor_turn == (
             "We have an EMI option of 12,000 per month. Many people in your place joined and found roles."
         )
-        assert ex.persona_code == "X01" and ex.advisor_reply_summary is None and ex.before_sale is True
+        assert ex.persona_code == "P91" and ex.advisor_reply_summary is None and ex.before_sale is True
 
     def test_persona_insight_and_call_rows(self, result: tuple[PipelineResult, StubRunner]) -> None:
         res = result[0]
         ws = res.write_set
         assert ws.lead_persona is not None and ws.lead_insight is not None
-        assert ws.lead_persona.persona_code == "X01" and ws.lead_persona.changed_at == NOW
+        assert ws.lead_persona.persona_code == "P91" and ws.lead_persona.changed_at == NOW
         assert ws.lead_persona.placement["method"] == "r_call"
         assert ws.lead_persona.placement["anchor"]["category"] == "PAIN_E01"
         assert ws.activity_events == () and res.persona_changed is False  # first placement, not a change
@@ -127,7 +127,7 @@ class TestReadyCall:
         assert ws.lead_insight.analysed_through == CALL_1_START and ws.lead_insight.analysed_at == NOW
         assert ws.lead_insight.placement["reason"].startswith("pain: pain PAIN_E01")
         (ca,) = ws.call_analysis
-        assert (ca.version, ca.persona_before, ca.persona_after) == (1, None, "X01")
+        assert (ca.version, ca.persona_before, ca.persona_after) == (1, None, "P91")
         assert ca.prompt_version.startswith("v6@") and ca.transcript_source == "bq_transcript"
         assert ca.checks["quote_pass_rate"] == 1.0 and ca.timings["batch_size"] == 1
         assert set(ca.card["item_ids"]) == {it.item_id for it in ws.lead_items}
@@ -185,7 +185,7 @@ def test_raw_text_never_reaches_result_or_logs(example_dir: Path, caplog: pytest
         ({"text": None}, Outcome.NO_TRANSCRIPT, "empty_transcript", "no_transcript"),
         ({"text": "   \n  "}, Outcome.NO_TRANSCRIPT, "empty_transcript", "no_transcript"),
         ({"text": "Speaker Prospect [0:00:01.000]: call me later."}, Outcome.NOT_ELIGIBLE, "under_min_chars",
-         "no_transcript"),
+         "not_eligible"),
     ],
 )  # fmt: skip
 def test_no_model_run_for_unusable_text(
@@ -339,9 +339,9 @@ def test_stored_group_code_is_not_passed_as_persona(example_dir: Path) -> None:
 
 def test_approved_persona_and_anchor_are_passed(example_dir: Path) -> None:
     runner = StubRunner()
-    lead = LeadState(LEAD, persona_code="X02", anchor_category="PAIN_E02", persona_changed_at=NOW)
+    lead = LeadState(LEAD, persona_code="P92", anchor_category="PAIN_E02", persona_changed_at=NOW)
     one(example_dir, "callB", lead=lead, runner=runner)
-    assert "current persona: X02 (anchor PAIN_E02)" in runner.prompts[0]
+    assert "current persona: P92 (anchor PAIN_E02)" in runner.prompts[0]
 
 
 def _promise(
@@ -424,20 +424,20 @@ def test_persona_change_writes_an_activity_event(example_dir: Path) -> None:
         res = analyse_batch([call(name)], store.lead_state(), deps)
         assert res.write_set.activity_events == ()
         store.apply(res.write_set)
-    assert store.persona is not None and store.persona.persona_code == "X02"
+    assert store.persona is not None and store.persona.persona_code == "P92"
     first_changed_at = store.persona.changed_at
     later = make_deps(example_dir, StubRunner(), now=NOW + timedelta(hours=1))
     res = analyse_batch([call("callD")], store.lead_state(), later)
     assert res.persona_changed is True
     (ev,) = res.write_set.activity_events
     assert (ev.source, ev.source_id, ev.kind) == ("persona_hub", "persona_change:callD", "persona_change")
-    assert ev.title == "Persona changed from X02 to X03 after call 4"
+    assert ev.title == "Persona changed from P92 to P93 after call 4"
     assert (
-        ev.detail["from"] == "X02" and ev.detail["to"] == "X03" and ev.occurred_at == NOW + timedelta(hours=1)
+        ev.detail["from"] == "P92" and ev.detail["to"] == "P93" and ev.occurred_at == NOW + timedelta(hours=1)
     )
     assert res.write_set.lead_persona is not None
     assert res.write_set.lead_persona.changed_at == NOW + timedelta(hours=1) != first_changed_at
-    assert res.write_set.call_analysis[0].persona_before == "X02"
+    assert res.write_set.call_analysis[0].persona_before == "P92"
 
 
 def test_unchanged_persona_keeps_its_changed_at(example_dir: Path) -> None:
@@ -509,7 +509,7 @@ def test_batch_rules(example_dir: Path) -> None:
     with pytest.raises(ValueError, match="call_id"):
         CallToAnalyse("bad id!", "t", STARTS["callA"], "x")
     with pytest.raises(ValueError, match="changed_at"):
-        LeadState(LEAD, persona_code="X01")
+        LeadState(LEAD, persona_code="P91")
 
 
 # ------------------------------------------------------------------ order independence (design 7.7)
@@ -542,7 +542,7 @@ def _final(example_dir: Path, batches: list[list[str]]) -> tuple[Any, ...]:
 
 def test_final_persona_and_items_do_not_depend_on_order_or_grouping(example_dir: Path) -> None:
     reference = _final(example_dir, [[n] for n in ORDER])
-    assert reference[0][0] == "X03"
+    assert reference[0][0] == "P93"
     runs = 0
     for order in itertools.permutations(ORDER):
         for batches in _groupings(order):

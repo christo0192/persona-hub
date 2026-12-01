@@ -9,7 +9,9 @@
 --   * facts columns of private.lead can be written; nothing else on that row can;
 --   * only the codex_paused_until flag can be read or written;
 --   * app_user, leadership_allowlist, admin_email, access_log, rate counters, promise marks
---     and every api function stay out of reach.
+--     and every api function stay out of reach;
+--   * the one function it may execute, worker.prune_retention(), deletes only expired rate
+--     counters, access-log rows and insight history, by fixed periods, and takes no arguments.
 --
 -- The migration creates the role without a password. An operator sets one once per project:
 --     alter role hub_worker password '<secret>';
@@ -51,17 +53,16 @@ set role hub_api;
 -- Columns the worker needs
 -- ---------------------------------------------------------------------------
 
--- Soft delete of design 4.5: consecutive successful facts runs a lead was missing from the
--- source, and when it was confirmed gone. Rows are never hard-deleted by the sync, because a
--- delete would cascade to the lead's analysis.
-alter table private.lead
-  add column missing_runs smallint not null default 0 check (missing_runs >= 0),
-  add column removed_at timestamptz;
+-- (The soft-delete columns of private.lead, missing_runs and removed_at, are created with the
+-- table, because private.in_scope reads removed_at.)
 
 -- The lead a job belongs to, so a claim can batch calls of one lead (design 7.9) and never
 -- run two batches of the same lead at once.
+-- retry_alone: the call's section of a batch answer was rejected, so its next attempt runs in a
+-- batch of its own (design 7.9).
 alter table private.analysis_job
-  add column lead_id text check (lead_id ~ '^[A-Za-z0-9_-]{1,64}$');
+  add column lead_id text check (lead_id ~ '^[A-Za-z0-9_-]{1,64}$'),
+  add column retry_alone boolean not null default false;
 create index analysis_job_lead_ready_idx on private.analysis_job (lead_id)
   where state in ('queued', 'delayed', 'running');
 create index analysis_job_lease_idx on private.analysis_job (lease_until)
@@ -80,6 +81,11 @@ create index transcript_seen_open_lead_idx on private.transcript_seen (hubspot_i
 -- ---------------------------------------------------------------------------
 -- Views: the worker's only door
 -- ---------------------------------------------------------------------------
+
+-- A view defined as select * keeps the column list it had when it was created. Every column
+-- the worker needs exists before this point; a later migration that adds a column to one of
+-- these tables must recreate the view (worker/tests/db/test_db_access.py checks that every view
+-- still matches its table).
 
 -- Facts lane
 create view worker.person as select * from private.person;
@@ -136,14 +142,14 @@ grant update (person_id, source, updated_at) on worker.owner_alias to hub_worker
 grant insert (lead_id, sf_record_id, owner_name_raw, owner_person_id, manager_person_id, pod, lead_status,
               status_bucket, stage, entry_date, sale_date, enrolled, prior_customer, l10x, n_attempts,
               n_connected, first_attempt_at, last_attempt_at, last_connected_at, followup_on, recontact_on,
-              role_domain, experience_band, city, channel, course, missing_since, missing_runs, removed_at,
-              row_hash, synced_at)
+              role_domain, experience_band, city, channel, course, laid_off, missing_since, missing_runs,
+              removed_at, row_hash, synced_at)
   on worker.lead to hub_worker;
 grant update (sf_record_id, owner_name_raw, owner_person_id, manager_person_id, pod, lead_status,
               status_bucket, stage, entry_date, sale_date, enrolled, prior_customer, l10x, n_attempts,
               n_connected, first_attempt_at, last_attempt_at, last_connected_at, followup_on, recontact_on,
-              role_domain, experience_band, city, channel, course, missing_since, missing_runs, removed_at,
-              row_hash, synced_at)
+              role_domain, experience_band, city, channel, course, laid_off, missing_since, missing_runs,
+              removed_at, row_hash, synced_at)
   on worker.lead to hub_worker;
 
 grant insert (lead_id, in_working_set, seen_at) on worker.india_lead_id to hub_worker;
@@ -170,7 +176,7 @@ grant update (hubspot_id, processing_timestamp, state, reason, retries, closed_a
 grant insert (call_id, transcript_id, lead_id, priority, state, next_attempt_at, created_at)
   on worker.analysis_job to hub_worker;
 grant update (priority, state, worker_id, lease_until, attempts, next_attempt_at, last_error, batch_id,
-              started_at, finished_at)
+              started_at, finished_at, retry_alone)
   on worker.analysis_job to hub_worker;
 
 grant insert (name, value, updated_at) on worker.app_flag to hub_worker;
@@ -186,5 +192,38 @@ grant insert, update, delete on worker.lead_persona, worker.lead_insight, worker
   worker.lead_item, worker.promise, worker.objection_exchange, worker.call_analysis,
   worker.persona_stat, worker.approach_stat
   to hub_worker;
+
+-- ---------------------------------------------------------------------------
+-- Retention the worker cannot reach through its views (design 5.2, 10.5)
+-- ---------------------------------------------------------------------------
+
+-- Deletes rate counters older than 2 days, access-log rows older than 90 days and insight
+-- history superseded more than 30 days ago, and returns the counts. Fixed periods and no
+-- arguments: the caller decides nothing about what is deleted. Security definer as hub_api
+-- (the tables' owner), executable by hub_worker only (the nightly housekeeping).
+create function worker.prune_retention()
+returns jsonb
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_rate    bigint;
+  v_log     bigint;
+  v_history bigint;
+begin
+  delete from private.rate_counter c where c.minute < now() - interval '2 days';
+  get diagnostics v_rate = row_count;
+  delete from private.access_log a where a.at < now() - interval '90 days';
+  get diagnostics v_log = row_count;
+  delete from private.lead_insight_history h where h.superseded_at < now() - interval '30 days';
+  get diagnostics v_history = row_count;
+  return jsonb_build_object('rate_counter', v_rate, 'access_log', v_log, 'lead_insight_history', v_history);
+end
+$$;
+
+revoke all on function worker.prune_retention() from public, anon, authenticated, service_role;
+grant execute on function worker.prune_retention() to hub_worker;
 
 reset role;

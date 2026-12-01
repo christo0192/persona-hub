@@ -106,7 +106,15 @@ create table private.lead (
   city              text check (length(city) <= 200),
   channel           text check (length(channel) <= 200),
   course            text check (length(course) <= 200),
+  -- The lead form says the lead was laid off (a facts column; the persona rule's lead-form step).
+  laid_off          boolean not null default false,
   missing_since     timestamptz,
+  -- Soft delete of design 4.5: consecutive successful facts runs a lead was missing from the
+  -- source, and when it was confirmed gone. Rows are never hard-deleted by the sync, because a
+  -- delete would cascade to the lead's analysis. A lead with removed_at set is out of every
+  -- user's scope (private.in_scope).
+  missing_runs      smallint not null default 0 check (missing_runs >= 0),
+  removed_at        timestamptz,
   row_hash          text check (length(row_hash) <= 128),
   synced_at         timestamptz not null default now()
 );
@@ -117,7 +125,10 @@ create index lead_lead_id_trgm_idx on private.lead using gin (lead_id extensions
 
 create table private.lead_persona (
   lead_id           text primary key references private.lead (lead_id) on delete cascade,
-  persona_code      text check (persona_code ~ '^(P[0-9]{2}|PROV|NCP|LOG|NMP)$'),
+  -- A persona code, or a group code of leads not counted in a persona: PROV (best fit,
+  -- provisional), NCP (no clear persona), LOG (logistics only), NMP (no matching persona),
+  -- INSUF (no anchor and no best-fit hint yet).
+  persona_code      text check (persona_code ~ '^(P[0-9]{2}|PROV|NCP|LOG|NMP|INSUF)$'),
   persona_suggested text check (persona_suggested ~ '^P[0-9]{2}$'),
   placement         jsonb not null default '{}'::jsonb check (jsonb_typeof(placement) = 'object'),
   qualified_at      timestamptz,
@@ -186,13 +197,17 @@ create table private.lead_insight (
 );
 create index lead_insight_search_tsv_idx on private.lead_insight using gin (search_tsv);
 
+-- The previous lead card, kept for 30 days after a newer analysis replaced it (design 4.5, 10.5).
 create table private.lead_insight_history (
-  lead_id     text not null references private.lead (lead_id) on delete cascade,
-  analysed_at timestamptz not null,
-  card        jsonb not null,
-  placement   jsonb,
+  lead_id       text not null references private.lead (lead_id) on delete cascade,
+  analysed_at   timestamptz not null,
+  card          jsonb not null,
+  placement     jsonb,
+  -- when the card was replaced; the 30-day retention counts from here
+  superseded_at timestamptz not null default now(),
   primary key (lead_id, analysed_at)
 );
+create index lead_insight_history_superseded_idx on private.lead_insight_history (superseded_at);
 
 create table private.promise (
   lead_id             text not null references private.lead (lead_id) on delete cascade,
@@ -202,7 +217,7 @@ create table private.promise (
   quote               text check (length(quote) <= 4000),
   call_id             text check (length(call_id) <= 64),
   call_no             integer check (call_no >= 1),
-  minute              integer check (minute >= 0),
+  minute              numeric(6, 1) check (minute >= 0),
   made_on             date not null,
   due_on              date,
   due_source          text not null check (due_source in ('stated', 'default_2_working_days')),
@@ -236,8 +251,11 @@ create table private.call (
   connected_3min    boolean not null default false,
   transcript_id     text check (length(transcript_id) <= 128),
   transcript_source text check (transcript_source in ('bq_transcript')),
+  -- not_eligible: the transcript was read but the call is not analysed (too short after
+  -- masking, or made after the sale date).
   analysis_state    text not null default 'logged' check (analysis_state in
-                      ('logged', 'waiting_transcript', 'analysing', 'ready', 'no_transcript', 'failed')),
+                      ('logged', 'waiting_transcript', 'analysing', 'ready', 'no_transcript', 'not_eligible',
+                       'failed')),
   state_changed_at  timestamptz not null default now(),
   call_no           integer check (call_no >= 1)
 );
@@ -252,8 +270,8 @@ create table private.call_analysis (
   version           integer not null check (version >= 1),
   lead_id           text not null references private.lead (lead_id) on delete cascade,
   card              jsonb not null check (jsonb_typeof(card) = 'object'),
-  persona_before    text check (persona_before ~ '^(P[0-9]{2}|PROV|NCP|LOG|NMP)$'),
-  persona_after     text check (persona_after ~ '^(P[0-9]{2}|PROV|NCP|LOG|NMP)$'),
+  persona_before    text check (persona_before ~ '^(P[0-9]{2}|PROV|NCP|LOG|NMP|INSUF)$'),
+  persona_after     text check (persona_after ~ '^(P[0-9]{2}|PROV|NCP|LOG|NMP|INSUF)$'),
   model             text check (length(model) <= 100),
   prompt_version    text check (length(prompt_version) <= 40),
   rules_version     text check (length(rules_version) <= 40),
@@ -271,12 +289,23 @@ create table private.lead_item (
   call_id         text check (length(call_id) <= 64),
   call_started_at timestamptz,
   kind            text not null check (kind in ('pain', 'motivation', 'gap', 'outcome', 'objection', 'question')),
-  category        text not null check (category ~ '^[A-Z][A-Z0-9_]{1,31}$'),
+  -- null for questions and for items the read could not code
+  category        text check (category ~ '^[A-Z][A-Z0-9_]{1,31}$'),
   quote           text check (length(quote) <= 4000),
-  minute          integer check (minute >= 0),
+  minute          numeric(6, 1) check (minute >= 0),
   is_primary      boolean not null default false,
   method          text not null check (method ~ '^[a-z0-9_]{1,64}$'),
-  provisional     boolean not null default false
+  provisional     boolean not null default false,
+  -- one line on what the item says (masked, from the read)
+  what            text check (length(what) <= 1000),
+  -- whose words the item rests on: stated (the lead's own words), confirmed_summary (an
+  -- advisor's summary the lead confirmed), advisor_turn (the quote lies in an advisor's turn).
+  -- Only stated items feed the persona rule by default.
+  source          text not null default 'stated'
+                  check (source in ('stated', 'confirmed_summary', 'advisor_turn')),
+  -- small per-kind facts (speaker, outcome, answered, gap source); no free text from the call
+  -- beyond masked quotes
+  detail          jsonb not null default '{}'::jsonb check (jsonb_typeof(detail) = 'object')
 );
 create index lead_item_lead_id_idx on private.lead_item (lead_id);
 create index lead_item_category_idx on private.lead_item (category);
@@ -287,7 +316,8 @@ create table private.activity_event (
   lead_id         text not null references private.lead (lead_id) on delete cascade,
   occurred_at     timestamptz not null,
   kind            text not null check (kind in
-                    ('call_logged', 'task', 'email', 'status_change', 'owner_change', 'attempts_day')),
+                    ('call_logged', 'task', 'email', 'status_change', 'owner_change', 'attempts_day',
+                     'persona_change')),
   actor_person_id bigint references private.person (person_id) on delete set null,
   title           text check (length(title) <= 500),
   detail          jsonb not null default '{}'::jsonb check (jsonb_typeof(detail) = 'object'),
@@ -299,8 +329,8 @@ create table private.objection_exchange (
   exchange_id           text primary key check (exchange_id ~ '^[A-Za-z0-9_.:-]{1,120}$'),
   lead_id               text not null references private.lead (lead_id) on delete cascade,
   call_id               text check (length(call_id) <= 64),
-  persona_code          text check (persona_code ~ '^(P[0-9]{2}|PROV|NCP|LOG|NMP)$'),
-  objection_theme       text not null check (objection_theme ~ '^[A-Z][A-Z0-9_]{1,31}$'),
+  persona_code          text check (persona_code ~ '^(P[0-9]{2}|PROV|NCP|LOG|NMP|INSUF)$'),
+  objection_theme      text not null check (objection_theme ~ '^[A-Z][A-Z0-9_]{1,31}$'),
   lead_quote            text check (length(lead_quote) <= 4000),
   advisor_reply_summary text check (length(advisor_reply_summary) <= 4000),
   advisor_turn          text check (length(advisor_turn) <= 8000),

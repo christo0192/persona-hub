@@ -142,15 +142,18 @@ end
 $$;
 
 -- Lead scope (design 5.2). Plain SQL so the planner can inline it into list queries.
+-- A lead the facts sync has removed (removed_at set, design 4.5) is out of scope for every
+-- role, leadership and admin included, so every api function hides it.
 create function private.in_scope(p_lead private.lead, v private.access_ctx)
 returns boolean
 language sql
 stable
 as $$
   select coalesce(
-    (v).app_role in ('leadership', 'admin')
-    or (p_lead).owner_person_id = (v).person_id
-    or (p_lead).manager_person_id = (v).person_id,
+    (p_lead).removed_at is null
+    and ((v).app_role in ('leadership', 'admin')
+         or (p_lead).owner_person_id = (v).person_id
+         or (p_lead).manager_person_id = (v).person_id),
     false)
 $$;
 

@@ -111,6 +111,13 @@ class Transcript:
         found = self.find(quote)
         return found[0].role if found else None
 
+    def only_in_advisor_turns(self, quote: str | None) -> bool:
+        """True when every utterance that holds the whole quote is labelled as the advisor's.
+        False when any holder is the lead's, generic or unlabelled, and when the quote spans
+        utterances (its speaker is then not certain, and the item is not taken away from the lead)."""
+        found = self.find(quote)
+        return bool(found) and all(u.role == "advisor" for u in found)
+
     def minute_of(self, quote: str | None) -> float | None:
         found = self.find(quote)
         return found[0].minute if found else None

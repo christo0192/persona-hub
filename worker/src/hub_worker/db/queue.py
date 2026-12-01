@@ -239,7 +239,7 @@ def resume_claims(conn: psycopg.Connection, *, release_delayed: bool = True) -> 
 # ---------------------------------------------------------------------------
 
 _CANDIDATES = """
-select j.call_id, j.transcript_id, j.lead_id
+select j.call_id, j.transcript_id, j.lead_id, j.retry_alone
   from worker.analysis_job j
  where j.state in ('queued', 'delayed')
    and j.next_attempt_at <= now()
@@ -257,6 +257,7 @@ select j.call_id, j.transcript_id
    and j.state in ('queued', 'delayed')
    and j.next_attempt_at <= now()
    and j.call_id <> %s
+   and not j.retry_alone
  order by j.priority, j.next_attempt_at, j.created_at, j.call_id, j.transcript_id
  limit %s
  for update skip locked
@@ -295,7 +296,9 @@ def claim_batch(
             return None
 
         chosen: tuple[str, str, str | None] | None = None
-        for call_id, transcript_id, lead_id in conn.execute(_CANDIDATES, [scan]).fetchall():
+        alone = False
+        for call_id, transcript_id, lead_id, retry_alone in conn.execute(_CANDIDATES, [scan]).fetchall():
+            alone = bool(retry_alone)
             if lead_id is None:
                 chosen = (call_id, transcript_id, None)
                 break
@@ -319,7 +322,8 @@ def claim_batch(
             return None
 
         keys = [(chosen[0], chosen[1])]
-        if chosen[2] is not None and max_calls > 1:
+        # a job flagged retry_alone runs in a batch of its own, and never joins another batch
+        if chosen[2] is not None and max_calls > 1 and not alone:
             seen_calls = {chosen[0]}
             for call_id, transcript_id in conn.execute(
                 _SAME_LEAD, [chosen[2], chosen[0], max_calls * 2]
@@ -408,10 +412,12 @@ def fail(
     *,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     retry_delays_s: Sequence[float] = DEFAULT_RETRY_DELAYS_S,
+    retry_alone: bool = False,
 ) -> str | None:
     """Count a failed attempt. The job goes back to queued after the next retry delay, or to
-    failed (and its call to failed) once attempts reach `max_attempts`. Returns the new state,
-    or None when the job is no longer held."""
+    failed (and its call to failed) once attempts reach `max_attempts`. `retry_alone` makes the
+    next attempt run in a batch of its own. Returns the new state, or None when the job is no
+    longer held."""
     delays = [float(d) for d in retry_delays_s] or [0.0]
     with unit_of_work(conn):
         row = conn.execute(
@@ -421,11 +427,19 @@ def fail(
                        next_attempt_at = now() + make_interval(
                          secs => (%s::float8[])[least(j.attempts + 1, cardinality(%s::float8[]))]),
                        finished_at = case when j.attempts + 1 >= %s then now() end,
-                       lease_until = null, last_error = %s
+                       lease_until = null, last_error = %s, retry_alone = %s
                  where call_id = %s and transcript_id = %s
                    and state = 'running' and worker_id = %s and batch_id = %s
                 returning j.state""",
-            [max_attempts, delays, delays, max_attempts, safe_error(error), *_fence_args(batch, job)],
+            [
+                max_attempts,
+                delays,
+                delays,
+                max_attempts,
+                safe_error(error),
+                bool(retry_alone),
+                *_fence_args(batch, job),
+            ],
         ).fetchone()
         if row is None:
             return None
@@ -475,7 +489,7 @@ def skip(
 ) -> bool:
     """Close the job without analysing it (for example a transcript under the minimum length).
     `call_state` optionally sets the call's analysis_state, e.g. 'no_transcript'."""
-    if call_state is not None and call_state not in ("logged", "no_transcript", "failed"):
+    if call_state is not None and call_state not in ("logged", "no_transcript", "not_eligible", "failed"):
         raise ValueError(f"call_state {call_state!r} is not a skip state")
     with unit_of_work(conn):
         row = conn.execute(

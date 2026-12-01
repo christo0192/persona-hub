@@ -257,6 +257,7 @@ def _item_row(lead_id: str, call: CallToAnalyse, x: ExtractedItem, method: str) 
         detail["answered"] = x.answered
     if x.advisor_turn_check is not None:
         detail["reply_check"] = x.advisor_turn_check
+    # the id does not depend on the source, which code derives from the same transcript every time
     h = _hash("stated", x.list_name, x.category or "", norm(x.quote), n=12)
     item_id = f"{call.call_id}:{x.kind}:{h}"
     row = LeadItemRow(
@@ -271,7 +272,9 @@ def _item_row(lead_id: str, call: CallToAnalyse, x: ExtractedItem, method: str) 
         is_primary=x.is_primary,
         method=method,
         what=x.what,
-        source="stated",
+        # personas come only from what the lead says: a quote that lies in an advisor's turn is
+        # kept and marked, and the persona rule never scores it
+        source="advisor_turn" if x.in_advisor_turn else "stated",
         detail=detail,
     )
     return item_id, row
@@ -322,6 +325,8 @@ def _accept(p: _Prepared, a: CallAnalysis, lead: LeadState, deps: Deps) -> _Acce
                 ]
             continue
         items[item_id] = row
+        if row.source == "advisor_turn":
+            counts["advisor_turn_items"] += 1
         if x.kind == "objection":
             objections.append((row, x))
     for c in a.confirmed:
@@ -633,6 +638,10 @@ def _rows(
         for it, x in acc.objections:
             if it.category is None:
                 counts["exchange_without_theme"] += 1
+                continue
+            if it.source != "stated":
+                # an exchange records the lead's objection; the advisor's own words are not one
+                counts["exchange_advisor_turn"] += 1
                 continue
             exchanges.append(
                 ObjectionExchangeRow(

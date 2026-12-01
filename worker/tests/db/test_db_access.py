@@ -129,6 +129,82 @@ def test_no_other_schema_object_is_granted_to_the_worker(su):
         ]
 
 
+def test_every_worker_view_shows_every_column_of_its_table(su):
+    """The views are `select *`, which Postgres freezes at creation: a column added to a table
+    later would be invisible to the worker until the view is recreated."""
+    views = su.execute(
+        """select c.relname, pg_get_viewdef(c.oid)
+             from pg_class c join pg_namespace n on n.oid = c.relnamespace
+            where n.nspname = 'worker' and c.relkind = 'v'"""
+    ).fetchall()
+    assert len(views) >= 20
+    cols = """select a.attname from pg_attribute a
+               where a.attrelid = %s::regclass and a.attnum > 0 and not a.attisdropped order by a.attnum"""
+    for view, definition in views:
+        source = "app" if f"app.{view}" in definition else "private"
+        view_cols = [r[0] for r in su.execute(cols, [f"worker.{view}"]).fetchall()]
+        table_cols = [r[0] for r in su.execute(cols, [f"{source}.{view}"]).fetchall()]
+        assert view_cols == table_cols, f"worker.{view} does not match {source}.{view}"
+
+
+def test_new_analysis_columns_are_reachable_and_lead_facts_writable(wconn, su):
+    with transaction(wconn):
+        wconn.execute("select what, source, detail, minute from worker.lead_item limit 1")
+        wconn.execute("select laid_off, removed_at from worker.lead limit 1")
+        wconn.execute("select superseded_at from worker.lead_insight_history limit 1")
+    su.execute("insert into private.lead (lead_id, status_bucket, stage) values ('LX', 'fu', 'followup')")
+    with transaction(wconn):
+        wconn.execute("update worker.lead set laid_off = true where lead_id = 'LX'")
+    assert su.execute("select laid_off from private.lead where lead_id = 'LX'").fetchone()[0] is True
+
+
+def test_prune_removes_only_expired_rows(wconn, su):
+    su.execute("insert into private.lead (lead_id, status_bucket, stage) values ('LP', 'fu', 'followup')")
+    su.execute("delete from private.rate_counter")
+    su.execute("delete from private.access_log")
+    user = "00000000-0000-0000-0000-00000000000a"
+    for days in (3, 1):
+        su.execute(
+            "insert into private.rate_counter (user_id, action, minute, n)"
+            " values (%s, 'list', date_trunc('minute', now() - make_interval(days => %s)), 1)",
+            [user, days],
+        )
+    for days in (91, 89):
+        su.execute(
+            "insert into private.access_log (user_id, action, at)"
+            " values (%s, 'list', now() - make_interval(days => %s))",
+            [user, days],
+        )
+    for n, days in ((1, 31), (2, 29), (3, 0)):
+        su.execute(
+            "insert into private.lead_insight_history (lead_id, analysed_at, card, superseded_at)"
+            " values ('LP', now() - make_interval(days => 100 + %s), '{}',"
+            " now() - make_interval(days => %s))",
+            [n, days],
+        )
+    with transaction(wconn):
+        counts = wconn.execute("select worker.prune_retention()").fetchone()[0]
+    assert counts == {"rate_counter": 1, "access_log": 1, "lead_insight_history": 1}
+    assert su.execute("select count(*) from private.rate_counter").fetchone()[0] == 1
+    assert su.execute("select count(*) from private.access_log").fetchone()[0] == 1
+    assert su.execute("select count(*) from private.lead_insight_history").fetchone()[0] == 2
+    with transaction(wconn):
+        again = wconn.execute("select worker.prune_retention()").fetchone()[0]
+    assert again == {"rate_counter": 0, "access_log": 0, "lead_insight_history": 0}
+    su.execute("delete from private.rate_counter")
+    su.execute("delete from private.access_log")
+
+
+def test_prune_is_the_only_function_the_worker_can_call(su):
+    rows = su.execute(
+        """select n.nspname, p.proname
+             from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+            where has_function_privilege('hub_worker', p.oid, 'execute')
+              and n.nspname in ('private', 'api', 'app', 'worker')"""
+    ).fetchall()
+    assert rows == [("worker", "prune_retention")]
+
+
 def test_transient_classification():
     assert is_transient(errors.SerializationFailure())
     assert is_transient(errors.DeadlockDetected())

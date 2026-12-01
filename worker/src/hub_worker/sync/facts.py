@@ -121,6 +121,7 @@ LEAD_FACT_COLUMNS = (
     "status_bucket", "stage", "entry_date", "sale_date", "enrolled", "prior_customer", "l10x",
     "n_attempts", "n_connected", "first_attempt_at", "last_attempt_at", "last_connected_at",
     "followup_on", "recontact_on", "role_domain", "experience_band", "city", "channel", "course",
+    "laid_off",
 )  # fmt: skip
 
 
@@ -286,10 +287,10 @@ insert into worker.lead as t
        (lead_id, sf_record_id, owner_name_raw, owner_person_id, manager_person_id, pod, lead_status,
         status_bucket, stage, entry_date, sale_date, enrolled, prior_customer, l10x, n_attempts,
         n_connected, first_attempt_at, last_attempt_at, last_connected_at, followup_on, recontact_on,
-        role_domain, experience_band, city, channel, course, missing_since, missing_runs, removed_at,
-        row_hash, synced_at)
+        role_domain, experience_band, city, channel, course, laid_off, missing_since, missing_runs,
+        removed_at, row_hash, synced_at)
 values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-        %s, %s, null, 0, null, %s, %s)
+        %s, %s, %s, null, 0, null, %s, %s)
 on conflict (lead_id) do update
    set sf_record_id = excluded.sf_record_id, owner_name_raw = excluded.owner_name_raw,
        owner_person_id = excluded.owner_person_id, manager_person_id = excluded.manager_person_id,
@@ -301,7 +302,8 @@ on conflict (lead_id) do update
        last_connected_at = excluded.last_connected_at, followup_on = excluded.followup_on,
        recontact_on = excluded.recontact_on, role_domain = excluded.role_domain,
        experience_band = excluded.experience_band, city = excluded.city, channel = excluded.channel,
-       course = excluded.course, missing_since = null, missing_runs = 0, removed_at = null,
+       course = excluded.course, laid_off = excluded.laid_off,
+       missing_since = null, missing_runs = 0, removed_at = null,
        row_hash = excluded.row_hash, synced_at = excluded.synced_at
  where t.row_hash is distinct from excluded.row_hash
     or t.missing_since is not null or t.missing_runs <> 0 or t.removed_at is not null
@@ -753,6 +755,7 @@ def _lead_values(
         "city": _clip(row.city, 200),
         "channel": _clip(row.channel, 200),
         "course": _clip(row.course, 200),
+        "laid_off": bool(row.laid_off),
     }
 
 
