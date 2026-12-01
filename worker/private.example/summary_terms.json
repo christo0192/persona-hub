@@ -1,0 +1,5 @@
+{
+  "format": "summary_terms/1",
+  "_note": "Invented program names for tests. The real list lives in worker/private/summary_terms.json.",
+  "program_names": ["Puzzle Bootcamp", "Cloud Track"]
+}

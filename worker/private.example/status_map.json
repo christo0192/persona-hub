@@ -1,0 +1,21 @@
+{
+  "format": "status_map/1",
+  "_note": "Invented statuses for tests. The real map lives in worker/private/status_map.json.",
+  "buckets": [
+    {"bucket": "dcd", "pattern": "^first chat held$"},
+    {"bucket": "fu", "pattern": "^chasing$"},
+    {"bucket": "int", "pattern": "^keen"},
+    {"bucket": "ni", "pattern": "^declined"}
+  ],
+  "enrolled_statuses": ["^paid$"],
+  "stages": [
+    {"stage": "lost", "pattern": "^declined"},
+    {"stage": "archived", "pattern": "^(spam|dormant)"},
+    {"stage": "rte", "pattern": "^keen-pay now"},
+    {"stage": "later", "pattern": "^keen-pay later"},
+    {"stage": "new", "pattern": "^fresh"},
+    {"stage": "followup", "pattern": "^(first chat held|chasing|keen - call back)"}
+  ],
+  "default_stage": "followup",
+  "other_statuses": ["^on hold$"]
+}

@@ -1,0 +1,13 @@
+EXAMPLE PROMPT (invented, for tests only; the real prompt lives in worker/private/prompt_v6.txt)
+
+Read each call below. For each call return one section with the call's key. Quote the speaker's
+words exactly. Use only these category codes, or "none":
+
+{{TAXONOMY}}
+
+Personas you may name as a best-fit hint:
+{{PERSONAS}}
+
+Return one JSON object: {"calls": [ ...one section per call... ]}
+
+{{CALLS}}
