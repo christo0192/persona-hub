@@ -1,0 +1,42 @@
+# secrets and local config: never commit
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*service-account*.json
+*-bq.json
+config/*.local.*
+worker/config/*.local.*
+private/
+
+# data: no lead data, transcripts or exports in this repo
+data/
+*.csv
+*.parquet
+*.duckdb
+*.jsonl
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# node
+node_modules/
+
+# local postgres used by tests
+.pgdata/
+.pgtest/
+
+# os and editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
