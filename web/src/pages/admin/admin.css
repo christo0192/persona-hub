@@ -1,0 +1,45 @@
+/* Admin and Ops: additions to hub.css. Same tokens and conventions. Loaded with their chunks. */
+
+.adm-tabs .tabs{border-bottom:0}
+.tp[id^="adm-panel-"]{padding:0;margin-top:var(--gap)}
+
+/* forms */
+.aform{display:flex;flex-direction:column;gap:16px;max-width:720px}
+.aform-r{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px}
+.fld{min-width:0;display:flex;flex-direction:column}
+.fld .inp,.fld select{width:100%;flex:none}
+.inp.ta{height:auto;min-height:88px;padding:8px 12px;line-height:20px;resize:vertical;font:inherit}
+.inp[disabled]{opacity:.7;cursor:not-allowed}
+.asearch{display:flex;flex-wrap:wrap;gap:8px;align-items:center;max-width:560px}
+.asearch .inp{flex:1 1 220px}
+.chk{display:inline-flex;align-items:center;gap:8px;font-size:13px;line-height:20px;color:var(--tx2);cursor:pointer;white-space:nowrap}
+.chk input{width:16px;height:16px;margin:0;accent-color:var(--sel)}
+.log-f{max-width:none}
+.pick{border:0;margin:0;padding:0;display:flex;flex-direction:column;gap:2px;max-width:560px}
+.alias{border-top:1px solid var(--line);padding-top:16px}
+
+/* the in-page question for a write, and its result */
+.confirm{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 16px;margin-top:12px;padding:12px 16px;border:1px solid var(--line2);border-radius:var(--r-ctl);background:var(--s2)}
+.confirm-t{flex:1 1 260px;min-width:0}
+.confirm-t p{overflow-wrap:anywhere}
+.btn-bad{background:var(--bad-s);border-color:var(--bad);color:var(--bad-t)}
+.btn-bad:hover{background:var(--bad-s);border-color:var(--bad-t)}
+.wres{display:flex;align-items:flex-start;gap:8px;margin-top:12px;font-size:13px;line-height:20px;overflow-wrap:anywhere}
+.wres .ic{flex:none;margin-top:2px}
+.wres.ok{color:var(--tx)}
+.wres.ok .ic{color:var(--ok)}
+.wres.bad{color:var(--bad-t)}
+
+/* tables */
+.brk{overflow-wrap:anywhere}
+.pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.nowrap{white-space:nowrap}
+.row-acts{flex-wrap:wrap;justify-content:flex-start}
+.row-acts .btn{height:28px;padding:0 8px}
+
+/* ops */
+.ops-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--gap);align-items:start}
+@media (min-width:1200px){.ops-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.ops-kv>div{grid-template-columns:160px minmax(0,1fr)}
+.ops-model{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 16px}
+.ops-err{max-width:48ch}

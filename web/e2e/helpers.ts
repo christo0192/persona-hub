@@ -26,6 +26,15 @@ export async function clippedText(page: Page): Promise<string[]> {
     // Text that runs out of its cell or past the viewport counts too.
     const vw = document.documentElement.clientWidth;
     if (document.documentElement.scrollWidth > vw + 1) out.push(`page scrolls sideways (${document.documentElement.scrollWidth} > ${vw})`);
+    // Chart axis labels that run into each other (the .ax tick labels of the ranked bars).
+    for (const ax of Array.from(document.querySelectorAll<HTMLElement>(".ax"))) {
+      const boxes = Array.from(ax.children).map((c) => ({ text: c.textContent ?? "", r: c.getBoundingClientRect() }));
+      for (let i = 1; i < boxes.length; i++) {
+        const a = boxes[i - 1];
+        const b = boxes[i];
+        if (a && b && a.r.right > b.r.left - 2) out.push(`axis labels overlap: "${a.text}" and "${b.text}"`);
+      }
+    }
     return out;
   });
 }

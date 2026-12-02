@@ -1,0 +1,47 @@
+/* Leads, My leads, Search, Recent calls and Personas: additions to hub.css for these screens only.
+   Same tokens and conventions (tokens.css colours, no pills, sentence case). Imported by the
+   screens' own modules, so it loads with their chunks. */
+
+/* ---------- leads toolbar and the "how many match" line ---------- */
+.leads .toolbar{padding-bottom:8px}
+.lsb[disabled]{opacity:.55}
+.lid{white-space:nowrap}
+.dt .nw,.dt .sortb{white-space:nowrap}
+.matchline{padding:0 var(--pad) 12px;font-size:13px;line-height:20px;color:var(--tx2);min-height:32px}
+
+/* ---------- search: the matched words ---------- */
+mark.hl{background:var(--sel);color:var(--sel-on);border-radius:2px;padding:0 2px}
+.snip{color:var(--tx2);max-width:72ch}
+
+/* ---------- recent calls and the call panel ---------- */
+.calls-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--gap);align-items:start}
+@media (min-width:1440px){.calls-grid.open{grid-template-columns:minmax(0,1fr) 380px}.calls-grid.open .call-panel{position:sticky;top:96px}}
+.calls-grid .call-panel{order:-1}
+@media (min-width:1440px){.calls-grid .call-panel{order:0}}
+.call-sum{color:var(--tx2);max-width:60ch}
+.cp-state{display:flex;flex-direction:column;gap:4px}
+.cp-state p{color:var(--tx2)}
+.cp-items li{padding:8px 0;border-bottom:1px solid var(--line)}
+.cp-items li:first-child{padding-top:0}
+.cp-items li:last-child{border-bottom:0;padding-bottom:0}
+.cp-k{display:block;font-size:12px;line-height:16px;color:var(--mut)}
+
+/* ---------- personas ---------- */
+.pt .ib-t{width:80px}
+.pchg{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+.appr>li{padding:12px 0;border-top:1px solid var(--line)}
+.appr>li:first-child{border-top:0;padding-top:0}
+.appr-h{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 16px}
+.appr-h b{font-weight:500}
+.ex{margin-top:8px;padding-left:12px;border-left:2px solid var(--line2)}
+.ex+.ex{margin-top:8px}
+.ex-l{display:block;font-size:12px;line-height:16px;color:var(--mut)}
+.ex p{color:var(--tx2);max-width:72ch}
+.snips>li{padding:12px 0;border-top:1px solid var(--line)}
+.snips>li:first-child{border-top:0;padding-top:0}
+.snips p{max-width:72ch}
+.cites{margin-top:8px;display:flex;flex-direction:column;gap:4px}
+.cites li{font-size:13px;line-height:20px;color:var(--tx2)}
+.ph-nav{display:flex;gap:8px}
+.bul{list-style:disc;padding-left:20px;display:flex;flex-direction:column;gap:8px;max-width:860px}
+.bul li::marker{color:var(--mut)}

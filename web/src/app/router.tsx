@@ -5,9 +5,7 @@
  * and wrap role-limited screens in <RequireArea area="admin|ops"> inside the page.
  */
 import { createBrowserRouter, type RouteObject } from "react-router-dom";
-import { ComingLater } from "../pages/ComingLater";
 import { NotFoundPage } from "../pages/NotFoundPage";
-import { RequireArea } from "../pages/RequireArea";
 import { RootRoute } from "../pages/RootRoute";
 import { RouteErrorPage } from "../pages/RouteErrorPage";
 import { SignInPage } from "../pages/SignInPage";
@@ -24,30 +22,17 @@ export const routes: RouteObject[] = [
         errorElement: <RouteErrorPage />,
         children: [
           { index: true, lazy: () => import("../pages/home/HomePage") },
-          { path: "my-leads", element: <ComingLater title="My leads" /> },
-          { path: "leads", element: <ComingLater title="Leads" /> },
-          { path: "leads/:leadId", element: <ComingLater title="Lead" /> },
-          { path: "personas", element: <ComingLater title="Personas" /> },
-          { path: "personas/:pid", element: <ComingLater title="Persona" /> },
-          { path: "calls", element: <ComingLater title="Recent calls" /> },
-          { path: "calls/:callId", element: <ComingLater title="Call" /> },
-          { path: "search", element: <ComingLater title="Search" /> },
-          {
-            path: "admin",
-            element: (
-              <RequireArea area="admin">
-                <ComingLater title="Admin" />
-              </RequireArea>
-            ),
-          },
-          {
-            path: "ops",
-            element: (
-              <RequireArea area="ops">
-                <ComingLater title="Ops" />
-              </RequireArea>
-            ),
-          },
+          { path: "my-leads", lazy: () => import("../pages/leads/MyLeadsPage") },
+          { path: "leads", lazy: () => import("../pages/leads/LeadsPage") },
+          { path: "leads/:leadId", lazy: () => import("../pages/lead/LeadPage") },
+          { path: "personas", lazy: () => import("../pages/personas/PersonasPage") },
+          { path: "personas/:pid", lazy: () => import("../pages/personas/PersonaPage") },
+          { path: "calls", lazy: () => import("../pages/calls/RecentCallsPage") },
+          { path: "calls/:callId", lazy: () => import("../pages/calls/RecentCallsPage") },
+          { path: "search", lazy: () => import("../pages/search/SearchPage") },
+          // Admin and Ops wrap themselves in <RequireArea> (pages/admin, pages/ops).
+          { path: "admin", lazy: () => import("../pages/admin/AdminPage") },
+          { path: "ops", lazy: () => import("../pages/ops/OpsPage") },
           { path: "*", element: <NotFoundPage /> },
         ],
       },

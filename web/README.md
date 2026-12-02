@@ -25,6 +25,8 @@ How to run it locally is in the root `README.md` ("Running the app locally").
 | `src/shell/` | Sidebar, profile block, top bar, data-age line, Look control, search box |
 | `src/components/` | Shared parts (below) |
 | `src/pages/` | Pages: `home/`, sign-in, no access, not found, route error, area guard |
+| `src/pages/lead/` | The lead page: facts, promises (marking), Overview (story, quotes, objections, calls), Activity (keyset), persona playbook; rules in `logic.ts` |
+| `src/pages/admin/`, `src/pages/ops/` | Admin (sections by role in `sections.ts`, in-page confirmation in `common.tsx`) and Ops; both wrap themselves in `RequireArea` |
 | `src/lib/` | Formatting (IST dates, numbers), labels for codes, Leads URL helpers |
 | `src/state/writeGate.ts` | Writes paused while maintenance is on |
 | `src/styles/` | `tokens.css` and `hub.css` (ported from the prototype), `app.css` (additions) |
@@ -86,7 +88,8 @@ const lead = useQuery<OpenLead, AppError>({
 - `tokens.css` holds every colour, for Dark (default) and Bold (`<html data-finish="bold">`).
   Use the tokens (`var(--tx)`, `var(--s1)`, `var(--line)`, ...); never a literal colour.
 - `hub.css` is the prototype's stylesheet, ported as is (changes are marked `production:`).
-  Reuse its classes before adding new ones; put additions in `app.css`.
+  Reuse its classes before adding new ones; put additions in `app.css`. Leads, My leads,
+  Search, Recent calls and Personas keep theirs in `lists.css`, imported by those pages.
 - Persona colour appears only in the persona mark and the persona mix chart. No pills (status
   is a dot and text, `StatusDot`; only "Overdue" is a tinted tag), no KPI cards (one stat band),
   no count-up animation, sentence case, no em dashes in copy.
@@ -129,5 +132,12 @@ it, and `src/auth/dev/exclusion.test.ts` plus `npm run check:dist` check the bui
   figures on screen with what the API returns for the same user (`e2e/stack.ts` `rpcAs`).
   Seeded accounts: `synthetic.advisor001`, `synthetic.manager001`, `synthetic.leader001`,
   `synthetic.admin001`, `synthetic.norole` (all `@example.test`).
+  A test that writes puts things back. Where the API has no undo (a promise mark; a retired
+  program fact), `e2e/db.ts` `sql(...)` runs one cleanup statement through Python and psycopg
+  against the dev database (`HUB_TEST_DATABASE_URL` in CI, else the local Postgres on 54329).
 - `SCREENS=1 npx playwright test screens` writes screenshots of Home for each role, both looks
-  and four widths to `test-results/screens/`.
+  and four widths to `test-results/screens/`; `SCREENS=1 npx playwright test screens-lists` does
+  the same for Leads, My leads, Search, Recent calls and Personas (`SCREEN_DIR` moves the files).
+- Two people running the end-to-end tests at once on one machine: give each run its own dev
+  server and output folder (`HUB_E2E_PORT=5184 npx playwright test --output <folder>`), or one
+  run stops the other's server and clears its results.

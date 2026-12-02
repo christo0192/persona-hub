@@ -1,0 +1,174 @@
+import { describe, expect, it } from "vitest";
+import type { LeadCall, LeadCard, LeadPromise, LeadStory } from "../../api/types";
+import { canMarkPromises, duration, isOpenPromise, itemWhere, madeByWords, promiseSource, promiseView, sortPromises, storyView } from "./logic";
+
+const call = (n: number, day: string): LeadCall => ({
+  call_id: `C-SYN-1-${n}`,
+  call_id_kind: "other",
+  call_no: n,
+  started_at: `${day}T06:00:00+00:00`,
+  duration_ms: 600_000,
+  connected: true,
+  connected_3min: true,
+  pa_person_id: 7,
+  pa_name: "Synthetic Advisor 007",
+  analysis_state: "ready",
+  state_changed_at: null,
+});
+// Newest first, as api.open_lead returns them.
+const CALLS = [call(3, "2026-11-28"), call(2, "2026-11-20"), call(1, "2026-11-10")];
+
+const story = (over: Partial<LeadStory> = {}): LeadStory => ({
+  text: "Synthetic story.",
+  what_changed: "Synthetic change.",
+  as_of_call_id: "C-SYN-1-3",
+  as_of_call_at: "2026-11-28T06:00:00+00:00",
+  calls_covered: 3,
+  model: "synthetic-model",
+  stale: false,
+  ...over,
+});
+
+describe("storyView: what the overview opens with", () => {
+  it("fresh story after the latest call", () => {
+    const v = storyView({ story: story(), situation: "Synthetic situation." }, CALLS, "2026-11-28T06:00:00Z");
+    expect(v.kind).toBe("story");
+    if (v.kind !== "story") return;
+    expect(v.story.stale).toBe(false);
+    expect(v.latestCallId).toBe("C-SYN-1-3");
+    expect(v.story.as_of_call_id).toBe(v.latestCallId);
+  });
+
+  it("stale story stays a story, flagged stale", () => {
+    const v = storyView({ story: story({ stale: true }) }, CALLS, null);
+    expect(v.kind === "story" && v.story.stale).toBe(true);
+  });
+
+  it("story written after an earlier call keeps its own call, not the latest", () => {
+    const v = storyView({ story: story({ as_of_call_id: "C-SYN-1-2", as_of_call_at: "2026-11-20T06:00:00+00:00", calls_covered: 2 }) }, CALLS, null);
+    expect(v.kind).toBe("story");
+    if (v.kind !== "story") return;
+    expect(v.latestCallId).toBe("C-SYN-1-3");
+    expect(v.story.as_of_call_id).not.toBe(v.latestCallId);
+  });
+
+  it("no story but a situation: the paragraph with its as-of date (IST)", () => {
+    const v = storyView({ situation: "  Synthetic situation.  " }, CALLS, "2026-08-11T20:00:00+00:00");
+    expect(v).toEqual({ kind: "situation", text: "Synthetic situation.", asOf: "2026-08-12" });
+  });
+
+  it("a story without text is ignored and the situation shows", () => {
+    const card = { story: { ...story(), text: "" }, situation: "Synthetic situation." } as LeadCard;
+    expect(storyView(card, CALLS, null).kind).toBe("situation");
+  });
+
+  it("neither: the per-call one-line timeline, oldest call first", () => {
+    const card: LeadCard = {
+      situation: null,
+      call_summaries: [
+        { call_id: "C-SYN-1-2", started_at: "2026-11-20T06:00:00Z", summary: "Synthetic summary two." },
+        { call_id: "C-SYN-1-1", started_at: "2026-11-10T06:00:00Z", summary: "Synthetic summary one." },
+        { call_id: "C-SYN-1-3", started_at: "2026-11-28T06:00:00Z", summary: "" },
+      ],
+    };
+    const v = storyView(card, CALLS, null);
+    expect(v.kind).toBe("timeline");
+    if (v.kind !== "timeline") return;
+    expect(v.rows.map((r) => r.call_id)).toEqual(["C-SYN-1-1", "C-SYN-1-2"]);
+  });
+
+  it("nothing at all, or no card", () => {
+    expect(storyView({}, CALLS, null)).toEqual({ kind: "none" });
+    expect(storyView(null, [], null)).toEqual({ kind: "none" });
+  });
+});
+
+const promise = (over: Partial<LeadPromise> = {}): LeadPromise => ({
+  promise_key: "pk-1",
+  made_by: "advisor",
+  what: "Send the synthetic brochure",
+  quote: "Synthetic quote.",
+  call_id: "C-SYN-1-3",
+  call_no: 3,
+  minute: 24,
+  made_on: "2026-11-28",
+  due: "2026-12-02",
+  due_source: "stated",
+  state: "open",
+  resolved_by_call_id: null,
+  mark: null,
+  marked_at: null,
+  ...over,
+});
+
+describe("promise wording and due dates", () => {
+  const TODAY = "2026-12-02";
+
+  it("due today", () => {
+    expect(promiseView(promise(), TODAY)).toMatchObject({ label: "Due today", tone: "warn", line: "Due today", open: true });
+  });
+
+  it("overdue, with how many days", () => {
+    expect(promiseView(promise({ due: "2026-11-30" }), TODAY)).toMatchObject({ label: "Overdue", tone: "bad", line: "Was due 30 Nov, 2 days ago" });
+    expect(promiseView(promise({ due: "2026-12-01" }), TODAY).line).toBe("Was due 1 Dec, 1 day ago");
+  });
+
+  it("due later: tomorrow, then in N days", () => {
+    expect(promiseView(promise({ due: "2026-12-03" }), TODAY)).toMatchObject({ label: "Open", line: "Due tomorrow, 3 Dec" });
+    expect(promiseView(promise({ due: "2026-12-07" }), TODAY).line).toBe("Due 7 Dec, in 5 days");
+  });
+
+  it("says when the due date is the 2-working-day default", () => {
+    expect(promiseView(promise({ due_source: "default_2_working_days", due: "2026-12-04" }), TODAY).line).toBe(
+      "Due 4 Dec, in 2 days. No date was given, so it is due 2 working days after the call",
+    );
+  });
+
+  it("closed: marked sent, marked not needed, kept on a call, replaced", () => {
+    expect(promiseView(promise({ mark: "sent", marked_at: "2026-12-01T10:00:00Z" }), TODAY)).toMatchObject({ label: "Sent", line: "Marked as sent on 1 Dec", open: false });
+    expect(promiseView(promise({ mark: "not_needed", marked_at: "2026-12-01T20:00:00Z" }), TODAY)).toMatchObject({ label: "Not needed", line: "Marked as not needed on 2 Dec" });
+    expect(promiseView(promise({ state: "kept_in_call" }), TODAY)).toMatchObject({ label: "Kept", open: false });
+    expect(promiseView(promise({ state: "superseded" }), TODAY)).toMatchObject({ label: "Replaced", open: false });
+  });
+
+  it("who made it and where", () => {
+    expect(madeByWords(promise())).toBe("The advisor promised");
+    expect(madeByWords(promise({ made_by: "lead" }))).toBe("The lead promised");
+    expect(promiseSource(promise())).toBe("Call 3, 28 Nov, minute 24");
+    expect(promiseSource(promise({ call_no: null, minute: null }))).toBe("On a call, 28 Nov");
+  });
+
+  it("open first by due date, then closed newest first", () => {
+    const rows = [
+      promise({ promise_key: "a", mark: "sent", made_on: "2026-11-01" }),
+      promise({ promise_key: "b", due: "2026-12-05" }),
+      promise({ promise_key: "c", due: "2026-11-29" }),
+      promise({ promise_key: "d", state: "kept_in_call", made_on: "2026-11-20" }),
+    ];
+    expect(sortPromises(rows).map((p) => p.promise_key)).toEqual(["c", "b", "d", "a"]);
+    expect(rows.filter(isOpenPromise).map((p) => p.promise_key)).toEqual(["b", "c"]);
+  });
+
+  it("only the owner and the owner's manager may mark", () => {
+    const lead = { owner_person_id: 7, manager_person_id: 3 };
+    expect(canMarkPromises({ person_id: 7 }, lead)).toBe(true);
+    expect(canMarkPromises({ person_id: 3 }, lead)).toBe(true);
+    expect(canMarkPromises({ person_id: 9 }, lead)).toBe(false);
+    expect(canMarkPromises({ person_id: null }, lead)).toBe(false);
+    expect(canMarkPromises({ person_id: null }, { owner_person_id: null, manager_person_id: null })).toBe(false);
+  });
+});
+
+describe("small words", () => {
+  it("durations", () => {
+    expect(duration(45_000)).toBe("45 s");
+    expect(duration(1_272_000)).toBe("21 min");
+    expect(duration(null)).toBe("");
+  });
+
+  it("where an item was said", () => {
+    const nos = new Map([["C-SYN-1-2", 2]]);
+    expect(itemWhere({ call_id: "C-SYN-1-2", call_started_at: "2026-11-20T06:00:00Z", minute: 7 }, nos)).toBe("Call 2, 20 Nov, minute 7");
+    expect(itemWhere({ call_id: "C-OLD", call_started_at: null, minute: null }, nos)).toBe("On a call");
+  });
+});

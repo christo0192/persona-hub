@@ -1,5 +1,5 @@
 /** Hand-built charts from the prototype: ranked bars and a 100% stacked bar with a legend. */
-import type { CSSProperties, ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { fmt, pct } from "../lib/format";
 import { personaClass } from "./PersonaMark";
@@ -13,6 +13,22 @@ export function ticks(max: number, n = 4): { top: number; step: number; t: numbe
   const t: number[] = [];
   for (let v = 0; v <= top + step / 1000; v += step) t.push(+v.toFixed(6));
   return { top, step, t };
+}
+
+/**
+ * Ticks for an axis `width` pixels wide whose labels never overlap: the most ticks (4 at most)
+ * whose spacing leaves room for the widest label. The first label is left-aligned, the last
+ * right-aligned and the others centred, so neighbours at the ends need 1.5 label widths. With no
+ * width yet (first paint, or no axis) it is ticks(max).
+ */
+export function axisTicks(max: number, width: number | null, charPx = 7.5, gapPx = 8): ReturnType<typeof ticks> {
+  if (width == null || width <= 0) return ticks(max);
+  for (let n = 4; n > 1; n--) {
+    const T = ticks(max, n);
+    const label = Math.max(...T.t.map((v) => fmt(v).length)) * charPx;
+    if ((width * T.step) / T.top >= 1.5 * label + gapPx) return T;
+  }
+  return ticks(max, 1);
 }
 
 /** data-tip lines for the tooltip host (first line bold). */
@@ -45,7 +61,20 @@ export function RankBars({
   personaColour?: boolean;
   axis?: boolean;
 }) {
-  const T = ticks(Math.max(1, ...items.map((i) => i.value)));
+  // The axis is measured so its labels never run together on a narrow card (bars and axis share one scale).
+  const axisEl = useRef<HTMLSpanElement>(null);
+  const [axisWidth, setAxisWidth] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const el = axisEl.current;
+    if (!axis || !el) return;
+    const measure = () => setAxisWidth(el.clientWidth || null);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [axis]);
+  const T = axisTicks(Math.max(1, ...items.map((i) => i.value)), axis ? axisWidth : null);
   const gs = `${((100 * T.step) / T.top).toFixed(3)}%`;
   return (
     <div className={["rbw", large ? "lg" : ""].filter(Boolean).join(" ")}>
@@ -75,7 +104,7 @@ export function RankBars({
       {axis ? (
         <div className="rb-ax" aria-hidden="true">
           <span />
-          <span className="ax">
+          <span className="ax" ref={axisEl}>
             {T.t.map((v, i) => (
               <span
                 key={v}

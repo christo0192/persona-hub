@@ -1,0 +1,207 @@
+/**
+ * Pure rules of the lead page, kept out of the components so they are unit tested:
+ * which form the lead overview opens with (story, situation, call timeline), promise wording
+ * and due dates, who may mark a promise, and the words for codes the lead page shows.
+ */
+import type {
+  ActivityRow,
+  AnalysisState,
+  CrmStage,
+  LeadCall,
+  LeadCard,
+  LeadItem,
+  LeadPromise,
+  LeadStory,
+  Me,
+  ObjectionExchange,
+  OpenLead,
+} from "../../api/types";
+import { daysBetween, istDate, shortDay, shortDayOf } from "../../lib/format";
+import type { Tone } from "../../lib/labels";
+
+// ---------------------------------------------------------------------------
+// The top of the overview (design 7.6 "On screen", docs/api.md "The lead card")
+// ---------------------------------------------------------------------------
+
+export type StoryView =
+  | { kind: "story"; story: LeadStory; latestCallId: string | null }
+  | { kind: "situation"; text: string; asOf: string | null }
+  | { kind: "timeline"; rows: { call_id: string; started_at: string; summary: string }[] }
+  | { kind: "none" };
+
+function isStory(x: unknown): x is LeadStory {
+  if (!x || typeof x !== "object") return false;
+  const s = x as Record<string, unknown>;
+  return typeof s.text === "string" && s.text.trim() !== "" && typeof s.as_of_call_at === "string" && typeof s.calls_covered === "number";
+}
+
+/**
+ * The story when there is one; else the `situation` paragraph with its "as of" date (the IST
+ * date the lead was analysed through); else the per-call one-line timeline; else nothing.
+ */
+export function storyView(card: LeadCard | null | undefined, calls: LeadCall[], analysedThrough: string | null | undefined): StoryView {
+  if (card && isStory(card.story)) {
+    return { kind: "story", story: card.story, latestCallId: calls[0]?.call_id ?? null };
+  }
+  const situation = typeof card?.situation === "string" ? card.situation.trim() : "";
+  if (situation) {
+    return { kind: "situation", text: situation, asOf: analysedThrough ? istDate(analysedThrough) : null };
+  }
+  const rows = Array.isArray(card?.call_summaries)
+    ? card.call_summaries
+        .filter((r) => r && typeof r.summary === "string" && r.summary.trim() && typeof r.started_at === "string")
+        .slice()
+        .sort((a, b) => a.started_at.localeCompare(b.started_at))
+    : [];
+  if (rows.length) return { kind: "timeline", rows };
+  return { kind: "none" };
+}
+
+// ---------------------------------------------------------------------------
+// Promises
+// ---------------------------------------------------------------------------
+
+/** Open means still on someone's list: the promise is open and nobody marked it. */
+export function isOpenPromise(p: LeadPromise): boolean {
+  return p.state === "open" && p.mark == null;
+}
+
+export interface PromiseView {
+  /** Short status as a dot and text. */
+  label: string;
+  tone: Tone;
+  /** One line about the due date or how it closed. */
+  line: string;
+  open: boolean;
+}
+
+function dueWords(due: string, today: string): string {
+  const d = daysBetween(today, due);
+  if (d === 0) return "Due today";
+  if (d === 1) return `Due tomorrow, ${shortDay(due)}`;
+  if (d > 1) return `Due ${shortDay(due)}, in ${d} days`;
+  const late = -d;
+  return `Was due ${shortDay(due)}, ${late} ${late === 1 ? "day" : "days"} ago`;
+}
+
+export function promiseView(p: LeadPromise, today: string): PromiseView {
+  if (p.mark === "sent") {
+    return { label: "Sent", tone: "ok", line: p.marked_at ? `Marked as sent on ${shortDayOf(p.marked_at)}` : "Marked as sent", open: false };
+  }
+  if (p.mark === "not_needed") {
+    return {
+      label: "Not needed",
+      tone: "neu",
+      line: p.marked_at ? `Marked as not needed on ${shortDayOf(p.marked_at)}` : "Marked as not needed",
+      open: false,
+    };
+  }
+  if (p.state === "kept_in_call") return { label: "Kept", tone: "ok", line: "Kept on a later call", open: false };
+  if (p.state === "superseded") return { label: "Replaced", tone: "neu", line: "Replaced by a later promise", open: false };
+  const undated = p.due_source === "default_2_working_days" ? ". No date was given, so it is due 2 working days after the call" : "";
+  if (!p.due) return { label: "Open", tone: "warn", line: "No due date", open: true };
+  const d = daysBetween(today, p.due);
+  if (d < 0) return { label: "Overdue", tone: "bad", line: `${dueWords(p.due, today)}${undated}`, open: true };
+  if (d === 0) return { label: "Due today", tone: "warn", line: `${dueWords(p.due, today)}${undated}`, open: true };
+  return { label: "Open", tone: "warn", line: `${dueWords(p.due, today)}${undated}`, open: true };
+}
+
+/** "Promised by the advisor" or "Promised by the lead". */
+export function madeByWords(p: LeadPromise): string {
+  return p.made_by === "lead" ? "The lead promised" : "The advisor promised";
+}
+
+/** Where the promise was made: "Call 3, 22 Nov, minute 24". */
+export function promiseSource(p: LeadPromise): string {
+  const parts = [p.call_no != null ? `Call ${p.call_no}` : "On a call", shortDay(p.made_on)];
+  if (p.minute != null) parts.push(`minute ${p.minute}`);
+  return parts.join(", ");
+}
+
+/** Open promises first, most urgent due date first; then the closed ones, newest first. */
+export function sortPromises(rows: LeadPromise[]): LeadPromise[] {
+  const open = rows.filter(isOpenPromise).sort((a, b) => (a.due ?? "9999").localeCompare(b.due ?? "9999") || a.promise_key.localeCompare(b.promise_key));
+  const done = rows.filter((p) => !isOpenPromise(p)).sort((a, b) => b.made_on.localeCompare(a.made_on) || a.promise_key.localeCompare(b.promise_key));
+  return [...open, ...done];
+}
+
+/** The API lets the lead's owner and the owner's manager mark promises; nobody else. */
+export function canMarkPromises(me: Pick<Me, "person_id">, lead: Pick<OpenLead["lead"], "owner_person_id" | "manager_person_id">): boolean {
+  if (me.person_id == null) return false;
+  return lead.owner_person_id === me.person_id || lead.manager_person_id === me.person_id;
+}
+
+// ---------------------------------------------------------------------------
+// Words for codes
+// ---------------------------------------------------------------------------
+
+export const CRM_STAGE: Record<CrmStage, string> = {
+  new: "New",
+  followup: "Follow-up",
+  rte: "Ready to enrol",
+  later: "Later",
+  lost: "Lost",
+  archived: "Archived",
+  enrolled: "Enrolled",
+};
+
+export const ITEM_KINDS: { kind: LeadItem["kind"]; title: string; empty: string }[] = [
+  { kind: "pain", title: "Pains", empty: "No pain said yet" },
+  { kind: "motivation", title: "Why now", empty: "No reason said yet" },
+  { kind: "gap", title: "Skill gaps", empty: "No skill gap said yet" },
+  { kind: "outcome", title: "Outcomes they want", empty: "No outcome said yet" },
+  { kind: "objection", title: "Objections", empty: "No objection raised yet" },
+  { kind: "question", title: "Questions they asked", empty: "No question asked yet" },
+];
+
+export const OUTCOME: Record<NonNullable<ObjectionExchange["outcome"]>, { label: string; tone: Tone }> = {
+  advanced: { label: "Moved forward", tone: "ok" },
+  neutral: { label: "No change", tone: "neu" },
+  unanswered: { label: "Not answered yet", tone: "warn" },
+  pushback: { label: "Pushed back", tone: "bad" },
+};
+
+export const ANALYSIS_STATE: Record<AnalysisState, { label: string; tone: Tone }> = {
+  logged: { label: "Logged, no transcript yet", tone: "neu" },
+  waiting_transcript: { label: "Waiting for the transcript", tone: "neu" },
+  analysing: { label: "Analysing", tone: "neu" },
+  ready: { label: "Analysed", tone: "ok" },
+  no_transcript: { label: "No transcript", tone: "neu" },
+  not_eligible: { label: "Not analysed", tone: "neu" },
+  failed: { label: "Could not analyse", tone: "bad" },
+};
+
+/** Where an activity entry came from, per the owner's note (call analysis or the CRM). */
+export const ACTIVITY_SOURCE: Record<ActivityRow["source"], string> = {
+  transcript: "From call analysis",
+  salesforce: "From the CRM",
+  persona_hub: "From Persona Hub",
+};
+
+export const ACTIVITY_KIND: Record<string, string> = {
+  call_logged: "Call logged",
+  task: "Task",
+  email: "Email",
+  status_change: "Status changed",
+  owner_change: "Owner changed",
+  attempts_day: "Call attempts",
+  persona_change: "Persona changed",
+};
+
+/** "12 min", "45 s" or "" when unknown. */
+export function duration(ms: number | null | undefined): string {
+  if (ms == null || ms < 0) return "";
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s} s`;
+  return `${Math.round(s / 60)} min`;
+}
+
+/** Item where: "Call 2, 16 Nov, minute 27". Call numbers come from the lead's calls when known. */
+export function itemWhere(item: Pick<LeadItem, "call_id" | "call_started_at" | "minute">, callNo: Map<string, number | null>): string {
+  const parts: string[] = [];
+  const n = item.call_id ? callNo.get(item.call_id) : null;
+  parts.push(n != null ? `Call ${n}` : "On a call");
+  if (item.call_started_at) parts.push(shortDayOf(item.call_started_at));
+  if (item.minute != null) parts.push(`minute ${item.minute}`);
+  return parts.join(", ");
+}

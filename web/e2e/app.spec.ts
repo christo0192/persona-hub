@@ -153,7 +153,7 @@ test.describe("shell behaviour", () => {
     await page.keyboard.type("SYN-0001");
     await page.keyboard.press("Enter");
     await expect(page).toHaveURL(/\/search\?q=SYN-0001$/);
-    await expect(page.getByTestId("coming-later")).toContainText('Search for "SYN-0001"');
+    await expect(page.getByTestId("search-page")).toContainText('Results for "SYN-0001"');
   });
 
   test("an unknown address shows the not-found page inside the shell", async ({ page }) => {
@@ -185,6 +185,77 @@ test.describe("no clipped labels", () => {
           await page.waitForTimeout(150);
           await expect(page.locator(".loading")).toHaveCount(0);
           expect(await clippedText(page), `${role} ${look} ${width}`).toEqual([]);
+        }
+      }
+    });
+  }
+
+  // Leads, My leads, Search, Recent calls (with the call panel) and Personas, for every role.
+  const LIST_SCREENS = [
+    "/leads",
+    "/my-leads",
+    "/search?q=synthetic",
+    "/calls",
+    "call panel",
+    "/personas",
+    "/personas/P03",
+    "/personas/P03?tab=replies",
+    "/personas/P03?tab=spot",
+    "/personas/P03?tab=leads",
+  ];
+  for (const role of ["pa", "manager", "leadership", "admin"] as const) {
+    for (const screen of LIST_SCREENS) {
+      test(`${screen} for ${role} at 1024, 1280, 1440 and 1920 wide, both looks`, async ({ page }) => {
+        let path = screen;
+        if (screen === "call panel") {
+          const calls = await rpcAs<{ rows: { call_id: string }[] }>(USERS[role], "recent_calls");
+          path = calls.rows[0] ? `/calls/${encodeURIComponent(calls.rows[0].call_id)}` : "/calls";
+        }
+        await signIn(page, USERS[role], path);
+        await expect(page.locator("main h1")).toBeVisible();
+        await expect(page.getByTestId("profile")).toBeVisible();
+        await expect(page.locator(".sk")).toHaveCount(0, { timeout: 30_000 });
+        for (const look of ["Dark", "Bold"] as const) {
+          await page.getByRole("radio", { name: look }).click();
+          for (const width of [1024, 1280, 1440, 1920]) {
+            await page.setViewportSize({ width, height: 900 });
+            await page.waitForTimeout(150);
+            await expect(page.locator(".loading")).toHaveCount(0);
+            expect(await clippedText(page), `${screen} ${role} ${look} ${width}`).toEqual([]);
+          }
+        }
+      });
+    }
+  }
+
+  // The lead page (both tabs) for every role, Admin (every section the role sees) and Ops.
+  const DETAIL_SCREENS: { role: keyof typeof USERS; screen: string }[] = [
+    ...(["pa", "manager", "leadership", "admin"] as const).flatMap((role) => [
+      { role, screen: "lead" },
+      { role, screen: "lead?tab=activity" },
+    ]),
+    ...["leadership", "facts", "snippets", "log"].map((t) => ({ role: "leadership" as const, screen: `/admin?tab=${t}` })),
+    ...["leadership", "people", "owners", "days", "facts", "snippets", "log"].map((t) => ({ role: "admin" as const, screen: `/admin?tab=${t}` })),
+    { role: "admin", screen: "/ops" },
+  ];
+  for (const { role, screen } of DETAIL_SCREENS) {
+    test(`${screen} for ${role} at 1024, 1280, 1440 and 1920 wide, both looks`, async ({ page }) => {
+      let path = screen;
+      if (screen.startsWith("lead")) {
+        const leads = await rpcAs<{ rows: { lead_id: string }[] }>(USERS[role], "list_leads", { p_filters: { todo: "promise" }, p_size: 1 });
+        path = `/leads/${leads.rows[0]?.lead_id ?? "SYN-000001"}${screen.slice(4)}`;
+      }
+      await signIn(page, USERS[role], path);
+      await expect(page.locator("main h1")).toBeVisible();
+      await expect(page.getByTestId("profile")).toBeVisible();
+      await expect(page.locator(".sk")).toHaveCount(0, { timeout: 30_000 });
+      for (const look of ["Dark", "Bold"] as const) {
+        await page.getByRole("radio", { name: look }).click();
+        for (const width of [1024, 1280, 1440, 1920]) {
+          await page.setViewportSize({ width, height: 900 });
+          await page.waitForTimeout(150);
+          await expect(page.locator(".loading")).toHaveCount(0);
+          expect(await clippedText(page), `${screen} ${role} ${look} ${width}`).toEqual([]);
         }
       }
     });
