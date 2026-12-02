@@ -22,12 +22,14 @@ Status: milestone 1 build (code only). Nothing here is deployed.
 | `db/tests/` | Database tests (pytest + psycopg) |
 | `db/seed/seed.py` | Synthetic data for the dev environment |
 | `tools/pgtest/` | Project-local Postgres 17 for tests (no Docker, nothing system-wide) |
+| `tools/devstack/` | Local development stack for the web app: database `hub_dev`, pinned PostgREST, dev sign-in gateway |
+| `web/` | The app: React, Vite and TypeScript, built as static files (see `web/README.md`) |
 | `worker/src/hub_worker/` | The worker process (Python package `hub_worker`) |
 | `worker/tests/` | Worker tests; `worker/tests/db/` run against a real Postgres as role `hub_worker` |
 | `worker/private.example/` | Invented prompt, taxonomy, persona rules, status map and masking words for tests |
 | `worker/private/` | The real private content (gitignored, never committed) |
 | `worker/.env.example` | Every worker setting, with placeholders |
-| `.github/workflows/ci.yml` | CI: `db` and `worker` jobs |
+| `.github/workflows/ci.yml` | CI: `db`, `worker` and `web` jobs |
 
 ## Running the database tests
 
@@ -85,6 +87,39 @@ pgtest.drop_database(server, "worker_test_db")
 
 `pgtest.create_database`, `bootstrap`, `migrate_up` and `migrate_down` are available
 separately. The module needs `psycopg` (v3) installed in the calling environment.
+
+## Running the app locally
+
+No Docker and no Supabase project needed: the dev stack runs the real database functions
+behind a real PostgREST, with synthetic data and a dev-only sign-in.
+
+First time (from the repository root, after the database test setup above):
+
+```powershell
+npm ci --prefix web
+```
+
+Every time:
+
+```powershell
+.venv\Scripts\python tools/devstack/devstack.py start   # Postgres (tools/pgtest), hub_dev, PostgREST, gateway
+cd web
+npm run dev                                             # http://127.0.0.1:5173, pick a seeded account
+```
+
+`start` builds database `hub_dev` (Supabase emulation, every migration, `db/seed/seed.py`
+with 2,000 synthetic leads) the first time and again whenever the migrations change (`--reset`
+forces it), downloads PostgREST v14.18 from its GitHub release into `.devstack/` (SHA-256
+pinned), starts it and a small gateway on 127.0.0.1:54330 (`/rest/v1` as on Supabase, and
+`/dev-auth`, which issues tokens for seeded synthetic accounts only), and writes
+`web/.env.development.local`. `stop` stops PostgREST and the gateway; it never stops Postgres,
+which the database tests share. `status` shows what runs. Ports: `HUB_DEVSTACK_GATEWAY_PORT`
+(54330), `HUB_DEVSTACK_POSTGREST_PORT` (54331), `HUB_DEVSTACK_ADMIN_PORT` (54332),
+`HUB_PGTEST_PORT` (54329).
+
+Checks, from `web/`: `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, and with
+the stack running `npm run e2e` (Playwright, Chromium only; `npx playwright install chromium`
+once if no browser is installed).
 
 ## The worker
 

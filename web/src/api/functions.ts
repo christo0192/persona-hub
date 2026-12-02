@@ -1,0 +1,142 @@
+/**
+ * One function per api database function, named exactly as in SQL, taking the SQL argument
+ * names (p_...). To add or change one: adjust the type in types.ts, then add or edit one line
+ * here. Functions that change data pass { write: true } so they are refused while writes are
+ * paused.
+ */
+import { apiClient, type CallOptions } from "./client";
+import type {
+  AccessAction,
+  AccessLogRow,
+  AppUserRow,
+  CallCard,
+  DataFreshness,
+  HomeBreakdown,
+  HomeCounts,
+  IsoDate,
+  Json,
+  LeadFilterOptions,
+  LeadershipEntry,
+  ListLeadsArgs,
+  ListLeadsResult,
+  MarkPromiseResult,
+  Me,
+  OpenLead,
+  OpsStatus,
+  Paged,
+  ActivityRow,
+  PersonaPage,
+  PersonasResult,
+  PersonRow,
+  PlaybookSnippet,
+  ProgramFact,
+  RecentCallRow,
+  SearchRow,
+  TaxonomyLabel,
+  UnmatchedOwners,
+  WorkDays,
+} from "./types";
+
+const call = <T>(fn: string, args: object = {}, opts?: CallOptions) => apiClient().rpc<T>(fn, args, opts);
+const write = <T>(fn: string, args: object, opts?: CallOptions) => apiClient().rpc<T>(fn, args, { ...opts, write: true });
+
+export const api = {
+  // ---- every role (20261202000400, 20261203000700) ----
+  me: (o?: CallOptions) => call<Me>("me", {}, o),
+  data_freshness: (o?: CallOptions) => call<DataFreshness>("data_freshness", {}, o),
+  home_counts: (o?: CallOptions) => call<HomeCounts>("home_counts", {}, o),
+  home_breakdown: (o?: CallOptions) => call<HomeBreakdown>("home_breakdown", {}, o),
+  lead_filter_options: (a: { p_pod?: string | null } = {}, o?: CallOptions) =>
+    call<LeadFilterOptions>("lead_filter_options", a, o),
+  list_leads: (a: ListLeadsArgs = {}, o?: CallOptions) => call<ListLeadsResult>("list_leads", a, o),
+  search_leads: (a: { p_q: string; p_cursor?: string | null }, o?: CallOptions) =>
+    call<Paged<SearchRow>>("search_leads", a, o),
+  open_lead: (a: { p_lead_id: string }, o?: CallOptions) => call<OpenLead>("open_lead", a, o),
+  lead_activity: (a: { p_lead_id: string; p_cursor?: string | null }, o?: CallOptions) =>
+    call<Paged<ActivityRow>>("lead_activity", a, o),
+  recent_calls: (a: { p_cursor?: string | null } = {}, o?: CallOptions) =>
+    call<Paged<RecentCallRow>>("recent_calls", a, o),
+  call_card: (a: { p_call_id: string }, o?: CallOptions) => call<CallCard>("call_card", a, o),
+  mark_promise: (a: { p_lead_id: string; p_promise_key: string; p_mark: "sent" | "not_needed" }, o?: CallOptions) =>
+    write<MarkPromiseResult>("mark_promise", a, o),
+  personas: (o?: CallOptions) => call<PersonasResult>("personas", {}, o),
+  persona_page: (a: { p_pid: string }, o?: CallOptions) => call<PersonaPage>("persona_page", a, o),
+
+  // ---- admin and leadership (20261202000500, 20261203000700) ----
+  admin_list_leadership: (o?: CallOptions) => call<LeadershipEntry[]>("admin_list_leadership", {}, o),
+  admin_add_leadership: (a: { p_email: string; p_note?: string | null }, o?: CallOptions) =>
+    write<{ ok: true; email: string }>("admin_add_leadership", a, o),
+  admin_remove_leadership: (a: { p_email: string }, o?: CallOptions) =>
+    write<{ ok: true; email: string }>("admin_remove_leadership", a, o),
+  admin_set_user_disabled: (a: { p_email: string; p_disabled: boolean }, o?: CallOptions) =>
+    write<{ ok: true; email: string; disabled: boolean }>("admin_set_user_disabled", a, o),
+  admin_unmatched_owners: (o?: CallOptions) => call<UnmatchedOwners>("admin_unmatched_owners", {}, o),
+  admin_add_owner_alias: (a: { p_alias: string; p_person_id: number }, o?: CallOptions) =>
+    write<{ ok: true; alias: string; person_id: number }>("admin_add_owner_alias", a, o),
+  admin_set_work_day: (a: { p_day: IsoDate; p_is_working: boolean; p_note?: string | null }, o?: CallOptions) =>
+    write<{ ok: true; day: IsoDate; is_working: boolean }>("admin_set_work_day", a, o),
+  admin_list_program_facts: (a: { p_topic?: string | null; p_include_retired?: boolean } = {}, o?: CallOptions) =>
+    call<ProgramFact[]>("admin_list_program_facts", a, o),
+  admin_save_program_fact: (
+    a: { p_topic: string; p_text: string; p_value?: Json; p_fact_id?: number | null },
+    o?: CallOptions,
+  ) => write<{ ok: true; fact_id: number; topic: string; version: number; state: "draft" }>("admin_save_program_fact", a, o),
+  admin_set_program_fact_state: (a: { p_fact_id: number; p_action: "approve" | "retire" | "delete" }, o?: CallOptions) =>
+    write<{ ok: true; fact_id: number; state: string; retired_previous: number }>("admin_set_program_fact_state", a, o),
+  admin_list_playbook_snippets: (a: { p_pid?: string | null; p_include_retired?: boolean } = {}, o?: CallOptions) =>
+    call<PlaybookSnippet[]>("admin_list_playbook_snippets", a, o),
+  admin_save_playbook_snippet: (
+    a: {
+      p_pid: string | null;
+      p_trigger_kind: "pain" | "objection" | "motivation";
+      p_trigger_code: string;
+      p_text: string;
+      p_fact_ids?: number[];
+      p_evidence_exchange_ids?: string[];
+      p_snippet_id?: number | null;
+    },
+    o?: CallOptions,
+  ) =>
+    write<{ ok: true; snippet_id: number; version: number; state: "draft"; evidence_n: number; evidence_enrolled: number }>(
+      "admin_save_playbook_snippet",
+      a,
+      o,
+    ),
+  admin_set_playbook_snippet_state: (
+    a: { p_snippet_id: number; p_action: "approve" | "retire" | "delete" },
+    o?: CallOptions,
+  ) =>
+    write<{ ok: true; snippet_id: number; state: string; deactivated_previous: number }>(
+      "admin_set_playbook_snippet_state",
+      a,
+      o,
+    ),
+  admin_access_log: (
+    a: {
+      p_email?: string | null;
+      p_from?: IsoDate | null;
+      p_to?: IsoDate | null;
+      p_action?: AccessAction | null;
+      p_cursor?: string | null;
+      p_size?: number;
+    } = {},
+    o?: CallOptions,
+  ) => call<Paged<AccessLogRow>>("admin_access_log", a, o),
+  admin_list_users: (a: { p_q?: string | null; p_cursor?: string | null } = {}, o?: CallOptions) =>
+    call<Paged<AppUserRow>>("admin_list_users", a, o),
+  admin_list_people: (a: { p_q?: string | null; p_cursor?: string | null } = {}, o?: CallOptions) =>
+    call<Paged<PersonRow>>("admin_list_people", a, o),
+  admin_list_work_days: (a: { p_from?: IsoDate | null; p_to?: IsoDate | null } = {}, o?: CallOptions) =>
+    call<WorkDays>("admin_list_work_days", a, o),
+  admin_ops_status: (o?: CallOptions) => call<OpsStatus>("admin_ops_status", {}, o),
+  admin_resume_queue: (o?: CallOptions) =>
+    write<{ ok: true; was_paused_until: Json; released: number }>("admin_resume_queue", {}, o),
+} as const;
+
+/** Reference tables in schema app (select only). */
+export const reference = {
+  taxonomy_labels: (o?: CallOptions) =>
+    apiClient().select<TaxonomyLabel>("taxonomy_label", "select=code,kind,label,description,taxonomy_version", o),
+} as const;
+
+export type ApiFunctionName = keyof typeof api;

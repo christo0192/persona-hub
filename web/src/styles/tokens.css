@@ -1,0 +1,12 @@
+/* Persona Hub colour tokens, ported unchanged from the approved prototype.
+   Dark is the default; Bold (teal and tangerine) applies with data-finish=bold on <html>. */
+:root{
+  color-scheme:dark;
+  --bg:#101618;--s1:#161d1f;--s2:#1e2628;--s3:#283133;--line:#272f32;--line2:#3b4446;--ctl:#737c7f;--tx:#e9eeef;--tx2:#b7bfc2;--mut:#97a0a3;--ac:#5fd3cf;--ac-h:#86e4e0;--ac-on:#0b1113;--link:#73d8d4;--hi:#5fd3cf;--focus:#5fd3cf;--bp:#e9eeef;--bp-tx:#0b1113;--bp-h:#ffffff;--sel:#e9eeef;--sel-on:#0b1113;--seg:#283133;--seg-on:#e9eeef;--tab:#5fd3cf;--sb:#0b1113;--sb-tx:#b7bfc2;--sb-txh:#e9eeef;--sb-mut:#97a0a3;--sb-act:#1e2628;--sb-line:#272f32;--sb-ic:#5fd3cf;--banner:#0b1113;--banner-tx:#b7bfc2;--tb:#101618;--bar:#8a9497;--bar2:#515a5c;--track:#252d2f;--grid:#252d2f;--ok:#65c98c;--warn:#f0ba59;--bad:#f2716a;--prom-s:#163332;--ok-s:#182f20;--bad-s:#4b1d1b;--bad-t:#ffb5ae;--prom-ic:#f0ba59;--tip:#283133;--tip-tx:#e9eeef;--tip-tx2:#b7bfc2;
+  --P01:#de6e29;--P02:#de4e4b;--P03:#7e86ec;--P04:#be8b03;--P05:#a064db;--P06:#1ea662;--P07:#03a3b0;--P08:#cc68b9;--P09:#3a81d7;--P10:#8a9527;
+}
+:root[data-finish=bold]{
+  color-scheme:light;
+  --bg:#eff6f6;--s1:#fcfefe;--s2:#e7f0f0;--s3:#dce5e5;--line:#d8e2e2;--line2:#c3cdcd;--ctl:#7a8282;--tx:#182020;--tx2:#424b4c;--mut:#555e5f;--ac:#fa8838;--ac-h:#ec7622;--ac-on:#01282a;--link:#005c60;--hi:#e16500;--focus:#024b4e;--bp:#fa8838;--bp-tx:#01282a;--bp-h:#ec7622;--sel:#024b4e;--sel-on:#f9fdfd;--seg:#024b4e;--seg-on:#f9fdfd;--tab:#024b4e;--sb:#024b4e;--sb-tx:#d6edee;--sb-txh:#fafefe;--sb-mut:#b7d8da;--sb-act:#106165;--sb-line:#04585c;--sb-ic:#ffc29a;--banner:#024b4e;--banner-tx:#d6edee;--tb:#eff6f6;--bar:#6d7777;--bar2:#aab3b3;--track:#e1eaea;--grid:#dae3e4;--ok:#2d8949;--warn:#b18104;--bad:#c83a35;--prom-s:#d4f2f4;--ok-s:#dcf7e1;--bad-s:#ffe4e0;--bad-t:#94221f;--prom-ic:#9d7202;--tip:#024b4e;--tip-tx:#fafefe;--tip-tx2:#d6edee;
+  --P01:#c95b0a;--P02:#c53637;--P03:#676ed1;--P04:#ac7d03;--P05:#8244ba;--P06:#027e47;--P07:#008b96;--P08:#b14f9f;--P09:#0256a9;--P10:#626a01;
+}
