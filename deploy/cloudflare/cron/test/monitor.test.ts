@@ -150,6 +150,18 @@ describe("the worker's warnings in the check output", () => {
     expect(lines.join(" ")).not.toMatch(/other warning/);
   });
 
+  it("names the two quality-audit warnings without figures, and still counts unknown names", () => {
+    const body = { ...BODY_OK, status: "warn", warnings: ["quality_persona_low", "quality_objection_recall_low"] };
+    const persona =
+      "the weekly quality audit's high-effort re-reads matched the stored persona less often than the alert limit; see the sync_state row housekeeping / quality_audit";
+    const recall =
+      "the weekly quality audit's high-effort re-reads found fewer of the stored objections than the alert limit; see the sync_state row housekeeping / quality_audit";
+    expect(healthWarnings(JSON.stringify(body))).toEqual([persona, recall]);
+    expect(healthWarnings(JSON.stringify({ ...body, warnings: ["quality_objection_recall_low"] }))).toEqual([recall]);
+    const mixed = { ...body, warnings: ["quality_persona_low", "something_new", "quality_objection_recall_low"] };
+    expect(healthWarnings(JSON.stringify(mixed))).toEqual([persona, recall, "the worker reports 1 other warning(s); see the Ops page"]);
+  });
+
   it("adds the pause as information, never alone, and never echoes text it does not know", () => {
     const paused = { ...BODY_OK, info: ["model_paused"], model_paused_until: "2026-12-02T10:30:00+00:00" };
     expect(healthWarnings(JSON.stringify(paused))).toEqual([]);

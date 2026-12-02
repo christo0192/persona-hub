@@ -48,7 +48,8 @@ Parts that are already done are marked; check them, do not redo them.
    It prints the settings afterwards. Check: `db_schema` is `api,app`, both hooks enabled,
    email, phone and anonymous sign-in off, Google on, the site URL right.
 6. Closed-door checks: `.venv\Scripts\python tools/deploy/verify.py --env-file .env.deploy`
-   Every line must say PASS.
+   Every line must say PASS. Trigger functions (Supabase keeps one of its own in `public`) are
+   not counted as executable by anon, because they cannot be called directly.
 7. Revoke the personal access token (Account, Access tokens) and empty
    `SUPABASE_ACCESS_TOKEN` in `.env.deploy`. Make a new one the next time you need it.
 

@@ -167,6 +167,11 @@ export function healthWarnings(output: string): string[] {
       const n = count(body.access_check_differences);
       const what = body.access_check === "error" ? "could not run" : `found ${n ?? "some"} user(s) whose lead access differs from the rules`;
       out.push(`the nightly access check ${what}; see the Ops page, the housekeeping run`);
+    } else if (w === "quality_persona_low") {
+      // health.py adds no body keys for the two quality warnings, so their lines carry no figures
+      out.push("the weekly quality audit's high-effort re-reads matched the stored persona less often than the alert limit; see the sync_state row housekeeping / quality_audit");
+    } else if (w === "quality_objection_recall_low") {
+      out.push("the weekly quality audit's high-effort re-reads found fewer of the stored objections than the alert limit; see the sync_state row housekeeping / quality_audit");
     } else {
       unknown += 1;
     }

@@ -50,6 +50,51 @@ def test_closed_door_checks_name_what_is_open(migrated_db):
         conn.close()
 
 
+def _anon_check(conn, **kw) -> verify.Check:
+    return next(c for c in verify.database_checks(conn, **kw) if c.name == "no function executable by anon")
+
+
+def test_trigger_functions_executable_by_anon_are_not_counted(migrated_db):
+    # As on a hosted project: an event-trigger function in `public`, fired by an event trigger
+    # (creating the event trigger needs the superuser the test connection is), with EXECUTE for anon.
+    conn = _conn(migrated_db)
+    try:
+        conn.execute("create function public.deploy_tools_evt() returns event_trigger language plpgsql "
+                     "as 'begin end'")
+        conn.execute("create event trigger deploy_tools_evt on ddl_command_end "
+                     "execute function public.deploy_tools_evt()")
+        conn.execute("create function app.deploy_tools_trg() returns trigger language plpgsql "
+                     "as 'begin return new; end'")
+        conn.execute("grant execute on function public.deploy_tools_evt(), app.deploy_tools_trg() to anon")
+        assert conn.execute("select has_function_privilege('anon', 'public.deploy_tools_evt()', 'execute') "
+                            "and has_function_privilege('anon', 'app.deploy_tools_trg()', 'execute')").fetchone()[0]
+        check = _anon_check(conn)
+        assert check.ok and check.detail == ""
+    finally:
+        conn.execute("drop event trigger if exists deploy_tools_evt")
+        conn.close()
+
+
+def test_ordinary_function_next_to_trigger_functions_still_fails(migrated_db):
+    conn = _conn(migrated_db)
+    try:
+        conn.execute("create function public.deploy_tools_evt() returns event_trigger language plpgsql "
+                     "as 'begin end'")
+        conn.execute("create function public.deploy_tools_trg() returns trigger language plpgsql "
+                     "as 'begin return new; end'")
+        conn.execute("create function public.deploy_tools_int() returns integer language sql as 'select 1'")
+        conn.execute("grant execute on function public.deploy_tools_evt(), public.deploy_tools_trg(), "
+                     "public.deploy_tools_int() to anon")
+        check = _anon_check(conn)
+        assert not check.ok
+        assert "public.deploy_tools_int()" in check.detail
+        assert "deploy_tools_evt" not in check.detail and "deploy_tools_trg" not in check.detail
+        assert "trigger functions are not counted" in check.detail
+        assert _anon_check(conn, allow_anon=["public.deploy_tools_int"]).ok
+    finally:
+        conn.close()
+
+
 def test_http_checks_judge_status_and_codes():
     answers = {
         ("POST", "api"): verify.HttpResult(401, "42501"),
