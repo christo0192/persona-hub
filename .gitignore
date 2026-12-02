@@ -38,6 +38,9 @@ node_modules/
 # local development stack (downloaded PostgREST, state, logs)
 .devstack/
 
+# load test results and the PostgREST state it starts (tools/loadtest)
+.loadtest/
+
 # web build and test output
 web/dist/
 web/playwright-report/

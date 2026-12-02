@@ -13,10 +13,16 @@ Loops (the table of design 7.12):
   goes to sync_state (lane analysis, source codex_health) for the Ops page and alerts;
 - lease_reclaimer, every minute, also outside working hours;
 - monitor, every minute, also outside working hours: reads the conditions /healthz reports as
-  warnings (facts age, the oldest waiting job, the model's pause and health record; see health).
+  warnings (facts age, the oldest waiting job, the model's pause and health record, today's quote
+  pass rate, a burst of lead opens, the last access check; see health).
 
-Housekeeping (`--housekeeping`): the late transcript sweep (60 days), a re-check of open seen
-rows, and the retention prune (worker.prune_retention). Statistics and exports stay placeholders.
+Housekeeping (`--housekeeping`), in order, each step on its own (a failure is logged and the next
+step runs): the late transcript sweep (60 days), a re-check of open seen rows, `approach_stat`
+and `persona_stat` (stats), the access check (access_check), the weekly quality audit
+(quality.audit; off unless HUB_QUALITY_AUDIT is on: it re-reads a few analysed calls at high
+effort and stores codes and counts only), the retention prune (worker.prune_retention), and the
+export of the app-owned tables (app_export; off unless `sources.json` names the destinations, and
+never run yet). The night's `sync_run` row carries each step's counts.
 
 Each body opens its own connection for the tick and closes it, so nothing depends on session state
 on the pooled connection.
@@ -28,13 +34,15 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
 
 import psycopg
 
+from hub_worker.access_check import run_access_check
 from hub_worker.analysis.pipeline import Deps
+from hub_worker.app_export import AppTableExport
 from hub_worker.config import Settings, _backoff
 from hub_worker.db import bookkeeping, queue
 from hub_worker.db.connection import Timeouts, connect_from, is_transient, transaction
@@ -44,10 +52,13 @@ from hub_worker.job_runner import JobRunner, load_runner_settings
 from hub_worker.logs import get_logger
 from hub_worker.masking import Masker, MaskWords, load_spacy
 from hub_worker.model_runner import CodexRunner
+from hub_worker.quality.audit import run_weekly_audit
+from hub_worker.quality.settings import load_audit_settings
 from hub_worker.scheduler import Loop, LoopContext, WorkWindow, default_housekeeping, default_loops
 from hub_worker.sources.bq_runner import is_transient_source_error
 from hub_worker.sources.facts import FactsSource
 from hub_worker.sources.transcripts import TranscriptSource
+from hub_worker.stats import write_approach_stats, write_persona_stats
 from hub_worker.status_map import StatusMap
 from hub_worker.sync import poller
 from hub_worker.sync.facts import run_facts_sync
@@ -68,7 +79,31 @@ select now(),
        (select min(j.created_at) from worker.analysis_job j where j.state in ('queued', 'delayed')),
        (select s.detail ->> 'status' from worker.sync_state s
          where s.lane = 'analysis' and s.source = 'codex_health'),
-       (select s.updated_at from worker.sync_state s where s.lane = 'analysis' and s.source = 'codex_health')
+       (select s.updated_at from worker.sync_state s where s.lane = 'analysis' and s.source = 'codex_health'),
+       (select s.detail ->> 'status' from worker.sync_state s
+         where s.lane = 'housekeeping' and s.source = 'access_check'),
+       (select case when jsonb_typeof(s.detail -> 'differences') = 'number'
+                    then (s.detail ->> 'differences')::integer end
+          from worker.sync_state s where s.lane = 'housekeeping' and s.source = 'access_check'),
+       (select coalesce(s.detail @> '{"enabled": true, "persona_low": true}'::jsonb, false)
+          from worker.sync_state s where s.lane = 'housekeeping' and s.source = 'quality_audit'),
+       (select coalesce(s.detail @> '{"enabled": true, "recall_low": true}'::jsonb, false)
+          from worker.sync_state s where s.lane = 'housekeeping' and s.source = 'quality_audit')
+"""
+
+# design 7.8: today's (IST) calls whose quotes were checked, and the quotes checked and passed,
+# from the counts the validator already writes to call_analysis.checks
+_QUOTES_TODAY_SQL = """
+select count(*) filter (where q.checked > 0), coalesce(sum(q.checked), 0), coalesce(sum(q.passed), 0)
+  from (
+    select case when jsonb_typeof(ca.checks -> 'quotes_checked') = 'number'
+                then (ca.checks ->> 'quotes_checked')::numeric else 0 end as checked,
+           case when jsonb_typeof(ca.checks -> 'quotes_passed') = 'number'
+                then (ca.checks ->> 'quotes_passed')::numeric else 0 end as passed
+      from worker.call_analysis ca
+     where ca.created_at >= (date_trunc('day', pg_catalog.now() at time zone 'Asia/Kolkata')
+                             at time zone 'Asia/Kolkata')
+  ) as q
 """
 
 
@@ -76,6 +111,9 @@ select now(),
 class Sources:
     transcripts: TranscriptSource
     facts: FactsSource | None = None  # None: no facts source configured (the loop stays idle)
+    # the nightly export's destination (not a source; configured in the same private file).
+    # None: not configured, the export step says so and does nothing
+    exports: AppTableExport | None = None
 
 
 class MaskerCache:
@@ -127,6 +165,7 @@ class Service:
         facts_backoff_s: tuple[float, ...] | None = None,
         wait: Callable[[float], None] | None = None,
         clock: Callable[[], float] = time.time,
+        audit_runner: Callable[[Settings], Any] | None = None,
     ) -> None:
         env = os.environ if env is None else env
         self.settings = settings
@@ -150,11 +189,20 @@ class Service:
             model=self.model,
         )
         self.facts_backoff_s = facts_backoff_s or _backoff(env, "HUB_FACTS_RETRY_S", "30,120,480")
+        # the weekly quality audit (design 7.8): its own model runner at its own effort
+        self.audit_settings = load_audit_settings(env)
+        self._audit_runner = audit_runner or CodexRunner
+        self._pause_base_s = self.runner.settings.pause_base_s
         self._wait = wait
         self._facts_reported = False
         self.last_health: Any = None
         self.monitor: MonitorReading | None = None  # read by /healthz, set by the monitor loop
-        self.monitor_limits = MonitorLimits(settings.health_facts_max_age_s, settings.health_queue_max_wait_s)
+        self.monitor_limits = MonitorLimits(
+            settings.health_facts_max_age_s,
+            settings.health_queue_max_wait_s,
+            quote_pass_min=settings.health_quote_pass_min,
+            quote_min_calls=settings.health_quote_min_calls,
+        )
         self._clock = clock  # the monitor reading's time, on the same clock as /healthz
         # set by the process: is the single-instance lock still held, and how to stop when not
         self.lock_alive: Callable[[], bool] | None = None
@@ -272,8 +320,14 @@ class Service:
         with self.connect() as conn, transaction(conn):
             row = conn.execute(_MONITOR_SQL).fetchone()
             paused, until = queue.paused_until(conn)
-        assert row is not None
-        now, facts_ok, waiting, oldest, health_status, health_at = row
+            quotes = conn.execute(_QUOTES_TODAY_SQL).fetchone()
+            burst = conn.execute(
+                "select worker.lead_open_burst(%s)", [self.settings.health_lead_opens_max]
+            ).fetchone()[0]  # type: ignore[index]
+        assert row is not None and quotes is not None
+        now, facts_ok, waiting, oldest, health_status, health_at, access_status, access_diffs = row[:8]
+        quality_persona_low, quality_recall_low = row[8:]
+        quote_calls, checked, passed = quotes
         window = WorkWindow(self.settings.work_start, self.settings.work_stop)
         in_window = window.is_open(now)
         local = now.astimezone(IST)
@@ -295,6 +349,14 @@ class Service:
             model_paused_until=until.isoformat() if paused and until is not None else None,
             model_health_status=str(health_status) if health_status is not None else None,
             model_health_age_s=age(health_at, from_start=False),
+            quote_calls_today=int(quote_calls or 0),
+            quote_pass_rate_today=float(passed) / float(checked) if checked else None,
+            lead_open_users_over=int(burst.get("users_over", 0)),
+            lead_open_max=int(burst.get("max_opens", 0)),
+            access_check_status=str(access_status) if access_status is not None else None,
+            access_check_differences=int(access_diffs or 0),
+            quality_persona_low=bool(quality_persona_low),
+            quality_recall_low=bool(quality_recall_low),
         )
         self.monitor = reading
         return reading
@@ -325,42 +387,105 @@ class Service:
         )
 
     # ------------------------------------------------------------ housekeeping
-    def sweep(self) -> None:
+    # Each step returns a small dict of counts, written to the night's sync_run row.
+    def sweep(self) -> dict[str, int]:
         with self.connect() as conn:
-            poller.poll(conn, self.sources.transcripts, self.poller_settings, sweep=True)
+            r = poller.poll(conn, self.sources.transcripts, self.poller_settings, sweep=True)
+        return {"detected": r.detected, "new_rows": r.new_rows, "jobs_created": r.jobs_created,
+                "still_open": r.still_open}  # fmt: skip
 
-    def recheck(self) -> None:
+    def recheck(self) -> dict[str, int]:
         with self.connect() as conn:
-            poller.recheck_open(conn, self.poller_settings)
+            r = poller.recheck_open(conn, self.poller_settings)
+        return {"jobs_created": r.jobs_created, "still_open": r.still_open}
+
+    def approach_stats(self) -> dict[str, Any]:
+        with self.connect() as conn:
+            r = write_approach_stats(conn)
+        if r.skipped_no_codes:
+            return {"skipped": "no approach codes yet"}
+        return {"units": r.units, "cells": r.cells, "rows": r.rows, "gate_passed": r.passed}
+
+    def persona_stats(self) -> dict[str, int]:
+        with self.connect() as conn:
+            r = write_persona_stats(conn, self.settings.item_method)
+        return {"personas": r.personas, "written": r.written, "unchanged": r.unchanged,
+                "kept_import_rows": r.kept_import_rows}  # fmt: skip
+
+    def access_check(self) -> dict[str, int]:
+        with self.connect() as conn:
+            r = run_access_check(conn, Timeouts.from_settings(self.db, facts=True))
+        if not r.ok:
+            # recorded first, then the step fails so the night's run shows it
+            raise AccessCheckFailed(f"access check: {len(r.differences)} of {r.users_checked} users differ")
+        return {"users_checked": r.users_checked, "differences": 0}
+
+    def quality_audit(self) -> dict[str, Any]:
+        """The weekly quality audit (design 7.8); off unless HUB_QUALITY_AUDIT is on."""
+        s = self.audit_settings
+        audit_settings = replace(self.settings, effort=s.effort)
+
+        def deps() -> Deps:
+            return Deps.from_settings(
+                audit_settings, masker=self.maskers.get(), runner=self._audit_runner(audit_settings)
+            )
+
+        return run_weekly_audit(
+            self.connect,
+            self.sources.transcripts,
+            deps,
+            s,
+            window=WorkWindow(self.settings.work_start, self.settings.work_stop),
+            queue_idle=self.queue_idle,
+            effort=s.effort,
+            pause_s=self._pause_base_s,
+            qualify_ms=self.poller_settings.qualify_ms,
+        )
 
     def prune(self) -> dict[str, int]:
         with self.connect() as conn, transaction(conn):
             counts = conn.execute("select worker.prune_retention()").fetchone()[0]  # type: ignore[index]
         log.info(
-            "retention prune: %d rate counters, %d access log rows, %d old cards",
+            "retention prune: %d rate counters, %d access log rows, %d old cards, %d quality audit rows",
             counts.get("rate_counter", 0),
             counts.get("access_log", 0),
             counts.get("lead_insight_history", 0),
+            counts.get("quality_audit", 0),
         )
         return dict(counts)
 
-    def housekeeping(self) -> list[tuple[str, Callable[[], None]]]:
+    def export_app_tables(self) -> dict[str, Any]:
+        export = self.sources.exports
+        if export is None:
+            log.info("export: not configured (no exports in sources.json); nothing written")
+            return {"skipped": "not configured"}
+        r = export.run(self.connect, Timeouts.from_settings(self.db, facts=True))
+        if r.failed:
+            raise ExportFailed("export: failed tables: " + ",".join(r.failed))
+        return {"rows": sum(r.rows.values()), "tables": len(r.rows), "copies_deleted": r.copies_deleted,
+                "access_log_rows": r.rows.get("access_log", 0), "access_log_last_id": r.access_log_last_id}
+
+    def housekeeping(self) -> list[tuple[str, Callable[[], object]]]:
         return default_housekeeping(
             {
                 "late_transcript_sweep": self.sweep,
                 "reconciliation": self.recheck,
-                "prune_history": self._prune_step,
+                "approach_stat": self.approach_stats,
+                "persona_stat": self.persona_stats,
+                "access_check": self.access_check,
+                "quality_audit": self.quality_audit,
+                "prune_history": self.prune,
+                "export_app_tables": self.export_app_tables,
             }
         )
 
-    def _prune_step(self) -> None:
-        self.prune()
-
     def record_housekeeping(
-        self, steps: list[tuple[str, Callable[[], None]]]
-    ) -> list[tuple[str, Callable[[], None]]]:
-        """Wrap the steps so the night's run is written to sync_run (lane housekeeping)."""
+        self, steps: list[tuple[str, Callable[[], object]]]
+    ) -> list[tuple[str, Callable[[], object]]]:
+        """Wrap the steps so the night's run is written to sync_run (lane housekeeping), with the
+        failed steps and each step's counts."""
         failed: list[str] = []
+        counts: dict[str, Any] = {}
         state: dict[str, int] = {}
 
         def start() -> None:
@@ -372,18 +497,30 @@ class Service:
                 return  # the run could not even be opened; the log says why
             with self.connect() as conn, transaction(conn):
                 bookkeeping.finish_run(
-                    conn, state["run_id"], ok=not failed, rows={"failed_steps": failed},
+                    conn, state["run_id"], ok=not failed, rows={"failed_steps": failed, "steps": counts},
                     error=None if not failed else "failed steps: " + ",".join(failed),
                 )  # fmt: skip
 
-        def wrap(name: str, fn: Callable[[], None]) -> Callable[[], None]:
-            def run() -> None:
+        def wrap(name: str, fn: Callable[[], object]) -> Callable[[], object]:
+            def run() -> object:
                 try:
-                    fn()
-                except Exception:
+                    out = fn()
+                except Exception as exc:
                     failed.append(name)
+                    counts[name] = {"error": bookkeeping.describe_exception(exc)}
                     raise
+                if isinstance(out, dict):
+                    counts[name] = out
+                return out
 
             return run
 
         return [("open_run", start), *((n, wrap(n, f)) for n, f in steps), ("close_run", finish)]
+
+
+class AccessCheckFailed(RuntimeError):
+    """The nightly access check found users whose two counts differ (already recorded)."""
+
+
+class ExportFailed(RuntimeError):
+    """One or more tables of the nightly export failed (the others ran)."""

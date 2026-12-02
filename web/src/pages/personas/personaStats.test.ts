@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PersonaSummary } from "../../api/types";
-import { keyWords, ratePct, readStats } from "./personaStats";
+import { allLeadsSub, keyWords, ratePct, readStats } from "./personaStats";
 import { scopeWords, sortPersonas } from "./PersonasPage";
 
 describe("readStats", () => {
@@ -9,14 +9,23 @@ describe("readStats", () => {
       leads: 400,
       enrolled: 25,
       provisional: 31,
+      newMethod: null,
       rate: 0.0625,
       other: [["Quote pass rate", 0.9]],
     });
   });
 
+  it("reads the method split of the nightly row", () => {
+    const s = readStats({ leads: 40, enrolled: 4, provisional: 2, new_method_leads: 12, new_method: "x" });
+    expect(s.newMethod).toBe(12);
+    expect(s.other).toEqual([]);
+    expect(allLeadsSub("2026-12-03", s.newMethod)).toMatch(/^Every lead, as of .+; of which read call by call since launch: 12$/);
+    expect(allLeadsSub("2026-12-03", null)).not.toContain("call by call");
+  });
+
   it("has no rate without leads", () => {
     expect(readStats({ leads: 0, enrolled: 0 }).rate).toBeNull();
-    expect(readStats(null)).toEqual({ leads: null, enrolled: null, provisional: null, rate: null, other: [] });
+    expect(readStats(null)).toEqual({ leads: null, enrolled: null, provisional: null, newMethod: null, rate: null, other: [] });
   });
 
   it("formats keys and rates", () => {

@@ -14,6 +14,7 @@ or a commit: secrets go from a local file straight into the place that keeps the
 | [alerts.md](alerts.md) | An alert arrived, or you want to know which alerts exist |
 | [rotate-secrets.md](rotate-secrets.md) | A secret is due for rotation (every 90 days) or may have leaked |
 | [database-restore.md](database-restore.md) | Data in the hosted database was lost or damaged |
+| [quality-gate.md](quality-gate.md) | Before launch: measure what the production reading changes (the quality gate), over several nights |
 
 ## What runs where
 

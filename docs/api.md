@@ -324,6 +324,13 @@ in_scope: {placed, provisional}}], groups: [{code, leads}]}`. `stats` is the lat
 `app.persona_stat` row (a free-form object from the nightly job); `in_scope` counts the caller's
 leads placed on the persona and provisional leads suggested for it.
 
+The nightly job's `stats` object: `{leads, enrolled, provisional, source: "nightly",
+by_method: {<method>: {leads, enrolled, provisional}}, new_method, new_method_leads}`, counted
+over every lead (not the caller's scope), removed and erased leads left out; `enrolled` is
+enrolled and not a prior customer; `new_method_leads` is how many of `leads` the per-call method
+placed (design 7.11). A row written by the earlier analysis's importer has `leads, enrolled,
+provisional, source, method` only. Read the figures by name and ignore keys you do not know.
+
 ### `persona_page(p_pid text)`
 
 One persona. Not logged. `p_pid` must look like `P01` (`invalid_argument`) and exist (`not_found`).
@@ -477,5 +484,11 @@ the model pause and puts delayed jobs back in the queue.
 
 ## Not built yet
 
-Export, the alert at 200 lead opens an hour, and the nightly statistics job that fills
-`app.persona_stat` and `app.approach_stat` (the dev seed fills them with invented numbers).
+Export for users. The nightly job fills `app.persona_stat` and `app.approach_stat` (in the dev
+stack the seed fills them with invented numbers); `approach_stat` stays empty until the analysis
+writes approach codes.
+
+The nightly access check's result is in `sync_state` (`housekeeping` / `access_check`: `status`
+ok, failed or error, `users_checked`, `differences`, `users` as opaque keys with two counts) and
+in the housekeeping run's `rows.steps.access_check`; both already reach `admin_ops_status`
+(`sync_state`, `runs`), whose shape is unchanged.

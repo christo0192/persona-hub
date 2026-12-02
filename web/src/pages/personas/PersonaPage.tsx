@@ -25,7 +25,7 @@ import { leadsHref } from "../../lib/leadsLink";
 import { useCurrentUser } from "../../shell/MeContext";
 import { leadHref } from "../leads/cells";
 import { leadColumns } from "../leads/LeadsList";
-import { ratePct, readStats } from "./personaStats";
+import { allLeadsSub, ratePct, readStats } from "./personaStats";
 import { scopeWords } from "./PersonasPage";
 import "../../styles/lists.css";
 
@@ -119,6 +119,7 @@ function PrevNext({ pid }: { pid: string }) {
   );
 }
 
+
 function PersonaBody({ me, data }: { me: Me; data: PersonaPageData }) {
   const p = data.persona;
   const [params, setParams] = useSearchParams();
@@ -149,7 +150,7 @@ function PersonaBody({ me, data }: { me: Me; data: PersonaPageData }) {
         <Stat
           label="All leads"
           value={s.leads ?? "None yet"}
-          sub={data.stats ? `Every lead, as of ${shortDay(data.stats.as_of)}` : "After the nightly statistics run"}
+          sub={data.stats ? allLeadsSub(data.stats.as_of, s.newMethod) : "After the nightly statistics run"}
           testId="stat-all"
         />
         <Stat

@@ -45,12 +45,16 @@ JOB_RUNNER_EVERY_S = 5.0  # "continuous": the real body works its queue with 2 s
 CODEX_HEALTH_EVERY_S = 900.0  # 7.9: every 15 minutes
 LEASE_RECLAIMER_EVERY_S = 60.0  # 7.12: every minute
 MONITOR_EVERY_S = 60.0  # reads what /healthz reports as warnings (design 4.7 alerts)
-# design 7 "scheduled work, no model": the nightly housekeeping list, in order
+# design 7 "scheduled work, no model": the nightly housekeeping list, in order; plus the nightly
+# production access check of design 10.2 and the weekly quality audit of design 7.8 (the one step
+# that may call the model; off unless HUB_QUALITY_AUDIT is on)
 HOUSEKEEPING_STEPS = (
     "late_transcript_sweep",
     "reconciliation",
     "approach_stat",
     "persona_stat",
+    "access_check",
+    "quality_audit",
     "prune_history",
     "export_app_tables",
 )
@@ -303,7 +307,7 @@ class Scheduler:
 
 
 # ------------------------------------------------------------------ housekeeping mode
-def run_housekeeping(steps: Sequence[tuple[str, Callable[[], None]]]) -> int:
+def run_housekeeping(steps: Sequence[tuple[str, Callable[[], object]]]) -> int:
     """Run the nightly list once, in order. A step that raises is logged and the next one runs.
     Always returns 0: a non-zero exit would make the platform restart the machine and run every
     step again; failures are visible in the log (and, once it exists, the run log table)."""
@@ -358,14 +362,14 @@ def default_loops(
 
 
 def default_housekeeping(
-    bodies: Mapping[str, Callable[[], None]] | None = None,
-) -> list[tuple[str, Callable[[], None]]]:
+    bodies: Mapping[str, Callable[[], object]] | None = None,
+) -> list[tuple[str, Callable[[], object]]]:
     given = dict(bodies or {})
     unknown = set(given) - set(HOUSEKEEPING_STEPS)
     if unknown:
         raise ValueError(f"unknown housekeeping steps: {sorted(unknown)}")
 
-    def noop(name: str) -> Callable[[], None]:
+    def noop(name: str) -> Callable[[], object]:
         return lambda: log.debug("housekeeping step=%s placeholder: nothing to do yet", name)
 
     return [(n, given.get(n) or noop(n)) for n in HOUSEKEEPING_STEPS]

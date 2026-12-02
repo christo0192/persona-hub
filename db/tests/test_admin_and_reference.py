@@ -145,6 +145,8 @@ PRIVATE_TABLES = [
     "india_lead_id", "transcript_seen", "analysis_job", "lead_insight", "lead_insight_history", "promise",
     "promise_mark", "call", "call_analysis", "lead_item", "activity_event", "objection_exchange", "work_calendar",
     "rate_limit", "rate_counter", "app_flag", "access_log", "sync_state", "sync_run", "erasure_suppression",
+    # 20261204001000_quality: the weekly quality audit
+    "quality_audit",
 ]
 
 

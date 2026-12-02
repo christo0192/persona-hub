@@ -124,12 +124,14 @@ def default_sources(settings: Settings, env: Mapping[str, str] | None) -> Source
     """The real transcript source on BigQuery and, when `sources.json` is present, the real facts
     source (libraries imported only when first queried). Without `sources.json` the facts loop
     reports itself as not configured."""
+    from hub_worker.app_export import build_export
     from hub_worker.sources.bigquery import BigQueryTranscriptSource
     from hub_worker.sources.settings import load_bigquery_settings
 
     return Sources(
         transcripts=BigQueryTranscriptSource(load_bigquery_settings(env)),
         facts=build_facts_source(settings, env),
+        exports=build_export(settings.private_dir, env),
     )
 
 
@@ -149,7 +151,8 @@ def describe_sources(sources: Sources) -> str:
             )
         else:
             facts_text = "facts configured"
-    return f"sources: transcripts configured; {facts_text}"
+    exports = "export configured" if sources.exports is not None else "export not configured"
+    return f"sources: transcripts configured; {facts_text}; {exports}"
 
 
 def check_database(db: DbSettings) -> None:

@@ -120,6 +120,36 @@ describe("the worker's warnings in the check output", () => {
     ]);
   });
 
+  it("names the quote, lead-open and access-check warnings with what /healthz carries", () => {
+    const body = {
+      ...BODY_OK,
+      status: "warn",
+      warnings: ["quote_pass_low", "lead_open_burst", "access_check_failed"],
+      quote_pass_rate: 0.925,
+      quote_calls: 40,
+      lead_open_users_over: 1,
+      lead_open_max: 240,
+      access_check: "failed",
+      access_check_differences: 2,
+    };
+    expect(healthWarnings(JSON.stringify(body))).toEqual([
+      "today's share of quotes that passed the verbatim check is under the alert threshold (92.5%); see the Ops page, daily figures",
+      "1 user(s) opened more leads in the last hour than the alert limit (highest 240); see the access log on the Admin page",
+      "the nightly access check found 2 user(s) whose lead access differs from the rules; see the Ops page, the housekeeping run",
+    ]);
+    const error = { ...body, warnings: ["access_check_failed"], access_check: "error", access_check_differences: 0 };
+    expect(healthWarnings(JSON.stringify(error))).toEqual(["the nightly access check could not run; see the Ops page, the housekeeping run"]);
+    // figures that are missing or odd are left out, never echoed
+    const odd = { ...body, quote_pass_rate: "lots", lead_open_users_over: "a name", lead_open_max: -1, access_check_differences: 1.5 };
+    const lines = healthWarnings(JSON.stringify(odd));
+    expect(lines).toEqual([
+      "today's share of quotes that passed the verbatim check is under the alert threshold; see the Ops page, daily figures",
+      "some user(s) opened more leads in the last hour than the alert limit; see the access log on the Admin page",
+      "the nightly access check found some user(s) whose lead access differs from the rules; see the Ops page, the housekeeping run",
+    ]);
+    expect(lines.join(" ")).not.toMatch(/other warning/);
+  });
+
   it("adds the pause as information, never alone, and never echoes text it does not know", () => {
     const paused = { ...BODY_OK, info: ["model_paused"], model_paused_until: "2026-12-02T10:30:00+00:00" };
     expect(healthWarnings(JSON.stringify(paused))).toEqual([]);
