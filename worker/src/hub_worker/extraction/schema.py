@@ -21,6 +21,12 @@ best-fit persona hint):
     next_step           {what, quote, minute, callback_text} or null
     ctc                 {current, expected}: each {raw, min, max, quote, minute} or null
     price               {quoted, monthly_emi, discounts, discount_asks}
+    lead_story          optional: {story, what_changed} or null (design 7.6, owner decision of
+                        2 December 2026). Asked once per prompt, in the section of the latest call.
+
+`lead_story` is not part of CALL_OUTPUT: a section is checked against CALL_OUTPUT without it, and
+the story is checked on its own against LEAD_STORY, so a story that fails its checks is dropped
+without rejecting the rest of the call. BATCH_OUTPUT documents the whole shape, story included.
 
 Category codes look like PAIN_X01 (letters, underscore, a letter and two digits) or "none"; the
 validator checks each against the taxonomy of its list.
@@ -186,8 +192,26 @@ CALL_OUTPUT: dict[str, Any] = _obj(
     }
 )
 
+# The lead story (design 7.6): free text, so it cannot be quote-checked; code checks its lengths,
+# masking, and that every number, date, amount word and program name in it was in the prompt.
+STORY_FIELD = "lead_story"
+MAX_STORY = 600
+MAX_WHAT_CHANGED = 240
+LEAD_STORY: dict[str, Any] = {
+    "type": ["object", "null"],
+    "additionalProperties": False,
+    "required": ["story", "what_changed"],
+    "properties": {"story": _s(1, MAX_STORY), "what_changed": _s_or_null(MAX_WHAT_CHANGED)},
+}
+
+# one call section as the model may return it: CALL_OUTPUT plus the optional story
+CALL_SECTION: dict[str, Any] = {
+    **CALL_OUTPUT,
+    "properties": {**CALL_OUTPUT["properties"], STORY_FIELD: LEAD_STORY},
+}
+
 BATCH_OUTPUT: dict[str, Any] = _obj(
-    {"calls": {"type": "array", "minItems": 1, "maxItems": 3, "items": CALL_OUTPUT}}
+    {"calls": {"type": "array", "minItems": 1, "maxItems": 3, "items": CALL_SECTION}}
 )
 
 # item lists that carry a taxonomy code, and the taxonomy dimension each one uses
@@ -209,4 +233,5 @@ KIND_OF = {
 }
 
 check_schema(CALL_OUTPUT)
+check_schema(LEAD_STORY)
 check_schema(BATCH_OUTPUT)

@@ -406,14 +406,20 @@ def test_unsafe_context_text_is_left_out_and_counted(example_dir: Path) -> None:
     assert res.write_set.call_analysis[0].checks["context_dropped"] == 1
 
 
-def test_previous_summary_is_the_latest_earlier_call(example_dir: Path) -> None:
+def test_the_digest_lists_the_other_calls_in_start_order(example_dir: Path) -> None:
+    # replaces "the previous summary is the latest earlier call": the lead digest now lists every
+    # other analysed call (earlier and later) with its number by start time and its date
     store = MemoryStore()
     runner = StubRunner()
     deps = make_deps(example_dir, runner)
     for name in ("callA", "callC"):
         store.apply(analyse_batch([call(name)], store.lead_state(), deps).write_set)
     analyse_batch([call("callB")], store.lead_state(), deps)
-    assert "previous call summary: Call A with the lead." in runner.prompts[-1]
+    prompt = runner.prompts[-1]
+    a = prompt.index("call 1 · 2026-11-23: Call A with the lead.")
+    c = prompt.index("call 3 · 2026-11-25: Call C with the lead.")
+    assert a < c and "this call: call 2 of 3 read for this lead, by start time" in prompt
+    assert "previous call summary" not in prompt
 
 
 # ------------------------------------------------------------------ persona change

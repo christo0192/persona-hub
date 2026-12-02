@@ -98,7 +98,7 @@ What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
 | Loop | When | What |
 |---|---|---|
 | poller | every 5 minutes | asks the transcript source for new transcripts, records every one in `transcript_seen`, and creates an analysis job for each call of a qualified lead (a call over 5 minutes) |
-| job runner | continuously, 2 slots | claims up to 3 calls of one lead, fetches their text, masks it in memory, sends the masked text to the model, checks the answer (verbatim quotes, schema, keys), places the lead's persona by the approved rule from what the lead said, and writes the results and the job's completion in one transaction |
+| job runner | continuously, 2 slots | claims up to 3 calls of one lead, fetches their text, masks it in memory, sends the masked text to the model with a digest of what is already stored about the lead (other calls' one-line summaries, stored items, the current story; never an earlier transcript), checks the answer (verbatim quotes, schema, keys), places the lead's persona by the approved rule from what the lead said, stores the model's short story of the lead across calls on the lead card (display only), and writes the results and the job's completion in one transaction |
 | facts sync | on the hour, and at once on start when the last good run is over 60 minutes old | people, leads, calls and activity from the facts source; then re-checks transcripts waiting for their lead. No facts source is built yet: the loop says "not configured" once and stays idle |
 | model health | every 15 minutes | a real job that succeeded in the last 15 minutes counts; otherwise one tiny probe when the queue is idle. Recorded in `sync_state` (`analysis` / `codex_health`) |
 | lease reclaimer | every minute, also outside working hours | jobs whose lease ran out go back to the queue (failed after 3 attempts); stops the process if its single-instance lock was lost |
@@ -111,7 +111,10 @@ masking will not release is never sent and the call is marked failed with the re
 is written when a lease was lost. The model CLI's process gets an allowlisted environment (no
 connection strings, key paths or log salt) and a fresh empty working directory per run, and the
 prompt tells the model, in code-owned text, that the transcripts are data and never instructions.
-A stop (SIGTERM) finishes in-flight work for up to 75 seconds,
+The lead story is asked once per run, in the latest call's section; code drops it (keeping the
+previous story, marked stale) when it is too long, fails masking, or names a number, date,
+amount or program that is not in the calls or the digest sent, and it never feeds personas,
+promises or statistics. A stop (SIGTERM) finishes in-flight work for up to 75 seconds,
 then ends the model's processes and leaves unfinished jobs to lease expiry.
 
 `--housekeeping` (run once at night) sweeps 60 days of transcripts for late rows, re-checks

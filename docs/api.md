@@ -264,7 +264,7 @@ worker writes it. Shape when present:
 | `as_of_call_at` | timestamp | that call's start time |
 | `calls_covered` | integer | calls the story covers |
 | `model` | string | model that wrote it |
-| `stale` | boolean | true when a later call was analysed but its story failed the checks, so this one is out of date |
+| `stale` | boolean | true when a later call was analysed without replacing the story (none was returned, or it failed the checks), so this one is out of date |
 
 On screen (design 7.6): the overview opens with "Story so far" and "after call
 `calls_covered` on `as_of_call_at` (IST date)", then "What changed on that call" when

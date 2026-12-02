@@ -20,7 +20,12 @@ Two levels:
    - quantities keep their value only when the quote is verbatim and the spoken figure (`raw`)
      is inside the quote;
    - the one-line summary is dropped if it holds a number, a month or weekday, an amount word or
-     a program name that the call does not contain.
+     a program name that the call does not contain;
+   - the lead story (design 7.6), asked in one section only, goes through the same check against
+     what was sent: the masked text of every call in the prompt (all of one lead) and the lead
+     digest. It is dropped, never the call, when its shape or lengths are wrong or a fact is not
+     found; a story in a section that was not asked for one is dropped. Each drop is counted.
+     A missing story is not an error. Masking of the story is checked by the pipeline.
 Item minutes are taken from the transcript line that holds the quote where there is one.
 """
 
@@ -36,7 +41,7 @@ from typing import Any
 
 from hub_worker.extraction.dates import resolve_due
 from hub_worker.extraction.prompt import CallInput, Prompt
-from hub_worker.extraction.schema import CALL_OUTPUT, CODED_LISTS, KIND_OF
+from hub_worker.extraction.schema import CALL_OUTPUT, CODED_LISTS, KIND_OF, LEAD_STORY, STORY_FIELD
 from hub_worker.extraction.schema_check import validate as schema_validate
 from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
 from hub_worker.extraction.transcript import Transcript, norm
@@ -74,6 +79,8 @@ _DAY_WORDS = frozenset("monday tuesday wednesday thursday friday saturday sunday
 _AMOUNT_WORDS = frozenset(("lakh", "lakhs", "crore", "crores", "lpa"))
 _CHECKED_WORDS = _MONTH_WORDS | _DAY_WORDS | _AMOUNT_WORDS
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+# codes and keys in the digest carry digits that were never said: they do not vouch for a number
+_DIGEST_CODES = re.compile(r"\b(?:[a-z]{2,6}_[a-z][0-9]{2}|pr-[0-9]{1,3})\b")
 
 
 def parse_json_answer(text: str | None) -> Any | None:
@@ -151,6 +158,14 @@ class NextStep:
 
 
 @dataclass(frozen=True)
+class LeadStory:
+    """The model's story of the lead across calls, after the validator's checks (display only)."""
+
+    text: str
+    what_changed: str | None
+
+
+@dataclass(frozen=True)
 class CallAnalysis:
     call_id: str
     call_key: str
@@ -166,6 +181,7 @@ class CallAnalysis:
     ctc: Mapping[str, Any]
     price: Mapping[str, Any]
     checks: Mapping[str, int] = field(default_factory=dict)
+    lead_story: LeadStory | None = None
 
     @property
     def quote_pass_rate(self) -> float | None:
@@ -405,22 +421,79 @@ def _price(section: dict[str, Any], chk: _Checker) -> dict[str, Any]:
     }
 
 
-def summary_ok(summary: str, transcript: Transcript, program_names: Iterable[str]) -> bool:
-    """Numbers, dates, amount words and program names in the summary must be in the call. Only
-    what was said counts: speaker labels and timestamps are left out."""
-    hay = " ".join(u.norm_text for u in transcript.utterances)
+def said_text(transcript: Transcript) -> str:
+    """What was said in a call, normalised: speaker labels and timestamps are left out."""
+    return " ".join(u.norm_text for u in transcript.utterances)
+
+
+def facts_ok(text: str, hay: str, program_names: Iterable[str]) -> bool:
+    """Every number, month or weekday, amount word and program name in `text` must be in `hay`
+    (normalised text that was sent to the model)."""
     said = set(_NUMBER.findall(hay))
     said_plain = {n.replace(",", "") for n in said}
-    for num in _NUMBER.findall(summary):
+    for num in _NUMBER.findall(text):
         if num not in said and num.replace(",", "") not in said_plain:
             return False
-    words = set(re.findall(r"[a-z]+", summary.lower()))
+    words = set(re.findall(r"[a-z]+", text.lower()))
     hay_words = set(re.findall(r"[a-z]+", hay))
     for w in words & _CHECKED_WORDS:
         if w not in hay_words:
             return False
-    low = norm(summary)
+    low = norm(text)
     return all(not (norm(name) in low and norm(name) not in hay) for name in program_names)
+
+
+def summary_ok(summary: str, transcript: Transcript, program_names: Iterable[str]) -> bool:
+    """Numbers, dates, amount words and program names in the summary must be in the call. Only
+    what was said counts: speaker labels and timestamps are left out."""
+    return facts_ok(summary, said_text(transcript), program_names)
+
+
+def story_hay(prompt: Prompt) -> str:
+    """What the lead story may draw facts from: the masked speech of every call in the prompt
+    (all of one lead) and the lead digest that was sent, without its category codes and keys."""
+    calls = " ".join(said_text(Transcript.parse(c.transcript.text)) for c in prompt.keys.values())
+    return calls + " " + _DIGEST_CODES.sub(" ", norm(prompt.digest_text))
+
+
+def _one_paragraph(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _lead_story(
+    raw: Any, key: str, prompt: Prompt, hay: str, terms: SummaryTerms, chk: _Checker
+) -> LeadStory | None:
+    """The checked story of the section `key`, or None (a drop is counted; a missing story is
+    counted as missing, not as an error)."""
+    if raw is None:
+        if key == prompt.story_key:
+            chk.counts["story_missing"] += 1
+        return None
+    if key != prompt.story_key:
+        chk.counts["story_not_requested"] += 1
+        return None
+    if isinstance(raw, dict) and isinstance(raw.get("what_changed"), str) and not raw["what_changed"].strip():
+        raw = dict(raw, what_changed=None)  # an empty "what changed" means none
+    errors = schema_validate(raw, LEAD_STORY)
+    if errors:
+        why = "length" if all("longer than" in e for e in errors) else "shape"
+        chk.counts[f"story_dropped_{why}"] += 1
+        return None
+    text = _one_paragraph(raw["story"])
+    changed = None if raw["what_changed"] is None else _one_paragraph(raw["what_changed"])
+    if not text:
+        chk.counts["story_dropped_shape"] += 1
+        return None
+    if changed is not None and prompt.story_first:
+        # nothing can have changed on a lead's first analysed call
+        chk.counts["story_what_changed_cleared"] += 1
+        changed = None
+    if not facts_ok(text, hay, terms.program_names) or (
+        changed is not None and not facts_ok(changed, hay, terms.program_names)
+    ):
+        chk.counts["story_dropped_facts"] += 1
+        return None
+    return LeadStory(text, changed or None)
 
 
 def _analyse(
@@ -429,8 +502,10 @@ def _analyse(
     taxonomy: Taxonomy,
     persona_codes: frozenset[str],
     terms: SummaryTerms,
+    story: tuple[Any, str, Prompt, str],  # (raw lead_story, this section's key, prompt, story hay)
 ) -> CallAnalysis:
     chk = _Checker(call, Transcript.parse(call.transcript.text))
+    lead_story = _lead_story(*story, terms, chk)
     items = _items(section, taxonomy, chk)
     confirmed = _confirmed(section, taxonomy, chk)
     promises = _promises(section, chk)
@@ -461,6 +536,7 @@ def _analyse(
         ctc=ctc,
         price=price,
         checks={k: v for k, v in sorted(chk.counts.items()) if v},
+        lead_story=lead_story,
     )
 
 
@@ -495,6 +571,7 @@ def validate_answer(
             continue
         by_key.setdefault(str(key), []).append(section)
 
+    hay = story_hay(prompt) if prompt.story_key is not None else ""
     results: dict[str, CallAnalysis | CallRejected] = {}
     for key, call in prompt.keys.items():
         sections = by_key.get(key, [])
@@ -502,9 +579,12 @@ def validate_answer(
             why = "no section for this call" if not sections else "more than one section for this call"
             results[call.call_id] = CallRejected(call.call_id, key, (why,))
             continue
-        errors = schema_validate(sections[0], CALL_OUTPUT)
+        # the story is checked on its own: a bad story never rejects the call
+        section = {k: v for k, v in sections[0].items() if k != STORY_FIELD}
+        errors = schema_validate(section, CALL_OUTPUT)
         if errors:
             results[call.call_id] = CallRejected(call.call_id, key, tuple(errors[:20]))
             continue
-        results[call.call_id] = _analyse(sections[0], call, taxonomy, codes, terms)
+        story = (sections[0].get(STORY_FIELD), key, prompt, hay)
+        results[call.call_id] = _analyse(section, call, taxonomy, codes, terms, story)
     return BatchResult(results, unexpected_sections=unexpected)

@@ -10,8 +10,13 @@ Steps, per call and then for the batch:
     refuses -> MASKING_REFUSED; the call cannot be put into a prompt -> FAILED.
  2. lead context per call (design 7.6): the current persona and anchor (only an approved persona
     code is passed), the open promises made on calls that started before this call (keys PR-1,
-    PR-2 ... mapped back to the stored keys), and the summary of the latest earlier call.
-    Context text that would fail the prompt's own checks is left out and counted.
+    PR-2 ... mapped back to the stored keys), and the call's number among the lead's calls.
+    Then the lead digest, built once per prompt from stored rows only (all masked; no earlier
+    transcript): the one-line summaries of the lead's other analysed calls (earlier or later; the
+    latest 8 and a count of older ones), its stored items by kind (at most 30, newest first), and
+    the current story, or the stored situation paragraph when there is no story. The prompt places
+    it in the latest call's block and asks that call's section for the lead story.
+    Context and digest text that would fail the prompt's own checks is left out and counted.
  3. one model run for the calls that passed, through the runner; limit, lock, login and missing
     CLI -> PAUSE for every call in the prompt; any other failure -> RETRY (FAILED once the job's
     attempts are used up).
@@ -23,7 +28,10 @@ Steps, per call and then for the batch:
  6. the persona rule (R-call, options off) over all of the lead's items, old and new, where a
     re-read call's old items are replaced by its new ones; a change of persona from a stored one
     writes an activity event.
- 7. the lead card rebuilt from all items, call summaries and pay quotes.
+ 7. the lead card rebuilt from all items, call summaries and pay quotes, with the lead story: the
+    new one when the asked section returned one that passed every check (the validator's, then
+    the masking check here: masking the story again must change nothing), else the previous one
+    marked stale. The story is display only: nothing in steps 5 and 6 reads it.
 
 Raw transcript text stays inside step 1: only masked text goes to the model, and only quotes and
 cut advisor turns (masked) reach the rows. Logs carry keyed references and counts only.
@@ -33,8 +41,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+import textwrap
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -66,12 +75,22 @@ from hub_worker.analysis.types import (
     StoredPromise,
 )
 from hub_worker.config import Settings
+from hub_worker.extraction.prompt import (
+    DIGEST_KINDS,
+    CallInput,
+    DigestCall,
+    DigestItem,
+    LeadContext,
+    LeadDigest,
+    OpenPromise,
+    PromptBuilder,
+    PromptError,
+)
 from hub_worker.extraction.prompt import MARKER as PROMPT_MARKER
-from hub_worker.extraction.prompt import CallInput, LeadContext, OpenPromise, PromptBuilder, PromptError
-from hub_worker.extraction.schema import CATEGORY_RE
+from hub_worker.extraction.schema import CATEGORY_RE, MAX_STORY
 from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
 from hub_worker.extraction.transcript import norm
-from hub_worker.extraction.validate import CallAnalysis, ExtractedItem, validate_answer
+from hub_worker.extraction.validate import CallAnalysis, ExtractedItem, LeadStory, validate_answer
 from hub_worker.logs import get_logger, ref
 from hub_worker.masking import MaskedTranscript, MaskingGateError, MaskResult, check_sendable, leak_scan
 from hub_worker.model_runner import RunResult, RunStatus
@@ -92,9 +111,14 @@ log = get_logger(__name__)
 MAX_CONTEXT_TEXT = 200
 _TEMPLATE_TOKEN = re.compile(r"\{\{[A-Z_]+\}\}")
 _CATEGORY = re.compile(CATEGORY_RE)
+_CODE = re.compile(r"[A-Z]{2,6}_[A-Z][0-9]{2}")
 # the answer schema allows at most 20 promise updates per call; offer no more open promises
 MAX_OPEN_PROMISES = 20
 PERSONA_RULE_METHOD = "r_call"
+# the lead digest (design 7.6)
+DIGEST_CALLS = 8  # other calls' summaries in full; older ones are counted
+DIGEST_ITEMS = 30  # stored items, newest first
+STORY_PREFIX = 2  # story lines are sent as "| <line>"
 
 
 class Masking(Protocol):
@@ -173,6 +197,7 @@ class _Accepted:
     updates: tuple[dict[str, Any], ...]  # validated updates with stored keys, for the call card
     pay_quotes: tuple[dict[str, Any], ...]
     counts: Counter[str]
+    story: LeadStory | None = None  # the lead story, after every check (display only)
 
 
 def _hash(*parts: str, n: int) -> str:
@@ -187,9 +212,10 @@ def _iso(value: Any) -> Any:
     return value.isoformat() if hasattr(value, "isoformat") else value
 
 
-def _safe_text(text: str | None) -> str | None:
-    """Context text the prompt will accept, or None (counted by the caller) when it would not."""
-    t = " ".join((text or "").split())[:MAX_CONTEXT_TEXT]
+def _safe_text(text: str | None, limit: int = MAX_CONTEXT_TEXT) -> str | None:
+    """Context text the prompt will accept, cut to `limit` characters, or None (counted by the
+    caller) when it would not be accepted."""
+    t = " ".join((text or "").split())[: max(limit, 0)]
     if not t:
         return None
     if leak_scan(t) or _TEMPLATE_TOKEN.search(t) or PROMPT_MARKER in t:
@@ -234,17 +260,108 @@ def _context(call: CallToAnalyse, lead: LeadState, deps: Deps) -> tuple[LeadCont
         key = f"PR-{len(promises) + 1}"
         keymap[key] = p.promise_key
         promises.append(OpenPromise(key, p.made_by, what, p.made_on, p.due_on))
+    return LeadContext(persona, anchor, tuple(promises)), keymap, dropped
 
-    earlier = [
-        c
-        for c in lead.prior_calls
-        if c.call_id != call.call_id and _call_key(c) < _call_key(call) and c.summary
+
+def _numbering(lead: LeadState, prompt_calls: Sequence[CallToAnalyse]) -> dict[str, int]:
+    """Call numbers by start time over the lead's analysed calls and the calls of this prompt."""
+    starts: dict[str, datetime] = {c.call_id: c.started_at for c in lead.prior_calls}
+    for it in lead.items:
+        starts.setdefault(it.call_id, it.call_started_at)
+    for c in prompt_calls:
+        starts[c.call_id] = c.started_at
+    order = sorted(starts, key=lambda cid: (starts[cid], cid))
+    return {cid: i + 1 for i, cid in enumerate(order)}
+
+
+def _story_lines(text: str) -> tuple[str, ...] | None:
+    """A story or situation paragraph as lines the prompt accepts (at most MAX_STORY characters
+    in all, each line at most 200 with its prefix), or None when any of it would be refused."""
+    whole = _safe_text(text, MAX_STORY)
+    if whole is None:
+        return None
+    lines = textwrap.wrap(whole, width=MAX_CONTEXT_TEXT - STORY_PREFIX, break_long_words=True)
+    checked = [_safe_text(line, MAX_CONTEXT_TEXT - STORY_PREFIX) for line in lines]
+    if not checked or any(line is None for line in checked):
+        return None
+    return tuple(line for line in checked if line is not None)
+
+
+def _digest(
+    lead: LeadState, prompt_calls: Sequence[CallToAnalyse], rank: dict[str, int]
+) -> tuple[LeadDigest, int]:
+    """The lead digest for a prompt holding `prompt_calls` (design 7.6), and the number of lines
+    left out because they would fail the prompt's checks. Built from stored rows only; the calls
+    of the prompt itself are left out (their transcripts are in the prompt). Deterministic: the
+    same stored state and the same prompt calls give the same digest."""
+    dropped = 0
+    in_prompt = {c.call_id for c in prompt_calls}
+
+    others = sorted((c for c in lead.prior_calls if c.call_id not in in_prompt and c.summary), key=_call_key)
+    shown = others[-DIGEST_CALLS:]
+    calls: list[DigestCall] = []
+    for c in shown:
+        day = ist_date(c.started_at)
+        prefix = f"call {rank[c.call_id]} · {day.isoformat()}: "
+        summary = _safe_text(c.summary, MAX_CONTEXT_TEXT - len(prefix))
+        if summary is None:
+            dropped += 1
+            continue
+        calls.append(DigestCall(rank[c.call_id], day, summary))
+
+    stated = [
+        it
+        for it in lead.items
+        if it.source == "stated" and it.call_id not in in_prompt and it.kind in DIGEST_KINDS
     ]
-    previous = None
-    if earlier:
-        previous = _safe_text(max(earlier, key=_call_key).summary)
-        dropped += previous is None
-    return LeadContext(persona, anchor, tuple(promises), previous), keymap, dropped
+    newest = sorted(
+        stated,
+        key=lambda it: (it.call_started_at, it.minute if it.minute is not None else -1.0, it.item_id),
+        reverse=True,
+    )
+    picked = newest[:DIGEST_ITEMS]
+    items: list[DigestItem] = []
+    for kind in DIGEST_KINDS:
+        for it in (x for x in picked if x.kind == kind):
+            code = it.category if it.category and _CODE.fullmatch(it.category) else None
+            prefix = f"- {kind} · {code or 'no code'} · call {rank[it.call_id]}: "
+            label = _safe_text(it.what, MAX_CONTEXT_TEXT - len(prefix))
+            if label is None:
+                dropped += 1
+                continue
+            items.append(DigestItem(kind, code, rank[it.call_id], label))
+
+    card = lead.previous_card or {}
+    story, situation = card.get("story"), card.get("situation")
+    story_lines: tuple[str, ...] = ()
+    source = as_of = None
+    if isinstance(story, Mapping) and isinstance(story.get("text"), str) and story["text"].strip():
+        # the lead has a story: it is sent (or, when refused, nothing is), never the situation
+        lines = _story_lines(story["text"])
+        if lines is None:
+            dropped += 1
+        else:
+            story_lines, source = lines, "story"
+            as_of_id = story.get("as_of_call_id")
+            as_of = rank.get(as_of_id) if isinstance(as_of_id, str) else None
+    elif isinstance(situation, str) and situation.strip():
+        lines = _story_lines(situation)
+        if lines is None:
+            dropped += 1
+        else:
+            story_lines, source = lines, "situation"
+
+    digest = LeadDigest(
+        calls=tuple(calls),
+        older_calls=len(others) - len(shown),
+        items=tuple(items),
+        older_items=len(newest) - len(picked),
+        story_lines=story_lines,
+        story_source=source,
+        story_as_of_call_no=as_of,
+        first_call=len(prompt_calls) == 1 and not (set(rank) - in_prompt),
+    )
+    return digest, dropped
 
 
 # ------------------------------------------------------------------ step 5: rows of one call
@@ -379,6 +496,14 @@ def _accept(p: _Prepared, a: CallAnalysis, lead: LeadState, deps: Deps) -> _Acce
         for u in a.promise_updates
         if u.key in p.keymap
     )
+    story = a.lead_story
+    if story is not None:
+        why = _story_refused(story, deps)
+        if why is not None:
+            counts[f"story_dropped_{why}"] += 1
+            story = None
+        else:
+            counts["story_accepted"] += 1
     return _Accepted(
         call=call,
         analysis=a,
@@ -388,7 +513,23 @@ def _accept(p: _Prepared, a: CallAnalysis, lead: LeadState, deps: Deps) -> _Acce
         updates=updates,
         pay_quotes=tuple(_pay_quotes(a)),
         counts=counts,
+        story=story,
     )
+
+
+def _story_refused(story: LeadStory, deps: Deps) -> str | None:
+    """Why the story may not be stored, or None. Masking it again must change nothing and find no
+    personal data left (what the masking gate would refuse), and it must be text a later prompt's
+    digest accepts (no template token, no block marker)."""
+    for text in (story.text, story.what_changed):
+        if text is None:
+            continue
+        masked = deps.masker.mask(text).masked
+        if masked.leaks or masked.text != text or leak_scan(text):
+            return "masking"
+        if _TEMPLATE_TOKEN.search(text) or PROMPT_MARKER in text:
+            return "unsafe_text"
+    return None
 
 
 def _call_card(acc: _Accepted) -> dict[str, Any]:
@@ -503,6 +644,18 @@ def _analyse(calls: Sequence[CallToAnalyse], lead: LeadState, deps: Deps) -> Pip
             )
             continue
         prepared.append(_Prepared(call, inp, keymap, dropped))
+
+    # ---- 2b: call numbers and the lead digest, once for the calls that go to the model; the
+    # prompt shows the digest in the latest call's block, so its dropped lines count there
+    if prepared:
+        prompt_calls = [p.call for p in prepared]
+        rank = _numbering(lead, prompt_calls)
+        digest, digest_dropped = _digest(lead, prompt_calls, rank)
+        latest = max(prepared, key=lambda p: _call_key(p.call))
+        latest.context_dropped += digest_dropped
+        for p in prepared:
+            ctx = replace(p.inp.context, call_no=rank[p.call.call_id], calls_total=len(rank), digest=digest)
+            p.inp = replace(p.inp, context=ctx)
 
     run: RunResult | None = None
     accepted: list[_Accepted] = []
@@ -719,7 +872,21 @@ def _rows(
         for q in c.pay_quotes
     ]
     pays += [PayQuote(acc.call.call_id, acc.call.started_at, q) for acc in accepted for q in acc.pay_quotes]
-    card = build_lead_card(all_items, summaries, pays, lead.previous_card)
+    # the story is display only: it is read here, for the card, and nowhere else
+    story = None
+    teller = next((acc for acc in accepted if acc.story is not None), None)
+    if teller is not None:
+        assert teller.story is not None
+        story = {
+            "text": teller.story.text,
+            "what_changed": teller.story.what_changed,
+            "as_of_call_id": teller.call.call_id,  # the call whose read wrote it, latest or not
+            "as_of_call_at": teller.call.started_at.isoformat(),
+            "calls_covered": len(source_calls),
+            "model": deps.model,
+            "stale": False,
+        }
+    card = build_lead_card(all_items, summaries, pays, lead.previous_card, story)
 
     insight_placement = {
         "persona_code": placement.persona_code,
