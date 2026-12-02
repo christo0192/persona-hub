@@ -19,31 +19,40 @@ something is wrong, starting "Persona Hub worker (<task>, <time>)".
 No message at all while you expect one? The Worker itself may be failing: Cloudflare dashboard,
 the Worker, Logs (a run without `ALERT_WEBHOOK_URL` fails on purpose).
 
-### Data age (not active yet: needs one database addition)
+### Data age (from the worker's `/healthz`)
 
-The design also asks for alerts on stale data: no successful facts sync in 2 hours, a failed
-run, a call waiting over 30 minutes while the model is not paused, and a model health check
-that stopped passing. The cron cannot read that today: the database's data-age function
-`api.data_freshness()` is for signed-in users only, and anonymous callers can run no function
-at all (one of the closed-door checks). The cron's code for it is built and tested and turns on
-when `SUPABASE_URL`, `SUPABASE_ANON_KEY` (Worker vars) and `MONITOR_TOKEN` (Worker secret) are set.
+The design also asks for alerts on stale data. The worker's own `/healthz` carries them, so the
+cron reads nothing but the health check it already reads, and the database has no function that
+anonymous callers may run (the closed-door rule stays absolute). Once a minute the worker reads
+the conditions (counts and times only) and its `/healthz` answers:
 
-The proposed addition, for a reviewed migration (not applied by this kit):
+- **503** only when a loop has stopped reporting (`"status": "stale"`): the one thing a restart
+  cures. Fly marks the check critical and the image's watchdog restarts the worker after 5
+  minutes of failures.
+- **200** with `"status": "warn"` and a list of `warnings` for what a restart cannot cure, so a
+  stale facts lane or a locked model never gets the worker killed in a loop:
 
-- `api.monitor_status()`: `security definer`, `set search_path = ''`, owned by `hub_api`,
-  executable by `anon` only. Its first statement compares the SHA-256 of the request header
-  `x-hub-monitor-token` (from `current_setting('request.headers', true)`) with a hash stored
-  in `private.app_flag` (`monitor_token_sha256`, set at provisioning; the token itself is never
-  stored) and raises `not_authorised` when it differs or is missing.
-- It returns only: `server_time`, `facts_last_ok_at`, `last_failed_run` (lane and time, within
-  the last hour), `queue_oldest_waiting_at`, `model_paused`, `model_health_ok_at`. No lead, no
-  person, no text.
-- `verify.py` then runs with `--allow-anon-function api.monitor_status`, the one reviewed
-  exception, and a test checks the function refuses a missing or wrong token.
+| Warning (alert message) | Means | Do |
+|---|---|---|
+| `facts_stale`: no successful facts sync for N minutes | In working hours, with a facts source configured, no facts run succeeded within `HUB_HEALTH_FACTS_MAX_AGE_S` (2 hours; counted from the day's start, so the night does not count). | Ops page, the facts runs: the error of the last failed run. A query error (a renamed column, a refused query, the day's BigQuery cap) needs a fix or waits for the next day; a network error usually clears by itself. |
+| `queue_waiting`: a call has waited N minutes for analysis while the model is not paused | The oldest waiting job is older than `HUB_HEALTH_QUEUE_MAX_WAIT_S` (30 minutes) and claiming is not paused. | Ops page: failed and delayed jobs; `fly logs` for the job runner. |
+| `model_health_failing`: the model health check is failing: <status> | The last model health record is not `ok` (`auth`: log the CLI in again, [model-cli-login.md](model-cli-login.md); `limited`: [model-subscription-locked.md](model-subscription-locked.md)). | As the status says. |
+| `monitor_stale`: the worker could not read its status for N minutes | The minute's reading failed (usually the database). | `fly logs`; Supabase status. |
 
-Alternative with no anonymous function at all: a login role `hub_monitor` that may execute only
-that function, with the cron connecting over Postgres. It keeps the rule "anonymous callers run
-nothing", at the cost of a database credential in Cloudflare and a Postgres driver in the cron.
+A paused model is information, not a failure (`info: ["model_paused"]` with
+`model_paused_until`); the alert adds "(information) the model is paused until ..." when it is
+sending warnings anyway. The body holds condition names, ages in seconds, counts and the pause
+time, never lead data.
+
+**The limit to know.** The cron reads these warnings from the output Fly records for the
+`healthz` check (the Machines API returns each check's `status` and `output`, "output of the
+most recent check run, such as an error message"). Whether Fly puts the response body of a
+passing HTTP check in that output is not documented, and has not been seen yet. After the first
+deployment run `fly checks list --app <FLY_APP>` during working hours: if the `healthz` output
+shows the JSON body (`{"status": "ok", ...}`), the warnings reach the alert webhook. If it does
+not, the cron alerts only on a failing check (503) and on the machine itself; the warnings are
+then visible on `/healthz` inside the machine (`fly ssh console`, then
+`curl -s localhost:8080/healthz`) and on the Ops page, but not as alerts.
 
 ## From the worker itself
 

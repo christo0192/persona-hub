@@ -9,7 +9,8 @@ stops, everything else keeps working.
   queued. Lead lists, statuses, owners, promises and everything already analysed keep working.
 - The page header's data line shows calls waiting.
 - The Ops page (admins) shows the model as paused, until when, and the queue growing.
-- An alert may arrive once the monitor function exists ([alerts.md](alerts.md)).
+- The hourly cron alert says "the model health check is failing" and adds that the model is
+  paused, if Fly passes the worker's `/healthz` body on ([alerts.md](alerts.md), "Data age").
 
 ## What the worker already does by itself
 

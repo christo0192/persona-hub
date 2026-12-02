@@ -11,7 +11,9 @@ Loops (the table of design 7.12):
 - codex_health, every 15 minutes: the model runner's health check (a real job that succeeded in
   the last 15 minutes counts; otherwise one tiny probe, only when the queue is idle); the result
   goes to sync_state (lane analysis, source codex_health) for the Ops page and alerts;
-- lease_reclaimer, every minute, also outside working hours.
+- lease_reclaimer, every minute, also outside working hours;
+- monitor, every minute, also outside working hours: reads the conditions /healthz reports as
+  warnings (facts age, the oldest waiting job, the model's pause and health record; see health).
 
 Housekeeping (`--housekeeping`): the late transcript sweep (60 days), a re-check of open seen
 rows, and the retention prune (worker.prune_retention). Statistics and exports stay placeholders.
@@ -27,7 +29,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -37,11 +39,12 @@ from hub_worker.config import Settings, _backoff
 from hub_worker.db import bookkeeping, queue
 from hub_worker.db.connection import Timeouts, connect_from, is_transient, transaction
 from hub_worker.db.settings import DbSettings
+from hub_worker.health import MonitorLimits, MonitorReading
 from hub_worker.job_runner import JobRunner, load_runner_settings
 from hub_worker.logs import get_logger
 from hub_worker.masking import Masker, MaskWords, load_spacy
 from hub_worker.model_runner import CodexRunner
-from hub_worker.scheduler import Loop, LoopContext, default_housekeeping, default_loops
+from hub_worker.scheduler import Loop, LoopContext, WorkWindow, default_housekeeping, default_loops
 from hub_worker.sources.bq_runner import is_transient_source_error
 from hub_worker.sources.facts import FactsSource
 from hub_worker.sources.transcripts import TranscriptSource
@@ -49,11 +52,24 @@ from hub_worker.status_map import StatusMap
 from hub_worker.sync import poller
 from hub_worker.sync.facts import run_facts_sync
 from hub_worker.sync.settings import load_facts_settings, load_poller_settings
+from hub_worker.workdays import IST
 
 log = get_logger(__name__)
 
 LANES = ("facts", "analysis", "housekeeping")
 FACTS_STALE_AFTER = timedelta(minutes=60)  # design 7.12
+
+
+# What the monitor loop reads, through the worker's views: counts and times only.
+_MONITOR_SQL = """
+select now(),
+       (select max(r.finished_at) from worker.sync_run r where r.lane = 'facts' and r.status = 'ok'),
+       (select count(*) from worker.analysis_job j where j.state in ('queued', 'delayed')),
+       (select min(j.created_at) from worker.analysis_job j where j.state in ('queued', 'delayed')),
+       (select s.detail ->> 'status' from worker.sync_state s
+         where s.lane = 'analysis' and s.source = 'codex_health'),
+       (select s.updated_at from worker.sync_state s where s.lane = 'analysis' and s.source = 'codex_health')
+"""
 
 
 @dataclass(frozen=True)
@@ -110,6 +126,7 @@ class Service:
         nlp_loader: Callable[[str], tuple[Any, str]] = load_spacy,
         facts_backoff_s: tuple[float, ...] | None = None,
         wait: Callable[[float], None] | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         env = os.environ if env is None else env
         self.settings = settings
@@ -136,6 +153,9 @@ class Service:
         self._wait = wait
         self._facts_reported = False
         self.last_health: Any = None
+        self.monitor: MonitorReading | None = None  # read by /healthz, set by the monitor loop
+        self.monitor_limits = MonitorLimits(settings.health_facts_max_age_s, settings.health_queue_max_wait_s)
+        self._clock = clock  # the monitor reading's time, on the same clock as /healthz
         # set by the process: is the single-instance lock still held, and how to stop when not
         self.lock_alive: Callable[[], bool] | None = None
         self.on_lock_lost: Callable[[], None] | None = None
@@ -245,6 +265,40 @@ class Service:
         if result.status != "ok":
             log.warning("model health: %s (%s)", result.status, result.source)
 
+    def read_monitor(self, ctx: LoopContext | None = None) -> MonitorReading:
+        """Read the conditions /healthz reports (design 4.7 alerts) and keep them for it. Ages
+        count from today's working-hours start at the earliest, so the night does not count as
+        a stale facts lane or a long wait. Counts and times only."""
+        with self.connect() as conn, transaction(conn):
+            row = conn.execute(_MONITOR_SQL).fetchone()
+            paused, until = queue.paused_until(conn)
+        assert row is not None
+        now, facts_ok, waiting, oldest, health_status, health_at = row
+        window = WorkWindow(self.settings.work_start, self.settings.work_stop)
+        in_window = window.is_open(now)
+        local = now.astimezone(IST)
+        start = datetime.combine(local.date(), self.settings.work_start, IST)
+
+        def age(at: datetime | None, *, from_start: bool) -> float | None:
+            if from_start and in_window:
+                at = max(at, start) if at is not None else start
+            return None if at is None else max(0.0, (now - at).total_seconds())
+
+        reading = MonitorReading(
+            read_at=self._clock(),
+            in_window=in_window,
+            facts_configured=self.sources.facts is not None,
+            facts_age_s=age(facts_ok, from_start=True),
+            waiting_jobs=int(waiting or 0),
+            oldest_wait_s=age(oldest, from_start=True) if oldest is not None else None,
+            model_paused=paused,
+            model_paused_until=until.isoformat() if paused and until is not None else None,
+            model_health_status=str(health_status) if health_status is not None else None,
+            model_health_age_s=age(health_at, from_start=False),
+        )
+        self.monitor = reading
+        return reading
+
     def reclaim(self, ctx: LoopContext) -> None:
         # design 7.12: the lock belongs to a session; if that session died another process may
         # hold the lock now, and this one must stop
@@ -265,6 +319,7 @@ class Service:
                 "facts_sync": self.sync_facts,
                 "codex_health": self.check_model,
                 "lease_reclaimer": self.reclaim,
+                "monitor": self.read_monitor,
             },
             facts_stale=self.facts_stale,
         )

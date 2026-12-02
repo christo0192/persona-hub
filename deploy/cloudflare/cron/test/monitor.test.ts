@@ -1,18 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { FlyApi, alertBody, readFreshness, sendAlert } from "../src/clients";
+import { FlyApi, alertBody, sendAlert } from "../src/clients";
 import { run, type Env } from "../src/index";
-import {
-  CRONS,
-  checkProblems,
-  clockMinutes,
-  freshnessProblems,
-  inWorkingHours,
-  istMinutes,
-  numberVar,
-  pickMachine,
-  taskFor,
-  type Freshness,
-} from "../src/monitor";
+import { CRONS, checkProblems, clockMinutes, healthBody, healthWarnings, inWorkingHours, istMinutes, pickMachine, taskFor } from "../src/monitor";
 
 const TOKEN = "FlyV1 fm2_secret-token-value";
 const WEBHOOK = "https://chat.example.test/hook?key=webhook-secret";
@@ -75,12 +64,6 @@ describe("time rules", () => {
     expect(taskFor("unknown", ist("22:55"), "08:00", "22:00")).toBe("start-housekeeping");
   });
 
-  it("reads number settings with a fallback", () => {
-    expect(numberVar("0", 120)).toBe(0);
-    expect(numberVar("", 120)).toBe(120);
-    expect(numberVar("x", 30)).toBe(30);
-    expect(numberVar(undefined, 45)).toBe(45);
-  });
 });
 
 describe("machine rules", () => {
@@ -105,48 +88,59 @@ describe("machine rules", () => {
   });
 });
 
-describe("data-age rules (the proposed monitor function)", () => {
-  const now = ist("12:05");
-  const minutesAgo = (n: number) => new Date(now.getTime() - n * 60000).toISOString();
-  const fresh: Freshness = {
-    server_time: now.toISOString(),
-    facts_last_ok_at: minutesAgo(30),
-    last_failed_run: null,
-    queue_oldest_waiting_at: minutesAgo(5),
-    model_paused: false,
-    model_health_ok_at: minutesAgo(10),
-  };
-  const th = { factsMaxAgeMin: 120, queueMaxWaitMin: 30, modelHealthMaxAgeMin: 45 };
+/** What the worker's /healthz answers (worker/src/hub_worker/health.py), as Fly might record it. */
+const BODY_OK = { status: "ok", warnings: [], info: [], facts_age_s: 900, waiting_jobs: 0, oldest_wait_s: null, model_paused_until: null, model_health: "ok", model_health_age_s: 300, monitor_age_s: 20 };
+const BODY_WARN = {
+  ...BODY_OK,
+  status: "warn",
+  warnings: ["facts_stale", "queue_waiting", "model_health_failing", "monitor_stale"],
+  facts_age_s: 9000,
+  waiting_jobs: 4,
+  oldest_wait_s: 2700,
+  model_health: "auth",
+  monitor_age_s: 400,
+};
 
-  it("finds nothing wrong with fresh data", () => {
-    expect(freshnessProblems(fresh, now, th)).toEqual([]);
+describe("the worker's warnings in the check output", () => {
+  it("finds the /healthz body in Fly's check output, plain or escaped, and nothing in other output", () => {
+    expect(healthBody(JSON.stringify(BODY_OK))?.status).toBe("ok");
+    expect(healthBody(`[✓] 200 OK: ${JSON.stringify(BODY_WARN)}`)?.status).toBe("warn");
+    expect(healthBody(`Output: "${JSON.stringify(BODY_WARN).replace(/"/g, '\\"')}"`)?.status).toBe("warn");
+    expect(healthBody("connect: connection refused")).toBeNull();
+    expect(healthBody('{"status": "ok", "warn')).toBeNull(); // cut short
   });
 
-  it("alerts on each threshold of the design", () => {
-    const stale = freshnessProblems(
-      {
-        ...fresh,
-        facts_last_ok_at: minutesAgo(150),
-        last_failed_run: { lane: "facts", finished_at: minutesAgo(20) },
-        queue_oldest_waiting_at: minutesAgo(45),
-        model_health_ok_at: minutesAgo(60),
-      },
-      now,
-      th,
-    );
-    expect(stale).toEqual([
+  it("turns each warning into an alert line with its age, and stays quiet without warnings", () => {
+    expect(healthWarnings(JSON.stringify(BODY_OK))).toEqual([]);
+    expect(healthWarnings(JSON.stringify(BODY_WARN))).toEqual([
       "no successful facts sync for 150 minutes",
-      "a facts run failed 20 minutes ago",
-      "a call has waited 45 minutes for analysis while the model is not paused",
-      "the model health check last passed 60 minutes ago",
+      "a call has waited 45 minutes for analysis while the model is not paused (4 waiting)",
+      "the model health check is failing: auth",
+      "the worker could not read its status for 6 minutes (the database?)",
     ]);
   });
 
-  it("stays quiet about the queue and model health while the model is paused, and about facts when off", () => {
-    const paused = { ...fresh, model_paused: true, queue_oldest_waiting_at: minutesAgo(300), model_health_ok_at: null };
-    expect(freshnessProblems(paused, now, th)).toEqual([]);
-    expect(freshnessProblems({ ...fresh, facts_last_ok_at: null }, now, { ...th, factsMaxAgeMin: 0 })).toEqual([]);
-    expect(freshnessProblems({ ...fresh, facts_last_ok_at: null }, now, th)).toEqual(["no facts sync has ever succeeded"]);
+  it("adds the pause as information, never alone, and never echoes text it does not know", () => {
+    const paused = { ...BODY_OK, info: ["model_paused"], model_paused_until: "2026-12-02T10:30:00+00:00" };
+    expect(healthWarnings(JSON.stringify(paused))).toEqual([]);
+    const both = { ...paused, status: "warn", warnings: ["model_health_failing", "a lead name"], model_health: "limited" };
+    expect(healthWarnings(JSON.stringify(both))).toEqual([
+      "the model health check is failing: limited",
+      "the worker reports 1 other warning(s); see the Ops page",
+      "(information) the model is paused until 2026-12-02T10:30:00+00:00",
+    ]);
+    const odd = { ...both, warnings: ["model_health_failing"], model_health: "Some Name", model_paused_until: "soon <b>" };
+    const lines = healthWarnings(JSON.stringify(odd));
+    expect(lines.join(" ")).not.toMatch(/Some Name|soon|<b>/);
+  });
+
+  it("reports a failing check and the warnings of its body together", () => {
+    const machine = {
+      id: "m",
+      state: "started",
+      checks: [{ name: "healthz", status: "critical", output: JSON.stringify({ ...BODY_WARN, status: "stale", stale_loops: ["poller"], warnings: ["facts_stale"] }) }],
+    };
+    expect(checkProblems(machine)).toEqual(['health check "healthz" is critical', "no successful facts sync for 150 minutes"]);
   });
 });
 
@@ -173,12 +167,11 @@ describe("clients", () => {
     expect(f.calls).toHaveLength(0);
   });
 
-  it("calls the monitor function with the anon key and the token in its own header", async () => {
-    const f = fakeFetch({ "POST https://abcdefghij0123456789.supabase.co/rest/v1/rpc/monitor_status": json({ server_time: "x" }) });
-    await readFreshness(f.fn, "https://abcdefghij0123456789.supabase.co/", "anon", "monitor-token");
-    expect(f.calls[0]!.headers["X-Hub-Monitor-Token"]).toBe("monitor-token");
-    expect(f.calls[0]!.headers["Content-Profile"]).toBe("api");
-    await expect(readFreshness(f.fn, "http://x.test", "a", "t")).rejects.toThrow(/https/);
+  it("keeps a check's output for parsing, cut to a bounded length", async () => {
+    const long = "x".repeat(10000);
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "passing", output: long }] }]) });
+    const [m] = await new FlyApi("persona-hub-worker", TOKEN, f.fn).machines();
+    expect(m!.checks![0]!.output!.length).toBe(4000);
   });
 });
 
@@ -226,26 +219,21 @@ describe("a whole run", () => {
     expect(f.calls.find((c) => c.url.startsWith("https://chat"))!.body).not.toContain("secret-token-value");
   });
 
-  it("checks the data age only when the monitor function is configured", async () => {
-    const machines = json([{ id: "a1b2c3d4e5f607", state: "started", checks: [] }]);
-    const now = ist("12:05");
+  it("alerts on the worker's data warnings read through the passing check's output", async () => {
     const f = fakeFetch({
-      [MACHINES]: machines,
-      "POST https://abcdefghij0123456789.supabase.co/rest/v1/rpc/monitor_status": json({
-        server_time: now.toISOString(),
-        facts_last_ok_at: new Date(now.getTime() - 200 * 60000).toISOString(),
-        last_failed_run: null,
-        queue_oldest_waiting_at: null,
-        model_paused: false,
-        model_health_ok_at: now.toISOString(),
-      }),
+      [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "passing", output: JSON.stringify({ ...BODY_OK, status: "warn", warnings: ["facts_stale"], facts_age_s: 12000 }) }] }]),
       [HOOK]: json({}),
     });
-    const env = { ...ENV, SUPABASE_URL: "https://abcdefghij0123456789.supabase.co", SUPABASE_ANON_KEY: "anon", MONITOR_TOKEN: "m" };
-    expect((await run(env, "35 2-15 * * *", now, f.fn)).problems).toEqual(["no successful facts sync for 200 minutes"]);
-    const g = fakeFetch({ [MACHINES]: machines });
-    expect((await run(ENV, "35 2-15 * * *", now, g.fn)).problems).toEqual([]);
-    expect(g.calls.some((c) => c.url.includes("supabase"))).toBe(false);
+    const r = await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn);
+    expect(r.problems).toEqual(["no successful facts sync for 200 minutes"]);
+    expect(f.calls.filter((c) => c.url.includes("supabase"))).toHaveLength(0); // no database call at all
+    const hook = f.calls.find((c) => c.url.startsWith("https://chat.example.test"))!;
+    expect(hook.body).not.toContain("facts_age_s");
+  });
+
+  it("is quiet when the check output carries no body (the documented limit)", async () => {
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "passing", output: "Success" }] }]) });
+    expect((await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn)).problems).toEqual([]);
   });
 
   it("starts the housekeeping at 22:55, and alerts if the worker is still running then", async () => {

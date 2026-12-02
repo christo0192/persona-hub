@@ -97,7 +97,10 @@ export function fakeApi(overrides: Handlers = {}): ApiClient & { calls: string[]
       return h(args) as T;
     },
     async select<T>() {
-      return [{ code: "OBJ_C03", kind: "objection", label: "Synthetic objection 03", description: null, taxonomy_version: null }] as T[];
+      return [
+        { code: "OBJ_C03", kind: "objection", label: "Synthetic objection 03", description: null, taxonomy_version: null },
+        { code: "PAIN_C02", kind: "pain", label: "Synthetic pain 02", description: null, taxonomy_version: null },
+      ] as T[];
     },
   };
 }

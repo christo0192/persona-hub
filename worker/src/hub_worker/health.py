@@ -1,8 +1,22 @@
-"""The `/healthz` endpoint (design 7.12), on the standard library's HTTP server.
+"""The `/healthz` endpoint (design 7.12, 4.7), on the standard library's HTTP server.
 
-200 `{"status": "ok"}` when every loop's heartbeat is younger than `max_age_s` (2 minutes by
-default); 503 `{"status": "stale", "stale_loops": [...]}` naming the stale loops otherwise, and
-503 `{"status": "no_loops", ...}` when there is no loop at all. The answer holds loop names only,
+Two kinds of answer, because two readers act on it differently. The image's watchdog kills the
+worker after /healthz has failed for a while (deploy/worker/hub_watchdog.py), and Fly reports a
+failing check; the Cloudflare cron reads Fly's check status (and, where Fly passes it on, its
+output) to alert a person. So:
+
+- 503 only for what a restart can cure, the process itself: a loop whose heartbeat is older than
+  `max_age_s` (`{"status": "stale", "stale_loops": [...]}`), or no loop at all (`no_loops`).
+- 200 for the conditions the design alerts on that a restart cannot cure, as `warnings` in the
+  body (`{"status": "warn", ...}`): no successful facts run within the window while in working
+  hours with a facts source configured (`facts_stale`), the oldest waiting analysis job older
+  than its limit while the model is not paused (`queue_waiting`), the model health record
+  failing (`model_health_failing`), and the conditions not read for a while because the
+  database did not answer (`monitor_stale`). A paused model is information (`info`:
+  `model_paused`, with `model_paused_until`), not a failure. A stale facts lane or a locked model
+  subscription must never get the worker killed in a loop, which a 503 would do.
+
+The body holds names of loops and conditions, ages in seconds, counts and the pause time only,
 never lead data. Any other path is 404. Requests are not logged.
 """
 
@@ -12,19 +26,96 @@ import json
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 HEALTH_PATH = "/healthz"
+WARNINGS = ("facts_stale", "queue_waiting", "model_health_failing", "monitor_stale")
+INFO = ("model_paused",)
 
 
-def evaluate(heartbeats: Mapping[str, float], now: float, max_age_s: float) -> tuple[int, dict[str, Any]]:
+@dataclass(frozen=True)
+class MonitorReading:
+    """What the monitor loop last read from the database (ages as of `read_at`, in seconds).
+    Ages already start no earlier than today's working-hours start, so a night does not count
+    as a stale lane or a long wait."""
+
+    read_at: float  # clock time of the read
+    in_window: bool  # in working hours when read
+    facts_configured: bool
+    facts_age_s: float | None  # since the last good facts run; None when there was none
+    waiting_jobs: int
+    oldest_wait_s: float | None  # the oldest queued or delayed job; None when none waits
+    model_paused: bool
+    model_paused_until: str | None  # ISO time, or None
+    model_health_status: str | None  # the last health record's status; None when none yet
+    model_health_age_s: float | None
+
+
+@dataclass(frozen=True)
+class MonitorLimits:
+    facts_max_age_s: float = 7200.0  # design 4.7: no good facts run in 2 hours
+    queue_max_wait_s: float = 1800.0  # design 4.7: a call waiting over 30 minutes
+    reading_max_age_s: float = 300.0  # the monitor loop reads every minute
+
+
+def _age(value: float | None, elapsed: float) -> int | None:
+    return None if value is None else int(value + elapsed)
+
+
+def conditions(reading: MonitorReading | None, now: float, limits: MonitorLimits) -> dict[str, Any]:
+    """The warnings, information and numbers of the body (never a status code: none of these
+    makes /healthz fail)."""
+    if reading is None:
+        return {"warnings": ["monitor_stale"], "info": [], "monitor_age_s": None}
+    elapsed = max(0.0, now - reading.read_at)
+    warnings: list[str] = []
+    info: list[str] = []
+    facts_age = _age(reading.facts_age_s, elapsed)
+    oldest = _age(reading.oldest_wait_s, elapsed)
+    facts_late = facts_age is None or facts_age > limits.facts_max_age_s
+    if reading.in_window and reading.facts_configured and facts_late:
+        warnings.append("facts_stale")
+    queue_late = oldest is not None and oldest > limits.queue_max_wait_s
+    if reading.in_window and not reading.model_paused and queue_late:
+        warnings.append("queue_waiting")
+    if reading.model_health_status is not None and reading.model_health_status != "ok":
+        warnings.append("model_health_failing")
+    if elapsed > limits.reading_max_age_s:
+        warnings.append("monitor_stale")
+    if reading.model_paused:
+        info.append("model_paused")
+    return {
+        "warnings": warnings,
+        "info": info,
+        "facts_age_s": facts_age if reading.facts_configured else None,
+        "waiting_jobs": reading.waiting_jobs,
+        "oldest_wait_s": oldest,
+        "model_paused_until": reading.model_paused_until if reading.model_paused else None,
+        "model_health": reading.model_health_status,
+        "model_health_age_s": _age(reading.model_health_age_s, elapsed),
+        "monitor_age_s": int(elapsed),
+    }
+
+
+def evaluate(
+    heartbeats: Mapping[str, float],
+    now: float,
+    max_age_s: float,
+    reading: Callable[[], MonitorReading | None] | None = None,
+    limits: MonitorLimits | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """(status code, body). Without `reading` the body is the loop result alone."""
+    extra = conditions(reading(), now, limits or MonitorLimits()) if reading is not None else None
     if not heartbeats:
-        return 503, {"status": "no_loops", "stale_loops": []}
+        return 503, {"status": "no_loops", "stale_loops": [], **(extra or {})}
     stale = sorted(name for name, beat in heartbeats.items() if now - beat >= max_age_s)
     if stale:
-        return 503, {"status": "stale", "stale_loops": stale}
-    return 200, {"status": "ok"}
+        return 503, {"status": "stale", "stale_loops": stale, **(extra or {})}
+    if extra is None:
+        return 200, {"status": "ok"}
+    return 200, {"status": "warn" if extra["warnings"] else "ok", **extra}
 
 
 class HealthServer:
@@ -36,12 +127,16 @@ class HealthServer:
         *,
         clock: Callable[[], float] = time.time,
         max_age_s: float = 120.0,
+        reading: Callable[[], MonitorReading | None] | None = None,
+        limits: MonitorLimits | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self._heartbeats = heartbeats
         self._clock = clock
         self.max_age_s = max_age_s
+        self._reading = reading
+        self._limits = limits
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -56,7 +151,9 @@ class HealthServer:
                 if self.path.split("?", 1)[0] != HEALTH_PATH:
                     code, body = 404, {"status": "not_found"}
                 else:
-                    code, body = evaluate(outer._heartbeats(), outer._clock(), outer.max_age_s)
+                    code, body = evaluate(
+                        outer._heartbeats(), outer._clock(), outer.max_age_s, outer._reading, outer._limits
+                    )
                 data = json.dumps(body).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")

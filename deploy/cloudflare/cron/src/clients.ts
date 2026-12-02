@@ -1,15 +1,16 @@
 /**
- * The three outside services the Worker talks to: the Fly Machines API (list and start the
- * worker's machine), the alert webhook, and (once it exists) the database's monitor function.
- * Every call has a timeout; no token ever appears in an error or an alert.
+ * The two outside services the Worker talks to: the Fly Machines API (list and start the
+ * worker's machine, with its checks' status and output) and the alert webhook. Every call has
+ * a timeout; no token ever appears in an error or an alert.
  */
-import type { Freshness, Machine } from "./monitor";
+import type { Machine } from "./monitor";
 
 export type FetchFn = typeof fetch;
 
 const FLY_API = "https://api.machines.dev/v1";
 const APP_RE = /^[a-z0-9][a-z0-9-]{1,62}$/;
 const MACHINE_RE = /^[0-9a-z]{6,32}$/;
+const OUTPUT_MAX = 4000; // a check's output is kept only this long (it is parsed, never forwarded)
 
 async function call(fetchFn: FetchFn, url: string, init: RequestInit, timeoutMs = 15000): Promise<Response> {
   const ctl = new AbortController();
@@ -49,7 +50,11 @@ export class FlyApi {
       id: String(m.id ?? ""),
       state: String(m.state ?? "unknown"),
       checks: Array.isArray(m.checks)
-        ? m.checks.map((c: Record<string, unknown>) => ({ name: String(c.name ?? "?"), status: String(c.status ?? "unknown") }))
+        ? m.checks.map((c: Record<string, unknown>) => ({
+            name: String(c.name ?? "?"),
+            status: String(c.status ?? "unknown"),
+            output: typeof c.output === "string" ? c.output.slice(0, OUTPUT_MAX) : undefined,
+          }))
         : [],
     }));
   }
@@ -92,28 +97,4 @@ export async function sendAlert(
     body: JSON.stringify(alertBody(format, task, problems, at)),
   });
   if (!r.ok) throw new Error(`the alert webhook answered ${r.status}`);
-}
-
-/** The proposed `api.monitor_status()`: anon key plus the monitor token in its own header. */
-export async function readFreshness(
-  fetchFn: FetchFn,
-  supabaseUrl: string,
-  anonKey: string,
-  monitorToken: string,
-): Promise<Freshness> {
-  const u = new URL(supabaseUrl);
-  if (u.protocol !== "https:") throw new Error("SUPABASE_URL must be an https:// address");
-  const r = await call(fetchFn, `${u.origin}/rest/v1/rpc/monitor_status`, {
-    method: "POST",
-    headers: {
-      apikey: anonKey,
-      Authorization: `Bearer ${anonKey}`,
-      "Content-Type": "application/json",
-      "Content-Profile": "api",
-      "X-Hub-Monitor-Token": monitorToken,
-    },
-    body: "{}",
-  });
-  if (!r.ok) throw new Error(`the database's monitor function answered ${r.status}`);
-  return (await r.json()) as Freshness;
 }

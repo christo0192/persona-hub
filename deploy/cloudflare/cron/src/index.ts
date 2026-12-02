@@ -5,28 +5,19 @@
  *   07:55 IST  start-day           start the machine (the worker waits for 08:00)
  *   08:05 to 21:05 IST, hourly at :05
  *              check               the machine should be running: start it and alert if it is
- *                                  not; alert on a failing /healthz check (read from the Fly
- *                                  Machines API, so the worker needs no public address); and,
- *                                  once the database's monitor function exists, alert on stale
- *                                  data (no good facts sync in 2 hours, a failed run, a call
- *                                  waiting over 30 minutes while the model is not paused, a
- *                                  model health check that stopped passing)
+ *                                  not; alert on a failing /healthz check, and on the warnings
+ *                                  the worker's /healthz body carries (no good facts sync in
+ *                                  the window, a call waiting too long while the model is not
+ *                                  paused, a failing model health record), all read from the
+ *                                  Fly Machines API, so the worker needs no public address and
+ *                                  the database no function for anonymous callers
  *   22:55 IST  start-housekeeping  start the machine; it runs the nightly housekeeping and stops
  *
- * It holds only a Fly token for the one app and the webhook URL (and, later, the monitor
- * token); never a database credential. It has no fetch handler and no public URL.
+ * It holds only a Fly token for the one app and the webhook URL; never a database credential.
+ * It has no fetch handler and no public URL.
  */
-import { FlyApi, readFreshness, sendAlert, type AlertFormat, type FetchFn } from "./clients";
-import {
-  STOPPED_STATES,
-  checkProblems,
-  freshnessProblems,
-  inWorkingHours,
-  numberVar,
-  pickMachine,
-  taskFor,
-  type Task,
-} from "./monitor";
+import { FlyApi, sendAlert, type AlertFormat, type FetchFn } from "./clients";
+import { STOPPED_STATES, checkProblems, inWorkingHours, pickMachine, taskFor, type Task } from "./monitor";
 
 export interface Env {
   FLY_APP: string;
@@ -34,15 +25,9 @@ export interface Env {
   WORK_START?: string;
   WORK_STOP?: string;
   ALERT_FORMAT?: string;
-  FACTS_MAX_AGE_MIN?: string;
-  QUEUE_MAX_WAIT_MIN?: string;
-  MODEL_HEALTH_MAX_AGE_MIN?: string;
-  SUPABASE_URL?: string;
-  SUPABASE_ANON_KEY?: string;
   // secrets
   FLY_API_TOKEN?: string;
   ALERT_WEBHOOK_URL?: string;
-  MONITOR_TOKEN?: string;
 }
 
 export interface RunResult {
@@ -87,21 +72,6 @@ export async function run(env: Env, cron: string, now: Date, fetchFn: FetchFn = 
     }
   } catch (e) {
     problems.push(`cannot manage the worker: ${e instanceof Error ? e.message : "unknown error"}`);
-  }
-
-  if (task === "check" && inWorkingHours(now, start, stop) && env.SUPABASE_URL && env.SUPABASE_ANON_KEY && env.MONITOR_TOKEN) {
-    try {
-      const f = await readFreshness(fetchFn, env.SUPABASE_URL, env.SUPABASE_ANON_KEY, env.MONITOR_TOKEN);
-      problems.push(
-        ...freshnessProblems(f, now, {
-          factsMaxAgeMin: numberVar(env.FACTS_MAX_AGE_MIN, 120),
-          queueMaxWaitMin: numberVar(env.QUEUE_MAX_WAIT_MIN, 30),
-          modelHealthMaxAgeMin: numberVar(env.MODEL_HEALTH_MAX_AGE_MIN, 45),
-        }),
-      );
-    } catch (e) {
-      problems.push(`cannot read the data age: ${e instanceof Error ? e.message : "unknown error"}`);
-    }
   }
 
   if (problems.length) await sendAlert(fetchFn, env.ALERT_WEBHOOK_URL, format, task, problems, now);

@@ -90,12 +90,15 @@ def startup_check(settings: Settings, *, spacy_loader: Callable[[str], tuple[Any
 
 def build_facts_source(settings: Settings, env: Mapping[str, str] | None) -> Any | None:
     """The real facts source on BigQuery when the private directory holds `sources.json`, else
-    None. Its runner keeps this process's byte account (per-query and total caps). The BigQuery
-    library is imported only when the first query runs."""
+    None. Its runner keeps the byte account: the per-query cap, and the long-running worker's
+    per-day allowance (`HUB_BQ_DAY_MAX_BYTES`, counted from midnight IST). A one-shot command
+    switches it to a per-process total (`use_process_cap`). The BigQuery library is imported
+    only when the first query runs."""
     from hub_worker.sources.bigquery_facts import BigQueryFactsSource
     from hub_worker.sources.bq_runner import BigQueryRunner, LazyGoogleClient
     from hub_worker.sources.facts_config import load_facts_sources
     from hub_worker.sources.settings import load_bq_connection, load_facts_query_settings
+    from hub_worker.workdays import IST
 
     config = load_facts_sources(settings.private_dir)
     if config is None:
@@ -103,8 +106,18 @@ def build_facts_source(settings: Settings, env: Mapping[str, str] | None) -> Any
     conn = load_bq_connection(env)
     limits = load_facts_query_settings(env)
     client = LazyGoogleClient(conn.project, conn.credentials_path, conn.location)
-    runner = BigQueryRunner(client, conn.location, limits.max_bytes_per_query, limits.max_bytes_total)
+    runner = BigQueryRunner(
+        client, conn.location, limits.max_bytes_per_query, limits.max_bytes_day, day_zone=IST
+    )
     return BigQueryFactsSource(config, runner, limits)
+
+
+def use_process_cap(source: Any, max_bytes_total: int) -> None:
+    """A one-shot command (the facts backfill) counts its bytes per process, against
+    `HUB_BQ_TOTAL_MAX_BYTES`, not against the long-running worker's per-day allowance."""
+    switch = getattr(getattr(source, "runner", None), "use_process_cap", None)
+    if callable(switch):
+        switch(max_bytes_total)
 
 
 def default_sources(settings: Settings, env: Mapping[str, str] | None) -> Sources:
@@ -221,6 +234,7 @@ def backfill_facts(
     except ConfigError as e:
         return _refuse(str(e), EXIT_CONFIG)
     start, end, activity_from = _backfill_window(args.months, limits.activity_backfill_days)
+    use_process_cap(source, limits.max_bytes_total)
 
     if args.dry_run:
         return _backfill_dry_run(source, plan_batches(start, end, args.batch_days), activity_from)
@@ -320,7 +334,7 @@ def main(
     except psycopg.Error as e:
         return _refuse(f"the database cannot be reached for the lock ({type(e).__name__})", EXIT_UNREACHABLE)
     try:
-        service = Service(settings, db, sources, env=env, nlp_loader=spacy_loader)
+        service = Service(settings, db, sources, env=env, nlp_loader=spacy_loader, clock=clock)
         closed = service.close_interrupted_runs()
         if closed:
             log.warning("closed %d runs a stopped process left open", closed)
@@ -342,6 +356,8 @@ def main(
             scheduler.heartbeats,
             clock=clock,
             max_age_s=settings.heartbeat_stale_s,
+            reading=lambda: service.monitor,
+            limits=service.monitor_limits,
         )
         try:
             health.start()

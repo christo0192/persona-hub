@@ -84,6 +84,71 @@ def test_transcript_checks_need_the_transcript_table() -> None:
         BY_NAME["v1"].build(ctx(transcripts=None))
 
 
+def _v1_row(hour: int | None, calls: int, given: list[int], plus: list[int], neg_given: int,
+            neg_plus: int) -> dict[str, Any]:  # fmt: skip
+    return {
+        "call_hour_local": hour, "calls_over_5_min": calls, "with_transcript": calls - 2,
+        "measured_as_given": calls - 2, "lag_as_given_min_5pct_steps": given, "negative_as_given": neg_given,
+        "measured_plus_duration": calls - 3, "lag_plus_duration_min_5pct_steps": plus,
+        "negative_plus_duration": neg_plus, "calls_with_several_rows": 1, "rewritten_after_1h": 0,
+        "lead_id": "100001",
+    }  # fmt: skip
+
+
+def test_v1_measures_the_delay_against_both_readings_of_the_call_time() -> None:
+    c = ctx()
+    ((_, sql, _),) = BY_NAME["v1"].build(c)
+    assert "lag_as_given_min" in sql and "lag_plus_duration_min" in sql and "ROLLUP" in sql
+    steps = list(range(21))
+    rows = [
+        _v1_row(10, 60, [3 + x for x in steps], [x - 9 for x in steps], 0, 40),
+        _v1_row(11, 42, [4 + x for x in steps], [x - 8 for x in steps], 1, 30),
+        _v1_row(None, 102, [3 + x for x in steps], [x - 9 for x in steps], 1, 70),  # the ROLLUP total
+    ]
+    result = BY_NAME["v1"].reduce(c, {"v1_lag": rows})
+    json.dumps(result)
+    assert not {k for k in _keys(result) if FORBIDDEN.fullmatch(k)}
+    assert [h["call_hour_local"] for h in result["by_hour"]] == [10, 11]
+    assert result["calls_over_5_min"] == 102 and result["with_transcript"] == 100
+    given, plus = result["readings"]["as_given"], result["readings"]["plus_duration"]
+    assert given["median_min"] == 13 and given["negative"] == 1 and given["share_negative"] == 0.01
+    assert plus["median_min"] == 1 and plus["negative"] == 70 and plus["share_negative"] == round(70 / 99, 4)
+    assert result["consistent_reading"] == "as_given"
+    line = BY_NAME["v1"].summary(result)
+    assert "vs call time as given: median 13 min, 1 negative (1.0%)" in line
+    assert "vs call time plus duration: median 1 min, 70 negative" in line
+    assert "consistent: the call time as given" in line
+
+
+def test_v1_verdicts_without_a_total_row() -> None:
+    c = ctx()
+    steps = list(range(21))
+    fine = BY_NAME["v1"].reduce(c, {"v1_lag": [_v1_row(9, 50, steps, steps, 0, 0)]})
+    assert fine["consistent_reading"] == "both" and fine["readings"]["as_given"]["minutes_5pct_steps"] is None
+    assert fine["readings"]["plus_duration"]["measured"] == 47
+    bad = BY_NAME["v1"].reduce(c, {"v1_lag": [_v1_row(9, 50, steps, steps, 20, 20)]})
+    assert bad["consistent_reading"] == "neither" and "neither" in BY_NAME["v1"].summary(bad)
+    plus = BY_NAME["v1"].reduce(c, {"v1_lag": [_v1_row(9, 50, steps, steps, 20, 0)]})
+    assert plus["consistent_reading"] == "plus_duration"
+    empty = BY_NAME["v1"].reduce(c, {"v1_lag": []})
+    assert empty["consistent_reading"] == "unknown" and "not known" in BY_NAME["v1"].summary(empty)
+
+
+def test_v4_reads_the_call_master_time_both_ways() -> None:
+    c = ctx()
+    queries = dict((name, sql) for name, sql, _ in BY_NAME["v4"].build(c))
+    assert "source_minus_master_less_duration_min_5pct_steps" in queries["v4_time_vs_master"]
+    steps = list(range(21))
+    result = BY_NAME["v4"].reduce(c, {"v4_rewrites": [], "v4_time_vs_master": [{
+        "calls_with_both": 80, "source_time_more_than_1_day_off": 0,
+        "source_minus_master_min_5pct_steps": [x - 18 for x in steps],
+        "source_minus_master_less_duration_min_5pct_steps": [x - 10 for x in steps],
+    }]})  # fmt: skip
+    assert result["source_minus_master_median_min"] == -8
+    assert result["source_minus_master_less_duration_median_min"] == 0
+    assert "0 min with the master time read as the end" in BY_NAME["v4"].summary(result)
+
+
 def test_v2_numbers_pods_instead_of_naming_them() -> None:
     c = ctx()
     rows = [

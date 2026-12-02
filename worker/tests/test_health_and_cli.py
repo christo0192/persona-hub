@@ -12,7 +12,7 @@ import pytest
 
 import hub_worker.__main__ as cli
 from hub_worker.config import load_settings
-from hub_worker.health import HealthServer, evaluate
+from hub_worker.health import HealthServer, MonitorLimits, MonitorReading, conditions, evaluate
 
 WORKER = Path(__file__).resolve().parents[1]
 
@@ -22,6 +22,77 @@ def test_evaluate() -> None:
     assert evaluate({"a": 100.0, "b": 50.0}, 160.0, 120.0) == (200, {"status": "ok"})
     assert evaluate({"a": 100.0, "b": 40.0}, 160.0, 120.0) == (503, {"status": "stale", "stale_loops": ["b"]})
     assert evaluate({}, 0.0, 120.0)[0] == 503
+
+
+def reading(**over: Any) -> MonitorReading:
+    base: dict[str, Any] = dict(
+        read_at=1000.0, in_window=True, facts_configured=True, facts_age_s=600.0, waiting_jobs=2,
+        oldest_wait_s=300.0, model_paused=False, model_paused_until=None, model_health_status="ok",
+        model_health_age_s=200.0,
+    )  # fmt: skip
+    base.update(over)
+    return MonitorReading(**base)
+
+
+LIMITS = MonitorLimits(facts_max_age_s=7200, queue_max_wait_s=1800, reading_max_age_s=300)
+BEATS = {"poller": 1000.0, "job_runner": 1000.0}
+
+
+def test_healthz_reports_the_alert_conditions_as_warnings_with_200() -> None:
+    code, body = evaluate(BEATS, 1060.0, 120.0, lambda: reading(), LIMITS)
+    assert code == 200 and body["status"] == "ok" and body["warnings"] == [] and body["info"] == []
+    assert body["facts_age_s"] == 660 and body["oldest_wait_s"] == 360 and body["waiting_jobs"] == 2
+    stale_facts = reading(facts_age_s=7300.0, oldest_wait_s=1900.0, model_health_status="auth")
+    code, body = evaluate(BEATS, 1060.0, 120.0, lambda: stale_facts, LIMITS)
+    assert code == 200 and body["status"] == "warn"  # a restart would not cure any of these
+    assert body["warnings"] == ["facts_stale", "queue_waiting", "model_health_failing"]
+    never = reading(facts_age_s=None)
+    assert evaluate(BEATS, 1060.0, 120.0, lambda: never, LIMITS)[1]["warnings"] == ["facts_stale"]
+
+
+def test_a_paused_model_is_information_and_holds_the_queue_warning() -> None:
+    paused = reading(oldest_wait_s=4000.0, model_paused=True, model_paused_until="2026-11-04T10:00:00+00:00",
+                     model_health_status="limited")  # fmt: skip
+    code, body = evaluate(BEATS, 1060.0, 120.0, lambda: paused, LIMITS)
+    assert code == 200 and body["info"] == ["model_paused"]
+    assert body["model_paused_until"] == "2026-11-04T10:00:00+00:00"
+    assert body["warnings"] == ["model_health_failing"]  # no queue warning while paused
+
+
+def test_no_facts_source_and_outside_working_hours_raise_no_data_warnings() -> None:
+    off = reading(facts_configured=False, facts_age_s=None)
+    result = conditions(off, 1000.0, LIMITS)
+    assert result["warnings"] == [] and result["facts_age_s"] is None
+    night = reading(in_window=False, facts_age_s=40000.0, oldest_wait_s=40000.0)
+    assert conditions(night, 1000.0, LIMITS)["warnings"] == []
+
+
+def test_an_old_or_missing_reading_is_a_warning_not_a_failure() -> None:
+    code, body = evaluate(BEATS, 1400.0, 1000.0, lambda: reading(), LIMITS)
+    assert code == 200 and body["warnings"] == ["monitor_stale"] and body["monitor_age_s"] == 400
+    code, body = evaluate(BEATS, 1060.0, 120.0, lambda: None, LIMITS)
+    assert code == 200 and body["warnings"] == ["monitor_stale"]
+
+
+def test_only_a_stale_loop_fails_healthz_and_the_body_stays_free_of_lead_data() -> None:
+    code, body = evaluate({"poller": 1000.0, "monitor": 800.0}, 1060.0, 120.0, lambda: reading(), LIMITS)
+    assert code == 503 and body["status"] == "stale" and body["stale_loops"] == ["monitor"]
+    allowed = {"status", "stale_loops", "warnings", "info", "facts_age_s", "waiting_jobs", "oldest_wait_s",
+               "model_paused_until", "model_health", "model_health_age_s", "monitor_age_s"}  # fmt: skip
+    assert set(body) <= allowed
+    for value in body.values():
+        assert value is None or isinstance(value, (int, str, list))
+
+
+def test_healthz_serves_the_warnings(beats: dict[str, float]) -> None:
+    h = HealthServer("127.0.0.1", 0, lambda: dict(beats), clock=lambda: 1060.0, max_age_s=120.0,
+                     reading=lambda: reading(facts_age_s=9000.0), limits=LIMITS)  # fmt: skip
+    h.start()
+    try:
+        code, body, _ = get(h, "/healthz")
+    finally:
+        h.stop()
+    assert code == 200 and body["status"] == "warn" and body["warnings"] == ["facts_stale"]
 
 
 @pytest.fixture
@@ -138,6 +209,7 @@ def test_settings_defaults_for_the_process() -> None:
     assert (s.work_start.hour, s.work_stop.hour) == (8, 22)
     assert s.drain_timeout_s == 75.0 and s.heartbeat_stale_s == 120.0
     assert s.health_host == "127.0.0.1" and s.health_port == 8080
+    assert s.health_facts_max_age_s == 7200.0 and s.health_queue_max_wait_s == 1800.0
     assert s.min_transcript_chars == 300 and s.analysis_max_attempts == 3
     assert s.item_method == "v6_call_low_luna"
 

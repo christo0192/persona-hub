@@ -4,7 +4,6 @@
 # Secrets (set with `npx wrangler secret put <NAME>`; never in this file):
 #   FLY_API_TOKEN      a Fly token for the worker's app only (fly tokens create deploy --app <app>)
 #   ALERT_WEBHOOK_URL  https URL that receives the alerts (a chat webhook or an email relay)
-#   MONITOR_TOKEN      optional, only once the database's monitor function exists (docs/runbooks/alerts.md)
 name = "persona-hub-cron"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"
@@ -16,7 +15,7 @@ preview_urls = false
 [triggers]
 # Times are UTC. India is UTC+5:30, so:
 #   "25 2 * * *"     07:55 IST  start the machine for the working day
-#   "35 2-15 * * *"  08:05 to 21:05 IST, hourly at :05  health and data-age check
+#   "35 2-15 * * *"  08:05 to 21:05 IST, hourly at :05  health check (with the worker's data warnings)
 #   "25 17 * * *"    22:55 IST  start the machine for the nightly housekeeping
 crons = ["25 2 * * *", "35 2-15 * * *", "25 17 * * *"]
 
@@ -26,10 +25,5 @@ FLY_APP = "persona-hub-worker"
 WORK_START = "08:00"
 WORK_STOP = "22:00"
 ALERT_FORMAT = "chat"          # chat: {"text": ...} (Google Chat, Slack); json: a structured body
-FACTS_MAX_AGE_MIN = "120"      # 0 turns the facts-age alert off
-QUEUE_MAX_WAIT_MIN = "30"
-MODEL_HEALTH_MAX_AGE_MIN = "45"
-# The database's monitor function (proposed; see docs/runbooks/alerts.md). Leave empty until
-# it exists; the Worker then checks the machine and its /healthz result only.
-SUPABASE_URL = ""
-SUPABASE_ANON_KEY = ""
+# The data-age limits (facts age, queue wait) are the worker's own settings
+# (HUB_HEALTH_FACTS_MAX_AGE_S, HUB_HEALTH_QUEUE_MAX_WAIT_S); its /healthz reports the warnings.

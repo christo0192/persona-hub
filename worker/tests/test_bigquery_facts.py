@@ -246,7 +246,10 @@ def test_query_stats_report_each_query_once() -> None:
     stats = source.query_stats()
     assert stats["queries"] == 2 and stats["bytes_billed"] == 2 * 10_485_760
     assert set(stats["per_query"]) == {"people", "leads"}
-    assert source.query_stats()["queries"] == 0
+    # the allowance's running total goes to sync_run too (per process here; per day in the service)
+    assert stats["process_used_bytes"] == 2 * 10_485_760 and stats["process_cap_bytes"] == 20 * GB
+    again = source.query_stats()
+    assert again["queries"] == 0 and again["process_used_bytes"] == 2 * 10_485_760
 
 
 # ------------------------------------------------------------------ activity mappings

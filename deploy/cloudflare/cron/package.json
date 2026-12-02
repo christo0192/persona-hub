@@ -2,7 +2,7 @@
   "name": "persona-hub-cron",
   "private": true,
   "version": "0.1.0",
-  "description": "Cloudflare cron Worker: starts the Fly worker for working hours and the nightly housekeeping, checks its health and data age, and alerts to a webhook.",
+  "description": "Cloudflare cron Worker: starts the Fly worker for working hours and the nightly housekeeping, checks its health (with the worker's data-age warnings), and alerts to a webhook.",
   "license": "UNLICENSED",
   "type": "module",
   "scripts": {

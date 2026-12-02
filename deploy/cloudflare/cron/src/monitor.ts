@@ -42,6 +42,8 @@ export function taskFor(cron: string, at: Date, start: string, stop: string): Ta
 export interface MachineCheck {
   name: string;
   status: string; // passing | warning | critical
+  /** Fly's "output of the most recent check run"; read for the worker's /healthz body only. */
+  output?: string;
 }
 
 export interface Machine {
@@ -64,62 +66,93 @@ export function pickMachine(machines: Machine[], wantedId?: string): { machine?:
 
 export const STOPPED_STATES = new Set(["stopped", "suspended", "created"]);
 
-/** Problems with a started machine's checks (names and status only, never their output). */
-export function checkProblems(machine: Machine): string[] {
-  return (machine.checks ?? [])
-    .filter((c) => c.status !== "passing")
-    .map((c) => `health check "${c.name}" is ${c.status}`);
-}
+/** The Fly check of the worker's /healthz (deploy/fly/fly.toml, `[checks.healthz]`). */
+export const HEALTH_CHECK = "healthz";
 
 /**
- * What the proposed database function `api.monitor_status()` returns (see
- * docs/runbooks/alerts.md). Ages and counts only, never lead data.
+ * Problems with a started machine's checks: each check that is not passing (name and status),
+ * then the warnings the worker's /healthz body carries, when Fly's check output holds that body.
+ * The output itself never goes into an alert: only known condition names and numbers from it.
  */
-export interface Freshness {
-  server_time: string;
-  facts_last_ok_at: string | null;
-  last_failed_run: { lane: string; finished_at: string } | null;
-  queue_oldest_waiting_at: string | null;
-  model_paused: boolean;
-  model_health_ok_at: string | null;
-}
-
-export interface Thresholds {
-  factsMaxAgeMin: number; // 0 = off
-  queueMaxWaitMin: number;
-  modelHealthMaxAgeMin: number;
-}
-
-function minutesSince(iso: string | null, now: Date): number | null {
-  if (!iso) return null;
-  const t = Date.parse(iso);
-  return Number.isNaN(t) ? null : Math.floor((now.getTime() - t) / 60000);
-}
-
-/** Data-age problems by the design's thresholds. */
-export function freshnessProblems(f: Freshness, now: Date, th: Thresholds): string[] {
-  const out: string[] = [];
-  if (th.factsMaxAgeMin > 0) {
-    const age = minutesSince(f.facts_last_ok_at, now);
-    if (age === null) out.push("no facts sync has ever succeeded");
-    else if (age > th.factsMaxAgeMin) out.push(`no successful facts sync for ${age} minutes`);
-  }
-  if (f.last_failed_run) {
-    const age = minutesSince(f.last_failed_run.finished_at, now);
-    if (age !== null && age <= 65) out.push(`a ${f.last_failed_run.lane} run failed ${age} minutes ago`);
-  }
-  const wait = minutesSince(f.queue_oldest_waiting_at, now);
-  if (wait !== null && wait > th.queueMaxWaitMin && !f.model_paused) {
-    out.push(`a call has waited ${wait} minutes for analysis while the model is not paused`);
-  }
-  const health = minutesSince(f.model_health_ok_at, now);
-  if (!f.model_paused && (health === null || health > th.modelHealthMaxAgeMin)) {
-    out.push(health === null ? "the model health check has never passed" : `the model health check last passed ${health} minutes ago`);
-  }
+export function checkProblems(machine: Machine): string[] {
+  const checks = machine.checks ?? [];
+  const out = checks.filter((c) => c.status !== "passing").map((c) => `health check "${c.name}" is ${c.status}`);
+  const health = checks.find((c) => c.name === HEALTH_CHECK);
+  if (health?.output) out.push(...healthWarnings(health.output));
   return out;
 }
 
-export function numberVar(raw: string | undefined, fallback: number): number {
-  const n = Number(raw ?? "");
-  return raw !== undefined && raw.trim() !== "" && Number.isFinite(n) && n >= 0 ? n : fallback;
+/**
+ * The worker's /healthz body (worker/src/hub_worker/health.py): 200 with `warnings` for the
+ * conditions the design alerts on, 503 only for a stale loop. Ages in seconds, counts, names.
+ */
+export interface HealthBody {
+  status?: string;
+  warnings?: unknown;
+  info?: unknown;
+  facts_age_s?: unknown;
+  waiting_jobs?: unknown;
+  oldest_wait_s?: unknown;
+  model_paused_until?: unknown;
+  model_health?: unknown;
+  monitor_age_s?: unknown;
+}
+
+/** The JSON object inside a check's output, or null when there is none (Fly may not pass the
+ * response body on, or may cut it short; then nothing is read from it). */
+export function healthBody(output: string): HealthBody | null {
+  const from = output.indexOf("{");
+  const to = output.lastIndexOf("}");
+  if (from < 0 || to <= from) return null;
+  const text = output.slice(from, to + 1);
+  for (const candidate of [text, text.replace(/\\"/g, '"')]) {
+    try {
+      const v = JSON.parse(candidate) as unknown;
+      if (v && typeof v === "object" && !Array.isArray(v)) return v as HealthBody;
+    } catch {
+      // try the next form
+    }
+  }
+  return null;
+}
+
+function minutes(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v / 60) : null;
+}
+
+const CODE = /^[a-z][a-z0-9_]{0,39}$/;
+const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+
+/** Alert lines for the warnings in a /healthz body (unknown names are counted, not echoed). */
+export function healthWarnings(output: string): string[] {
+  const body = healthBody(output);
+  if (!body || !Array.isArray(body.warnings)) return [];
+  const warnings = body.warnings.filter((w): w is string => typeof w === "string");
+  const info = Array.isArray(body.info) ? body.info : [];
+  const out: string[] = [];
+  let unknown = 0;
+  for (const w of warnings) {
+    if (w === "facts_stale") {
+      const m = minutes(body.facts_age_s);
+      out.push(m === null ? "no successful facts sync yet in working hours" : `no successful facts sync for ${m} minutes`);
+    } else if (w === "queue_waiting") {
+      const m = minutes(body.oldest_wait_s);
+      const n = typeof body.waiting_jobs === "number" ? ` (${body.waiting_jobs} waiting)` : "";
+      out.push(`a call has waited ${m ?? "over 30"} minutes for analysis while the model is not paused${n}`);
+    } else if (w === "model_health_failing") {
+      const s = typeof body.model_health === "string" && CODE.test(body.model_health) ? `: ${body.model_health}` : "";
+      out.push(`the model health check is failing${s}`);
+    } else if (w === "monitor_stale") {
+      const m = minutes(body.monitor_age_s);
+      out.push(m === null ? "the worker has not read its own status yet" : `the worker could not read its status for ${m} minutes (the database?)`);
+    } else {
+      unknown += 1;
+    }
+  }
+  if (unknown) out.push(`the worker reports ${unknown} other warning(s); see the Ops page`);
+  if (out.length && info.includes("model_paused")) {
+    const until = typeof body.model_paused_until === "string" && ISO.test(body.model_paused_until) ? ` until ${body.model_paused_until}` : "";
+    out.push(`(information) the model is paused${until}`);
+  }
+  return out;
 }

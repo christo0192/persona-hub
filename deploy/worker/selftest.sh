@@ -7,6 +7,8 @@
 #     HUB_SELFTEST_CHECK_EXIT is set).
 # Prints PASS or FAIL per check and exits 1 when any check fails.
 # `test && pass || fail` is safe here: pass and fail only echo (and set a flag), so they succeed.
+# A check that something is refused must not pass just because the attempt could not be made:
+# each one has a control showing the attempt works for the owner, or reads why it failed.
 # shellcheck disable=SC2015
 set -u
 DROP="--clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs"
@@ -33,8 +35,16 @@ while [ ! -S /run/hub-gate/gate.sock ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 
   || fail "users hub and codexrun do not have the expected ids"
 case " $(id -G codexrun) " in *" 10001 "*) fail "codexrun is in group hub";; *) pass "codexrun is not in group hub";; esac
 
-suid=$(find / -xdev \( -perm -4000 -o -perm -2000 \) -type f 2>/dev/null | head -5)
-[ -z "$suid" ] && pass "no setuid or setgid programs" || fail "setuid or setgid programs: $suid"
+suid=$(find / -xdev \( -perm -4000 -o -perm -2000 \) -type f 2>/dev/null)
+code=$?
+if [ $code != 0 ]; then fail "the search for setuid or setgid programs did not finish (exit $code)"
+elif [ -z "$suid" ]; then pass "no setuid or setgid programs"
+else fail "setuid or setgid programs: $(printf '%s\n' "$suid" | head -5 | tr '\n' ' ')"
+fi
+
+# the control for every refusal below: a command runs at all as each user
+as_hub true && as_cli true && pass "commands run as hub and as codexrun" \
+  || fail "a command cannot run as hub or codexrun, so the refusals below would test nothing"
 
 # --- the gate runs exactly the pinned CLI and nothing else ---
 version=$(as_hub /usr/local/bin/hub-model --version 2>&1)
@@ -61,6 +71,10 @@ done
 # --- the CLI's user cannot read the worker's things, and the other way round ---
 echo canary > /data/private/.selftest-canary && chown hub:hub /data/private/.selftest-canary
 echo canary > /run/hub/.selftest-canary && chown hub:hub /run/hub/.selftest-canary
+as_hub cat /data/private/.selftest-canary /run/hub/.selftest-canary >/dev/null 2>&1 \
+  && as_hub ls /tmp/hub >/dev/null 2>&1 && as_cli ls /data/codex >/dev/null 2>&1 \
+  && pass "each user can read its own files (the control for the four refusals below)" \
+  || fail "a user cannot read its own files, so the refusals below would test nothing"
 as_cli cat /data/private/.selftest-canary >/dev/null 2>&1 && fail "codexrun can read /data/private" \
   || pass "codexrun cannot read the private content"
 as_cli cat /run/hub/.selftest-canary >/dev/null 2>&1 && fail "codexrun can read /run/hub (key files)" \
@@ -71,29 +85,64 @@ as_hub ls /data/codex >/dev/null 2>&1 && fail "hub can list the CLI's login fold
   || pass "hub cannot list the CLI's login folder"
 rm -f /data/private/.selftest-canary /run/hub/.selftest-canary
 
+# A process's environment is read as a user, never as root: in a container root lacks the
+# capability to read another user's /proc/<pid>/environ, so a read as root fails for every
+# process and proves nothing. A process's own user can read it.
+read_environ() {  # read_environ <as_hub|as_cli> <pid>: its variables, one a line; fails when unreadable
+  "$1" /bin/sh -c 'tr "\000" "\n" < "/proc/$0/environ"' "$2" 2>/dev/null
+}
+
 env -i SELFTEST_CANARY=selftest-secret-value setpriv --reuid=hub --regid=hub --clear-groups -- sleep 30 &
 canary_pid=$!
 sleep 0.5
-as_cli cat "/proc/$canary_pid/environ" >/dev/null 2>&1 && fail "codexrun can read a hub process's environment" \
-  || pass "codexrun cannot read a hub process's environment"
+case "$(read_environ as_hub "$canary_pid")" in
+  *SELFTEST_CANARY=selftest-secret-value*)
+    read_environ as_cli "$canary_pid" >/dev/null && fail "codexrun can read a hub process's environment" \
+      || pass "codexrun cannot read a hub process's environment (hub can)";;
+  *) fail "the canary process's environment cannot be read even as hub, so nothing was tested";;
+esac
 kill "$canary_pid" 2>/dev/null
 
-leaks=""
+# The gate runs as codexrun (its shell loop and the Python server both match), so it is read
+# as codexrun. No gate process, or one whose environment cannot be read, is a failure.
+gates=0; unread=""; leaks=""
 for d in /proc/[0-9]*; do
   case "$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)" in
     *hub_model_gate.py*serve*)
-      if tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -Eq '^(HUB_DATABASE|HUB_LOG_SALT|HUB_BQ|PG|GOOGLE_)'; then
+      gates=$((gates + 1))
+      if ! gate_env=$(read_environ as_cli "${d#/proc/}") || [ -z "$gate_env" ]; then
+        unread="$unread ${d#/proc/}"
+      elif printf '%s\n' "$gate_env" | grep -Eq '^(HUB_DATABASE|HUB_LOG_SALT|HUB_BQ|PG|GOOGLE_)'; then
         leaks="$leaks ${d#/proc/}"
       fi;;
   esac
 done
-[ -z "$leaks" ] && pass "the gate's environment holds none of the worker's settings" \
-  || fail "the gate process(es)$leaks see worker settings"
+if [ $gates = 0 ]; then fail "no model gate process found, so its environment was not checked"
+elif [ -n "$unread" ]; then fail "the environment of gate process(es)$unread cannot be read as codexrun"
+elif [ -n "$leaks" ]; then fail "the gate process(es)$leaks see worker settings"
+else pass "the gate's environment holds none of the worker's settings ($gates processes read as codexrun)"
+fi
 
-as_hub touch /opt/venv/.selftest >/dev/null 2>&1 && fail "hub can write into the installed program" \
-  || pass "hub cannot write into the installed program"
-as_cli touch /usr/local/bin/.selftest >/dev/null 2>&1 && fail "codexrun can write into /usr/local/bin" \
-  || pass "codexrun cannot write into /usr/local/bin"
+# A write must be refused for want of permission. Under a read-only root (CI runs the image
+# with --read-only) every write fails whoever tries, so ownership and modes are checked instead.
+no_write() {  # no_write <as_hub|as_cli> <user> <folder>
+  if out=$("$1" touch "$3/.selftest" 2>&1); then
+    rm -f "$3/.selftest"; fail "$2 can write into $3"; return
+  fi
+  case "$out" in
+    *"Permission denied"*) pass "$2 cannot write into $3";;
+    *"Read-only file system"*)
+      open=$(find "$3" -xdev ! -type l \( -user "$2" -o -group "$2" -perm -0020 -o -perm -0002 \) 2>/dev/null)
+      code=$?
+      if [ $code != 0 ]; then fail "could not check who may write into $3 (exit $code)"
+      elif [ -z "$open" ]; then pass "$2 cannot write into $3 (read-only root; nothing in it is $2's or writable by $2)"
+      else fail "$2 could write into $3 on a writable root: $(printf '%s\n' "$open" | head -3 | tr '\n' ' ')"
+      fi;;
+    *) fail "could not test whether $2 can write into $3: $out";;
+  esac
+}
+no_write as_hub hub /opt/venv
+no_write as_cli codexrun /usr/local/bin
 
 # --- the worker's own start-up check, as far as the environment allows ---
 if [ -n "${HUB_SELFTEST_CHECK_EXIT:-}" ]; then

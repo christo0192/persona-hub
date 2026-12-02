@@ -146,6 +146,7 @@ What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
 | facts sync | on the hour, and at once on start when the last good run is over 60 minutes old | people, leads, calls and activity from the facts source on BigQuery (below); then re-checks transcripts waiting for their lead. Without `sources.json` in the private directory the loop says "not configured" once and stays idle |
 | model health | every 15 minutes | a real job that succeeded in the last 15 minutes counts; otherwise one tiny probe when the queue is idle. Recorded in `sync_state` (`analysis` / `codex_health`) |
 | lease reclaimer | every minute, also outside working hours | jobs whose lease ran out go back to the queue (failed after 3 attempts); stops the process if its single-instance lock was lost |
+| monitor | every minute, also outside working hours | reads what `/healthz` reports as warnings: the age of the last good facts run, the oldest waiting job, the model's pause and health record (counts and times only) |
 
 Rules the job runner keeps: two slots never hold the same lead; the lease is extended every 60
 seconds while the model runs; a usage limit or login problem pauses all claiming for 30 minutes
@@ -181,10 +182,16 @@ in that file (table, key, lead key, time columns, kind), none by default, so add
 configuration plus a test.
 
 Every query is one read-only `SELECT` with its values as parameters, is dry-run first, carries
-`maximum_bytes_billed` (`HUB_BQ_FACTS_MAX_BYTES`, 5 GB by default) and is refused when the
-process would pass its total (`HUB_BQ_TOTAL_MAX_BYTES`, 20 GB by default; the source then runs
-nothing more until the process restarts). The bytes of each query go to the run's `sync_run`
-row under `bq`. BigQuery 5xx, rate-limit and network errors are retried with the facts retry
+`maximum_bytes_billed` (`HUB_BQ_FACTS_MAX_BYTES`, 5 GB by default) and is refused when it
+would pass the total allowance. The long-running worker has an allowance per calendar day in
+IST (`HUB_BQ_DAY_MAX_BYTES`, 110 GB by default): the count starts again at midnight IST, and a
+refusal says it is the day's cap and when it resets. The default is sized for the designed
+schedule: at most 15 facts runs a day (on the hour from 08:00 to 21:00, 14 runs, plus one
+catch-up run at start) of about 2.5 GB each is about 37.5 GB; 110 GB is about three times that,
+room for retries and a restart. One-shot commands (`hub_worker.checks`, `--backfill-facts`)
+keep a total per process (`HUB_BQ_TOTAL_MAX_BYTES`, 20 GB by default). The bytes of each query
+go to the run's `sync_run` row under `bq`, with the bytes the day has used so far
+(`day_used_bytes`, `day_cap_bytes`). BigQuery 5xx, rate-limit and network errors are retried with the facts retry
 times; a query error (a renamed column, a refused query) fails the run at once. One run scans
 the leads view once: the ids it returns restrict the calls and activity queries.
 
@@ -302,7 +309,8 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_BQ_LOCATION` | `US` | BigQuery location |
 | `HUB_BQ_MAX_BYTES_BILLED` | 1000000000 | byte cap of every transcript query (dry-run first) |
 | `HUB_BQ_FACTS_MAX_BYTES` | 5000000000 | byte cap of every facts and check query (dry-run first; at most 5 GB) |
-| `HUB_BQ_TOTAL_MAX_BYTES` | 20000000000 | bytes the facts source (or one checks run) may use in one process; past it no query runs |
+| `HUB_BQ_DAY_MAX_BYTES` | 110000000000 | bytes the long-running worker's facts source may use in one calendar day (IST); past it no facts query runs until midnight IST |
+| `HUB_BQ_TOTAL_MAX_BYTES` | 20000000000 | bytes one data checks run or one facts backfill may use in its process; past it no query runs |
 | `HUB_FACTS_WORKING_MONTHS` | 6 | working set: leads whose latest cycle started, or that were dialled or sold, in this many months; also the first calls read |
 | `HUB_FACTS_ACTIVITY_BACKFILL_D` | 90 | days of CRM activity read when there is no watermark (and by the backfill) |
 | `HUB_CODEX_BIN` | `codex` (`codex.cmd` on Windows) | the model command |
@@ -338,24 +346,21 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_FACTS_SHRINK_RATIO` / `HUB_FACTS_SHRINK_MIN_ROWS` | 0.8 / 20 | refuse a source that shrank suddenly |
 | `HUB_WORK_START` / `HUB_WORK_STOP` | `08:00` / `22:00` | working hours (IST) of the loops |
 | `HUB_DRAIN_TIMEOUT_S` | 75 | how long a stop waits for in-flight work |
-| `HUB_HEARTBEAT_STALE_S` | 120 | `/healthz` fails when a loop is quiet this long |
-| `HUB_HEALTH_HOST` / `HUB_HEALTH_PORT` | `127.0.0.1` / 8080 | where `/healthz` listens |
+| `HUB_HEARTBEAT_STALE_S` | 120 | `/healthz` fails (503) when a loop is quiet this long; nothing else makes it fail |
+| `HUB_HEALTH_FACTS_MAX_AGE_S` | 7200 | `/healthz` warns (200, `facts_stale`) when no facts run succeeded this long in working hours |
+| `HUB_HEALTH_QUEUE_MAX_WAIT_S` | 1800 | `/healthz` warns (200, `queue_waiting`) when a job waited this long while the model is not paused |
+| `HUB_HEALTH_HOST` / `HUB_HEALTH_PORT` | `127.0.0.1` / 8080 | where `/healthz` listens (the image sets `0.0.0.0`) |
 | `HUB_PROMISE_DEFAULT_WORKDAYS` / `HUB_GOING_QUIET_DAYS` | 2 / 3 | read and checked; the to-do rules currently run in the database functions |
 
-### Operator steps (once per Supabase project)
+### Operator steps
 
-1. Apply the migrations, then set the worker role's password with direct database access:
-   `alter role hub_worker password '<secret>';` (the migration creates it without one).
-2. Give the worker its two connection strings, both as `hub_worker`: `HUB_DATABASE_URL`, the
-   pooled transaction-mode string, and `HUB_DATABASE_SESSION_URL`, the direct session-mode
-   string (the single-instance lock needs a real session).
-3. On the host, set `HUB_HEALTH_HOST=0.0.0.0` so the platform's health check can reach
-   `/healthz` (the default `127.0.0.1` is only reachable from inside the machine).
-4. Put the private files in `HUB_PRIVATE_DIR`, install the `bigquery` and `ner` extras and the
-   name model, log the model CLI in, then run `python -m hub_worker --check`.
-   With `sources.json` in place, run the data checks (`python -m hub_worker.checks all
-   --dry-run`, then the checks) and the facts backfill before the first scheduled run.
-5. Schedule `python -m hub_worker --housekeeping` nightly, after the working hours.
+The deploy kit does the setup: follow `docs/runbooks/first-deployment.md`. Its database part
+runs `tools/deploy/provision.py`, which among other things sets the worker role's password; the
+worker's two connection strings (pooled and session) go into its Fly secrets. The image sets
+`HUB_HEALTH_HOST=0.0.0.0` so Fly's health check reaches `/healthz` on the private network, and
+the Cloudflare cron starts the machine for the working day and again at night, when it runs
+the nightly `--housekeeping` and stops. The data checks and the facts backfill run once, before
+the first scheduled run, as that runbook's worker part says.
 
 ## Synthetic seed (dev environment)
 
@@ -470,16 +475,16 @@ Must happen before production:
   on another version), and the selftest checks that the pinned version still lists every flag
   `model_runner.py` uses. Still to do: read the pinned version's documentation for what
   `-s read-only` and the approval defaults allow in `exec` mode, and run the quality sample on it.
-- The database's data-age alerts need one reviewed addition (`api.monitor_status()`, proposed in
-  `docs/runbooks/alerts.md`); until then the cron alerts on the worker's machine and health only.
+- The data-age alerts come from the worker's `/healthz` warnings, read by the cron from Fly's
+  check output; confirm after the first deployment that Fly's output carries the `/healthz` body
+  (`docs/runbooks/alerts.md`, "Data age"). If it does not, the cron alerts on the machine and a
+  failing health check only.
 
 Not built yet:
 
-- The real facts source (BigQuery queries for people, leads, calls and activity); the facts
-  loop reports "not configured" until it exists. The transcript source on BigQuery exists but
-  has not been run against the real table.
-- Admin functions for program facts, playbook snippets and the Ops page (`api.admin_*`),
-  and a read of `access_log` for the Admin page.
+- The real facts source and the importer for the earlier analysis are built but have not been
+  run against the hosted database; the transcript source has not been run against the real
+  table. No CRM activity source is configured yet.
 - Export (`access_log` accepts the action `export`; there is no export function).
 - Nightly statistics (`persona_stat`, `approach_stat`) and exports; the housekeeping steps
   exist as placeholders.

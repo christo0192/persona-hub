@@ -1,7 +1,8 @@
 /**
  * Pure rules of the lead page, kept out of the components so they are unit tested:
  * which form the lead overview opens with (story, situation, call timeline), promise wording
- * and due dates, who may mark a promise, and the words for codes the lead page shows.
+ * and due dates, who may mark a promise, the persona's placement anchor, and the words for
+ * codes the lead page shows.
  */
 import type {
   ActivityRow,
@@ -15,6 +16,7 @@ import type {
   Me,
   ObjectionExchange,
   OpenLead,
+  Placement,
 } from "../../api/types";
 import { daysBetween, istDate, shortDay, shortDayOf } from "../../lib/format";
 import type { Tone } from "../../lib/labels";
@@ -204,4 +206,39 @@ export function itemWhere(item: Pick<LeadItem, "call_id" | "call_started_at" | "
   if (item.call_started_at) parts.push(shortDayOf(item.call_started_at));
   if (item.minute != null) parts.push(`minute ${item.minute}`);
   return parts.join(", ");
+}
+
+// ---------------------------------------------------------------------------
+// The persona's placement anchor (worker persona.py, analysis_import/mapping.py)
+// ---------------------------------------------------------------------------
+
+export interface Anchor {
+  /** a taxonomy code; the page shows its label */
+  category: string;
+  kind: string | null;
+  callId: string | null;
+}
+
+function trimmed(v: unknown): string | null {
+  return typeof v === "string" && v.trim() ? v.trim() : null;
+}
+
+/** The placement's anchor: the object `{kind, category, call_id}` the worker and the importer
+ * write, or a category code as plain text (older rows). Null when there is none. */
+export function placementAnchor(placement: Placement | null | undefined): Anchor | null {
+  const a: unknown = placement?.anchor;
+  if (typeof a === "string") return trimmed(a) ? { category: a.trim(), kind: null, callId: null } : null;
+  if (!a || typeof a !== "object" || Array.isArray(a)) return null;
+  const o = a as Record<string, unknown>;
+  const category = trimmed(o.category);
+  return category ? { category, kind: trimmed(o.kind), callId: trimmed(o.call_id) } : null;
+}
+
+/** Which call the anchor came from: "From call 3, 28 Nov" for a call on the page, "From an
+ * earlier call" for one older than the calls listed, null when the anchor names no call. */
+export function anchorCallWords(callId: string | null, calls: LeadCall[]): string | null {
+  if (!callId) return null;
+  const c = calls.find((x) => x.call_id === callId);
+  if (!c) return "From an earlier call";
+  return `${c.call_no != null ? `From call ${c.call_no}` : "From a call"}, ${shortDayOf(c.started_at)}`;
 }

@@ -103,7 +103,8 @@ Parts that are already done are marked; check them, do not redo them.
 8. Restart: `fly machine restart <machine id> --app <FLY_APP>` (the machine id is in `fly status`).
 9. Check, in `fly ssh console --app <FLY_APP>`: `/usr/local/lib/hub-model/selftest.sh`
    (every line PASS), then `exit`. `fly checks list --app <FLY_APP>` shows `healthz` passing
-   during working hours. `fly ips list --app <FLY_APP>` must be empty (no public address); if
+   during working hours; note whether its output shows the JSON body of `/healthz` (the cron's
+   data-age alerts need it: [alerts.md](alerts.md), "Data age"). `fly ips list --app <FLY_APP>` must be empty (no public address); if
    it lists any, release them with `fly ips release <address> --app <FLY_APP>`.
 
 ## Part 5. The web app (Cloudflare Pages)

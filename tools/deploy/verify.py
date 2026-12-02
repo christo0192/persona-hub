@@ -16,8 +16,8 @@ HTTP checks (SUPABASE_URL, SUPABASE_ANON_KEY; skipped with --skip-http):
 
 Prints one PASS or FAIL line per check (names of functions and tables only, never data or
 secrets) and exits 1 when any check fails. `--allow-anon-function` names one function that may
-be executable by `anon` (for a reviewed exception such as a token-gated monitor function);
-there is none today.
+be executable by `anon` (for a reviewed exception); there is none, and the data-age alerts
+deliberately need none (they come from the worker's /healthz, docs/runbooks/alerts.md).
 """
 
 from __future__ import annotations

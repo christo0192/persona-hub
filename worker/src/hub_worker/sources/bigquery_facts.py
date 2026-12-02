@@ -152,6 +152,9 @@ FROM `{cfg.people}` p
 """
 
 
+# `started_at` is the call master's call-time column as given. Whether that column is the start of
+# the call or its end (or log) time is an open question for the owner: check V1 measures the
+# transcript delay against both readings. Nothing here changes until that is decided.
 _CALL_COLUMNS = """CAST(cm.call_id AS STRING) AS call_id, CAST(cm.lead_email AS STRING) AS lead_id,
        TIMESTAMP(cm.activity_date_time, @zone) AS started_at, cm.call_duration AS duration_ms,
        COALESCE(cm.is_connected, 0) > 0 AS connected,
@@ -426,8 +429,9 @@ class BigQueryFactsSource:
         return datetime(d.year, d.month, d.day, tzinfo=UTC)
 
     def query_stats(self) -> dict[str, Any]:
-        """Bytes and queries since the last call, for `sync_run` (and forgets them)."""
-        return stats_summary(self.runner.take_stats())
+        """Bytes and queries since the last call, for `sync_run` (and forgets them), with the
+        bytes the runner's allowance (the day's, in the long-running worker) has used so far."""
+        return stats_summary(self.runner.take_stats(), self.runner)
 
     def take_query_stats(self) -> list[QueryStat]:
         return self.runner.take_stats()

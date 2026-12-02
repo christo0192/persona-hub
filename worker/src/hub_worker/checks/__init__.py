@@ -185,56 +185,138 @@ def _tx_cte(t: str) -> str:
 )"""
 
 
+# The call-time column of the call master: whether it is the start of the call or its end (or the
+# time the call was logged) is not settled. The first measurement put the first transcript
+# processing time about 9 minutes before "call time plus duration" for most calls, which fits an
+# end or log time. So V1 measures the delay against both readings, side by side:
+#   as_given       processing time minus the call time as given (right if it is the end time)
+#   plus_duration  processing time minus (call time + duration) (right if it is the start time)
+# A reading is consistent when few or none of its delays are negative (a transcript cannot be
+# processed before the call ended).
+V1_READINGS = ("as_given", "plus_duration")
+V1_CONSISTENT_MAX_NEGATIVE_SHARE = 0.02
+
+
 def build_v1(ctx: CheckContext) -> list[Query]:
     t = ctx.transcripts()
     sql = f"""WITH {_v_calls_cte(ctx.cfg)},
 {_tx_cte(t)},
 j AS (
   SELECT c.*, tx.first_processed, tx.last_processed, tx.rows_per_call,
+         TIMESTAMP_DIFF(tx.first_processed, TIMESTAMP(c.started_local, @zone), MINUTE) AS lag_as_given_min,
          TIMESTAMP_DIFF(tx.first_processed,
            TIMESTAMP_ADD(TIMESTAMP(c.started_local, @zone), INTERVAL DIV(c.duration_ms, 1000) SECOND),
-           MINUTE) AS lag_min
+           MINUTE) AS lag_plus_duration_min,
+         IFNULL(EXTRACT(HOUR FROM c.started_local), -1) AS hour_local
   FROM calls c LEFT JOIN tx USING (call_id)
 )
-SELECT EXTRACT(HOUR FROM started_local) AS call_hour_local,
+SELECT hour_local AS call_hour_local,
        COUNT(*) AS calls_over_5_min,
        COUNTIF(first_processed IS NOT NULL) AS with_transcript,
-       APPROX_QUANTILES(lag_min, 20) AS lag_minutes_in_5pct_steps,
-       COUNTIF(lag_min < 0) AS negative_lag,
+       COUNTIF(lag_as_given_min IS NOT NULL) AS measured_as_given,
+       APPROX_QUANTILES(lag_as_given_min, 20) AS lag_as_given_min_5pct_steps,
+       COUNTIF(lag_as_given_min < 0) AS negative_as_given,
+       COUNTIF(lag_plus_duration_min IS NOT NULL) AS measured_plus_duration,
+       APPROX_QUANTILES(lag_plus_duration_min, 20) AS lag_plus_duration_min_5pct_steps,
+       COUNTIF(lag_plus_duration_min < 0) AS negative_plus_duration,
        COUNTIF(rows_per_call > 1) AS calls_with_several_rows,
        COUNTIF(TIMESTAMP_DIFF(last_processed, first_processed, MINUTE) > 60) AS rewritten_after_1h
 FROM j
-GROUP BY call_hour_local
+GROUP BY ROLLUP (hour_local)
 ORDER BY call_hour_local
 """
     return [("v1_lag", sql, [ctx.zone, _int("days", 7), _int("min_ms", 300_000)])]
 
 
-_V1_KEYS = ("call_hour_local", "calls_over_5_min", "with_transcript", "lag_minutes_in_5pct_steps",
-            "negative_lag", "calls_with_several_rows", "rewritten_after_1h")  # fmt: skip
+_V1_KEYS = ("call_hour_local", "calls_over_5_min", "with_transcript",
+            "measured_as_given", "lag_as_given_min_5pct_steps", "negative_as_given",
+            "measured_plus_duration", "lag_plus_duration_min_5pct_steps", "negative_plus_duration",
+            "calls_with_several_rows", "rewritten_after_1h")  # fmt: skip
+_V1_MEANING = {
+    "as_given": "first processing time minus the call time as given (right if the column is the end "
+    "or log time of the call)",
+    "plus_duration": "first processing time minus (call time + duration) (right if the column is the "
+    "start of the call)",
+}
+
+
+def _median(steps: Any) -> Any:
+    return steps[len(steps) // 2] if isinstance(steps, list) and steps else None
+
+
+def _v1_reading(name: str, overall: dict[str, Any] | None, hours: list[dict[str, Any]]) -> dict[str, Any]:
+    """One reading's delays: from the ROLLUP total row; without one, counts summed over the hours
+    (percentiles cannot be summed)."""
+    if overall is not None:
+        measured, negative = overall[f"measured_{name}"], overall[f"negative_{name}"]
+        steps = overall[f"lag_{name}_min_5pct_steps"]
+    else:
+        measured = sum(h[f"measured_{name}"] or 0 for h in hours)
+        negative = sum(h[f"negative_{name}"] or 0 for h in hours)
+        steps = None
+    return {
+        "meaning": _V1_MEANING[name],
+        "measured": measured or 0,
+        "minutes_5pct_steps": steps,
+        "median_min": _median(steps),
+        "negative": negative or 0,
+        "share_negative": _share(negative or 0, measured),
+    }
+
+
+def v1_verdict(readings: dict[str, dict[str, Any]]) -> str:
+    """`as_given`, `plus_duration`, `both`, `neither` or `unknown` (nothing measured)."""
+    ok = [n for n in V1_READINGS if readings[n]["share_negative"] is not None
+          and readings[n]["share_negative"] <= V1_CONSISTENT_MAX_NEGATIVE_SHARE]  # fmt: skip
+    if all(readings[n]["share_negative"] is None for n in V1_READINGS):
+        return "unknown"
+    if len(ok) == 2:
+        return "both"
+    return ok[0] if ok else "neither"
 
 
 def reduce_v1(ctx: CheckContext, res: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     rows = _rows(res["v1_lag"], _V1_KEYS)
-    total = sum(r["calls_over_5_min"] or 0 for r in rows)
-    with_tx = sum(r["with_transcript"] or 0 for r in rows)
+    overall = next((r for r in rows if r["call_hour_local"] is None), None)  # the ROLLUP total
+    hours = [r for r in rows if r["call_hour_local"] is not None]
+    total = overall["calls_over_5_min"] if overall else sum(r["calls_over_5_min"] or 0 for r in hours)
+    with_tx = overall["with_transcript"] if overall else sum(r["with_transcript"] or 0 for r in hours)
+    readings = {n: _v1_reading(n, overall, hours) for n in V1_READINGS}
+    verdict = v1_verdict(readings)
     return {
         "days": 7,
-        "by_hour": rows,
-        "calls_over_5_min": total,
-        "with_transcript": with_tx,
+        "by_hour": hours,
+        "calls_over_5_min": total or 0,
+        "with_transcript": with_tx or 0,
         "coverage": _share(with_tx, total),
-        "negative_lag": sum(r["negative_lag"] or 0 for r in rows),
-        "note": "lag = first processing_timestamp minus call end; V1b (first seen by the poller) is "
-        "measured by running the poller, not by a query",
+        "readings": readings,
+        "consistent_reading": verdict,
+        "consistent_max_negative_share": V1_CONSISTENT_MAX_NEGATIVE_SHARE,
+        "note": "call_hour_local is the hour of the call time as given; V1b (first seen by the poller) "
+        "is measured by running the poller, not by a query",
     }
 
 
+_V1_VERDICT_TEXT = {
+    "as_given": "consistent: the call time as given (it reads as the end or log time of the call)",
+    "plus_duration": "consistent: call time plus duration (the call time reads as the start)",
+    "both": "consistent: both readings (few negatives either way)",
+    "neither": "consistent: neither reading (both have many negative delays)",
+    "unknown": "consistent: not known (no delays measured)",
+}
+
+
 def summary_v1(r: dict[str, Any]) -> str:
-    medians = [h["lag_minutes_in_5pct_steps"][10] for h in r["by_hour"] if h.get("lag_minutes_in_5pct_steps")]
-    med = sorted(medians)[len(medians) // 2] if medians else None
-    return (f"{r['calls_over_5_min']} calls over 5 min in 7 days, {_pct(r['coverage'])} with a transcript; "
-            f"median of hourly median lags {med} min; negative lags {r['negative_lag']}")  # fmt: skip
+    parts = []
+    for n, label in (("as_given", "vs call time as given"), ("plus_duration", "vs call time plus duration")):
+        x = r["readings"][n]
+        parts.append(f"{label}: median {x['median_min']} min, {x['negative']} negative "
+                     f"({_pct(x['share_negative'])})")  # fmt: skip
+    return (
+        f"{r['calls_over_5_min']} calls over 5 min in 7 days, {_pct(r['coverage'])} with a transcript; "
+        + "; ".join(parts)
+        + f"; {_V1_VERDICT_TEXT[r['consistent_reading']]}"
+    )
 
 
 def build_v2(ctx: CheckContext) -> list[Query]:
@@ -351,7 +433,7 @@ SELECT
 """
     master_sql = f"""WITH india AS ({_india(ctx.cfg)}),
 cm AS (
-  SELECT cm.call_id, MAX(cm.activity_date_time) AS started_local
+  SELECT cm.call_id, MAX(cm.activity_date_time) AS started_local, MAX(cm.call_duration) AS duration_ms
   FROM `{ctx.cfg.calls}` cm
   JOIN india ON india.lead_id = CAST(cm.lead_email AS STRING)
   WHERE cm.activity_date >= DATE_SUB(CURRENT_DATE(@zone), INTERVAL @days DAY)
@@ -367,7 +449,10 @@ SELECT COUNT(*) AS calls_with_both,
        COUNTIF(ABS(TIMESTAMP_DIFF(tx.source_call_at, TIMESTAMP(cm.started_local, @zone), MINUTE)) > 1440)
          AS source_time_more_than_1_day_off,
        APPROX_QUANTILES(TIMESTAMP_DIFF(tx.source_call_at, TIMESTAMP(cm.started_local, @zone), MINUTE), 20)
-         AS source_minus_master_min_5pct_steps
+         AS source_minus_master_min_5pct_steps,
+       APPROX_QUANTILES(TIMESTAMP_DIFF(tx.source_call_at,
+           TIMESTAMP_SUB(TIMESTAMP(cm.started_local, @zone), INTERVAL DIV(cm.duration_ms, 1000) SECOND), MINUTE), 20)
+         AS source_minus_master_less_duration_min_5pct_steps
 FROM cm JOIN tx USING (call_id)
 """
     return [
@@ -382,13 +467,22 @@ def reduce_v4(ctx: CheckContext, res: dict[str, list[dict[str, Any]]]) -> dict[s
                                    "before_day_before", "after_day_of", "outside_48h_poll",
                                    "call_minus_processed_h_5pct_steps", "future_dated_rows"))  # fmt: skip
     b = _rows(res["v4_time_vs_master"], ("calls_with_both", "source_time_more_than_1_day_off",
-                                         "source_minus_master_min_5pct_steps"))  # fmt: skip
+                                         "source_minus_master_min_5pct_steps",
+                                         "source_minus_master_less_duration_min_5pct_steps"))  # fmt: skip
     out: dict[str, Any] = {"days": 30, **(a[0] if a else {}), **(b[0] if b else {})}
     out["share_missed_by_today_yesterday_poll"] = _share(
         (out.get("before_day_before") or 0) + (out.get("after_day_of") or 0), out.get("rows_last_7d")
     )
     out["share_outside_48h_poll"] = _share(out.get("outside_48h_poll"), out.get("rows_last_7d"))
-    out["note"] = "first seen minus processing_timestamp (V1b) needs the poller's own log"
+    # the call master's time read two ways (see V1): as given, and as the end of the call (minus
+    # its duration gives the start); the median nearer zero says which one the transcript
+    # source's own call time agrees with
+    out["source_minus_master_median_min"] = _median(out.get("source_minus_master_min_5pct_steps"))
+    out["source_minus_master_less_duration_median_min"] = _median(
+        out.get("source_minus_master_less_duration_min_5pct_steps")
+    )
+    out["note"] = ("first seen minus processing_timestamp (V1b) needs the poller's own log; "
+                   "'less_duration' reads the call master's time as the end of the call")  # fmt: skip
     return out
 
 
@@ -396,7 +490,9 @@ def summary_v4(r: dict[str, Any]) -> str:
     return (f"{r.get('calls_with_several_rows')} of {r.get('calls')} calls have several rows, "
             f"{r.get('calls_with_changed_transcript_id')} changed transcript id; "
             f"{_pct(r.get('share_outside_48h_poll'))} of last-7-day rows outside a 48 h poll; "
-            f"{r.get('source_time_more_than_1_day_off')} of {r.get('calls_with_both')} India calls off by over 1 day")  # fmt: skip
+            f"{r.get('source_time_more_than_1_day_off')} of {r.get('calls_with_both')} India calls off by over 1 day; "
+            f"source minus master median {r.get('source_minus_master_median_min')} min as given, "
+            f"{r.get('source_minus_master_less_duration_median_min')} min with the master time read as the end")  # fmt: skip
 
 
 def build_v5(ctx: CheckContext) -> list[Query]:

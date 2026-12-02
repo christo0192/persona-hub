@@ -84,11 +84,24 @@ def load_bq_connection(env: Mapping[str, str] | None = None) -> BigQueryConnecti
     return BigQueryConnection(project, creds, location)
 
 
+# The long-running worker's facts source has a per-day allowance instead of a per-process total:
+# the process runs all day, so a per-process total would stop the hourly sync after a handful of
+# runs. Sizing: the designed schedule is at most 15 facts runs a day (on the hour from 08:00 to
+# 21:00 IST, 14 runs, plus one catch-up run at start), and a facts run scans about 2.5 GB, so a
+# day's designed scan is about 15 x 2.5 = 37.5 GB. Three times that, rounded down to 110 GB,
+# leaves room for retries and a restart while still stopping a view that suddenly scans far more
+# on the same day.
+DAY_MAX_BYTES_DEFAULT = 110_000_000_000
+
+
 @dataclass(frozen=True)
 class FactsQuerySettings:
-    # design 4.7: every facts query is capped (5 GB) and a process stops at 20 GB in total
+    # design 4.7: every facts query is capped (5 GB)
     max_bytes_per_query: int = 5_000_000_000
+    # one-shot commands (the data checks, the facts backfill): the total of one process
     max_bytes_total: int = 20_000_000_000
+    # the long-running worker: the total of one calendar day (IST), see DAY_MAX_BYTES_DEFAULT
+    max_bytes_day: int = DAY_MAX_BYTES_DEFAULT
     # design 4.4 and A4: the working set is leads whose latest cycle started in the last 6 months
     # (or that were dialled or sold in that time); calls(None) reads the same window
     working_months: int = 6
@@ -101,6 +114,7 @@ def load_facts_query_settings(env: Mapping[str, str] | None = None) -> FactsQuer
     return FactsQuerySettings(
         max_bytes_per_query=_int(env, "HUB_BQ_FACTS_MAX_BYTES", 5_000_000_000, 10_000_000, 5_000_000_000),
         max_bytes_total=_int(env, "HUB_BQ_TOTAL_MAX_BYTES", 20_000_000_000, 10_000_000, 500_000_000_000),
+        max_bytes_day=_int(env, "HUB_BQ_DAY_MAX_BYTES", DAY_MAX_BYTES_DEFAULT, 10_000_000, 500_000_000_000),
         working_months=_int(env, "HUB_FACTS_WORKING_MONTHS", 6, 1, 36),
         activity_backfill_days=_int(env, "HUB_FACTS_ACTIVITY_BACKFILL_D", 90, 1, 730),
     )
