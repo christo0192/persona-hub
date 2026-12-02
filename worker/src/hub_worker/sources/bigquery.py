@@ -59,9 +59,12 @@ class BigQueryTranscriptSource:
             if self._settings.credentials_path is not None:
                 from google.oauth2 import service_account
 
+                # a query is a job, and inserting a job (even a dry run) needs the bigquery scope;
+                # the read-only scope is refused with 403. Read-only use is enforced by the key's
+                # roles and by the fixed SELECT text here.
                 credentials = service_account.Credentials.from_service_account_file(
                     str(self._settings.credentials_path),
-                    scopes=["https://www.googleapis.com/auth/bigquery.readonly"],
+                    scopes=["https://www.googleapis.com/auth/bigquery"],
                 )
             self._client = bigquery.Client(
                 project=self._settings.project, credentials=credentials, location=self._settings.location

@@ -1,0 +1,352 @@
+"""One guarded way to run a BigQuery query (design 4.7), used by the facts source and the data
+checks.
+
+Every query:
+- must be one read-only statement (`SELECT` or `WITH ... SELECT`); anything else is refused
+  before it reaches BigQuery;
+- carries its values as query parameters (`Param`); table and column names come from settings
+  and are checked before they are placed in the text (see `facts_config`);
+- is dry-run first; a dry run over the per-query cap, or one that would take the process past
+  its total cap, is refused without running;
+- runs with `maximum_bytes_billed` set to the per-query cap and in the configured location;
+- is recorded (`QueryStat`: name, dry-run bytes, bytes processed and billed) so a run can write
+  what it scanned to `sync_run`.
+
+Errors are sorted for the retry rule of design 4.7: `SourceTransientError` (BigQuery 5xx, rate
+limits, network and auth transport errors) may be retried by the caller's backoff;
+`SourceQueryError` (a 4xx such as a renamed column, or a refused query) fails the run at once.
+
+The BigQuery library is never imported here. `GoogleBigQueryClient` (imported lazily) adapts it;
+tests pass a fake with the same two methods.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any, Protocol
+
+PARAM_TYPES = ("STRING", "INT64", "FLOAT64", "BOOL", "DATE", "TIMESTAMP")
+_PARAM_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_STAT_NAME = re.compile(r"[a-z][a-z0-9_]{0,62}")
+
+# Statements and clauses that change something. A read-only query never needs any of them as a
+# keyword; column names that merely contain the letters are not matched (word boundaries).
+_WRITE_WORDS = re.compile(
+    r"\b(insert|update|delete|merge|create|drop|alter|truncate|replace|grant|revoke|export|load|call"
+    r"|declare|set|execute|begin|commit|rollback|undrop)\b",
+    re.IGNORECASE,
+)
+_COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+_STRING = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`")
+
+
+@dataclass(frozen=True)
+class Param:
+    """A query parameter. `array` makes it ARRAY<type>."""
+
+    name: str
+    type: str
+    value: Any
+    array: bool = False
+
+    def __post_init__(self) -> None:
+        if not _PARAM_NAME.fullmatch(self.name):
+            raise ValueError(f"bad parameter name {self.name!r}")
+        if self.type not in PARAM_TYPES:
+            raise ValueError(f"bad parameter type {self.type!r}")
+        if self.array and not isinstance(self.value, (list, tuple)):
+            raise ValueError(f"array parameter {self.name} needs a list")
+
+
+@dataclass(frozen=True)
+class QueryStat:
+    name: str
+    dry_run_bytes: int
+    bytes_processed: int = 0
+    bytes_billed: int = 0
+    ran: bool = False
+    refused: str | None = None
+    rows: int = 0
+
+
+class SourceError(RuntimeError):
+    """A query to the source failed."""
+
+
+class SourceQueryError(SourceError):
+    """Not worth retrying: a bad query, a missing column or table, a permission problem, or a
+    query the guard refused."""
+
+
+class SourceTransientError(SourceError):
+    """Worth retrying with backoff: the service or the network failed for a while."""
+
+
+class BytesCapExceeded(SourceQueryError):
+    """The dry run says the query would scan more than the per-query cap."""
+
+
+class TotalBytesCapExceeded(SourceQueryError):
+    """The process has used, or this query would take it past, its total byte cap."""
+
+
+class ReadOnlyViolation(SourceQueryError):
+    """The text is not a single read-only SELECT."""
+
+
+def is_transient_source_error(exc: BaseException) -> bool:
+    return isinstance(exc, SourceTransientError)
+
+
+_TRANSIENT_HTTP = {429, 500, 502, 503, 504}
+_TRANSIENT_REASONS = {"backendError", "rateLimitExceeded", "internalError", "jobBackendError"}
+_TRANSIENT_NAMES = {
+    "TransportError", "RefreshError", "ConnectionError", "ConnectTimeout", "ReadTimeout", "Timeout",
+    "ChunkedEncodingError", "RetryError", "ServiceUnavailable", "InternalServerError", "BadGateway",
+    "GatewayTimeout", "TooManyRequests", "DeadlineExceeded",
+}  # fmt: skip
+
+
+def classify(exc: BaseException) -> bool:
+    """True when `exc`, raised by the BigQuery client, is transient (design 4.7: 5xx and network
+    errors are retried; a 4xx query error is not). Works on class names and the HTTP code so the
+    library need not be imported."""
+    if isinstance(exc, SourceError):
+        return isinstance(exc, SourceTransientError)
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        if code in _TRANSIENT_HTTP:
+            return True
+        if code == 403:
+            reasons = {e.get("reason") for e in (getattr(exc, "errors", None) or []) if isinstance(e, dict)}
+            return bool(reasons & _TRANSIENT_REASONS)
+        return False
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    if names & _TRANSIENT_NAMES:
+        return True
+    return isinstance(exc, (ConnectionError, TimeoutError))
+
+
+def _first_line(exc: BaseException, limit: int = 300) -> str:
+    text = str(exc).splitlines()[0] if str(exc) else ""
+    return f"{type(exc).__name__}: {text[:limit]}"
+
+
+def check_read_only(sql: str) -> str:
+    """Return the statement when it is one read-only SELECT; raise ReadOnlyViolation otherwise.
+    Quoted text and comments are ignored when looking for keywords."""
+    bare = _STRING.sub("''", _COMMENT.sub(" ", sql)).strip()
+    if bare.endswith(";"):
+        bare = bare[:-1].rstrip()
+    if ";" in bare:
+        raise ReadOnlyViolation("one statement only")
+    first = bare.split(None, 1)[0].upper() if bare else ""
+    if first not in ("SELECT", "WITH", "("):
+        raise ReadOnlyViolation("only SELECT queries are allowed")
+    found = _WRITE_WORDS.search(bare)
+    if found:
+        raise ReadOnlyViolation(f"keyword {found.group(1).upper()} is not allowed in a read-only query")
+    return sql
+
+
+class BigQueryClient(Protocol):
+    """What the runner needs from BigQuery."""
+
+    def dry_run(self, sql: str, params: Sequence[Param], *, location: str) -> int: ...
+
+    def run(
+        self, sql: str, params: Sequence[Param], *, location: str, maximum_bytes_billed: int
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """(rows as dicts, bytes processed, bytes billed)"""
+        ...
+
+
+@dataclass
+class BigQueryRunner:
+    """Runs guarded queries and keeps the byte account of this process."""
+
+    client: BigQueryClient
+    location: str
+    max_bytes_per_query: int
+    max_bytes_total: int
+    stats: list[QueryStat] = field(default_factory=list)
+    used_bytes: int = 0  # billed (or processed, if larger) over the life of this runner
+
+    def _guarded_dry_run(self, name: str, sql: str, params: Sequence[Param]) -> int:
+        if not _STAT_NAME.fullmatch(name):
+            raise ValueError(f"bad query name {name!r}")
+        check_read_only(sql)
+        if self.used_bytes >= self.max_bytes_total:
+            self.stats.append(QueryStat(name, 0, refused="total cap reached"))
+            raise TotalBytesCapExceeded(
+                f"{name}: this process has used {self.used_bytes} bytes, the total cap is "
+                f"{self.max_bytes_total}; no more queries"
+            )
+        try:
+            dry = int(self.client.dry_run(sql, list(params), location=self.location) or 0)
+        except Exception as exc:
+            raise self._wrap(name, exc) from exc
+        if dry > self.max_bytes_per_query:
+            self.stats.append(QueryStat(name, dry, refused="over the per-query cap"))
+            raise BytesCapExceeded(
+                f"{name}: the dry run says {dry} bytes, over the per-query cap of {self.max_bytes_per_query}"
+            )
+        if self.used_bytes + dry > self.max_bytes_total:
+            self.stats.append(QueryStat(name, dry, refused="would pass the total cap"))
+            raise TotalBytesCapExceeded(
+                f"{name}: the dry run says {dry} bytes; with {self.used_bytes} already used that passes "
+                f"the total cap of {self.max_bytes_total}"
+            )
+        return dry
+
+    def dry_run(self, name: str, sql: str, params: Sequence[Param] = ()) -> int:
+        """Dry run only: the bytes the query would scan. Nothing runs and nothing is billed."""
+        dry = self._guarded_dry_run(name, sql, params)
+        self.stats.append(QueryStat(name, dry))
+        return dry
+
+    def query(self, name: str, sql: str, params: Sequence[Param] = ()) -> list[dict[str, Any]]:
+        dry = self._guarded_dry_run(name, sql, params)
+        try:
+            rows, processed, billed = self.client.run(
+                sql, list(params), location=self.location, maximum_bytes_billed=self.max_bytes_per_query
+            )
+        except Exception as exc:
+            self.stats.append(QueryStat(name, dry, refused="failed"))
+            raise self._wrap(name, exc) from exc
+        self.used_bytes += max(int(processed or 0), int(billed or 0))
+        self.stats.append(
+            QueryStat(name, dry, int(processed or 0), int(billed or 0), ran=True, rows=len(rows))
+        )
+        return rows
+
+    @staticmethod
+    def _wrap(name: str, exc: BaseException) -> SourceError:
+        if isinstance(exc, SourceError):
+            return exc
+        cls = SourceTransientError if classify(exc) else SourceQueryError
+        return cls(f"{name}: {_first_line(exc)}")
+
+    def take_stats(self) -> list[QueryStat]:
+        """The queries recorded since the last call, and forget them (the byte total stays)."""
+        out, self.stats = self.stats, []
+        return out
+
+
+def stats_summary(stats: Sequence[QueryStat]) -> dict[str, Any]:
+    """The shape written to `sync_run.rows` under `bq`: totals and bytes per query name."""
+    per_query: dict[str, dict[str, int]] = {}
+    for s in stats:
+        q = per_query.setdefault(s.name, {"queries": 0, "dry_run_bytes": 0, "bytes_billed": 0})
+        q["queries"] += 1
+        q["dry_run_bytes"] += s.dry_run_bytes
+        q["bytes_billed"] += s.bytes_billed
+    return {
+        "queries": sum(1 for s in stats if s.ran),
+        "refused": sum(1 for s in stats if s.refused),
+        "bytes_processed": sum(s.bytes_processed for s in stats),
+        "bytes_billed": sum(s.bytes_billed for s in stats),
+        "per_query": per_query,
+    }
+
+
+# ---------------------------------------------------------------------------------------------
+# The adapter to the real library (imported only when a client is first needed)
+# ---------------------------------------------------------------------------------------------
+
+BQ_SCOPE = "https://www.googleapis.com/auth/bigquery"
+
+
+def make_google_client(project: str, credentials_path: Any, location: str) -> Any:
+    """A google.cloud.bigquery.Client. Running a query (a job) needs the `bigquery` scope: the
+    read-only scope cannot insert jobs, even dry runs. What the key may read is decided by the
+    service account's roles; what the worker may run is decided by `check_read_only`."""
+    from google.cloud import bigquery
+
+    credentials = None
+    if credentials_path is not None:
+        from google.oauth2 import service_account
+
+        credentials = service_account.Credentials.from_service_account_file(
+            str(credentials_path), scopes=[BQ_SCOPE]
+        )
+    return bigquery.Client(project=project, credentials=credentials, location=location)
+
+
+def _to_library(params: Sequence[Param]) -> list[Any]:
+    from google.cloud import bigquery
+
+    out: list[Any] = []
+    for p in params:
+        if p.array:
+            out.append(bigquery.ArrayQueryParameter(p.name, p.type, list(p.value)))
+        else:
+            out.append(bigquery.ScalarQueryParameter(p.name, p.type, p.value))
+    return out
+
+
+def _plain(value: Any) -> Any:
+    return value
+
+
+class GoogleBigQueryClient:
+    """`BigQueryClient` over google-cloud-bigquery."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def dry_run(self, sql: str, params: Sequence[Param], *, location: str) -> int:
+        from google.cloud import bigquery
+
+        config = bigquery.QueryJobConfig(
+            dry_run=True, use_query_cache=False, query_parameters=_to_library(params)
+        )
+        job = self._client.query(sql, job_config=config, location=location)
+        return int(job.total_bytes_processed or 0)
+
+    def run(
+        self, sql: str, params: Sequence[Param], *, location: str, maximum_bytes_billed: int
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        from google.cloud import bigquery
+
+        config = bigquery.QueryJobConfig(
+            query_parameters=_to_library(params), maximum_bytes_billed=int(maximum_bytes_billed)
+        )
+        job = self._client.query(sql, job_config=config, location=location)
+        rows = [{k: _plain(v) for k, v in row.items()} for row in job.result()]
+        return rows, int(job.total_bytes_processed or 0), int(job.total_bytes_billed or 0)
+
+
+class LazyGoogleClient:
+    """`GoogleBigQueryClient` created on the first query, so a process can start (and `--check`
+    can run) without the library or the key being touched."""
+
+    def __init__(self, project: str, credentials_path: Any, location: str) -> None:
+        self._args = (project, credentials_path, location)
+        self._client: GoogleBigQueryClient | None = None
+
+    def _get(self) -> GoogleBigQueryClient:
+        if self._client is None:
+            self._client = GoogleBigQueryClient(make_google_client(*self._args))
+        return self._client
+
+    def dry_run(self, sql: str, params: Sequence[Param], *, location: str) -> int:
+        return self._get().dry_run(sql, params, location=location)
+
+    def run(
+        self, sql: str, params: Sequence[Param], *, location: str, maximum_bytes_billed: int
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        return self._get().run(sql, params, location=location, maximum_bytes_billed=maximum_bytes_billed)
+
+
+def as_date(value: Any) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])

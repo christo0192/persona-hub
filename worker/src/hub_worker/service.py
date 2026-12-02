@@ -42,6 +42,7 @@ from hub_worker.logs import get_logger
 from hub_worker.masking import Masker, MaskWords, load_spacy
 from hub_worker.model_runner import CodexRunner
 from hub_worker.scheduler import Loop, LoopContext, default_housekeeping, default_loops
+from hub_worker.sources.bq_runner import is_transient_source_error
 from hub_worker.sources.facts import FactsSource
 from hub_worker.sources.transcripts import TranscriptSource
 from hub_worker.status_map import StatusMap
@@ -58,7 +59,7 @@ FACTS_STALE_AFTER = timedelta(minutes=60)  # design 7.12
 @dataclass(frozen=True)
 class Sources:
     transcripts: TranscriptSource
-    facts: FactsSource | None = None  # the real facts source is not built yet
+    facts: FactsSource | None = None  # None: no facts source configured (the loop stays idle)
 
 
 class MaskerCache:
@@ -203,7 +204,10 @@ class Service:
                 self.maskers.invalidate()
                 return
             except Exception as exc:
-                if not is_transient(exc) or attempt + 1 >= attempts or ctx.stopping():
+                # design 4.7: database connection errors and BigQuery 5xx / network errors are
+                # retried; a query error (4xx, a refused query) fails the run at once
+                transient = is_transient(exc) or is_transient_source_error(exc)
+                if not transient or attempt + 1 >= attempts or ctx.stopping():
                     raise
                 delay = self.facts_backoff_s[attempt]
                 log.warning("facts sync: transient failure, attempt %d of %d; again in %.0f s", attempt + 1,

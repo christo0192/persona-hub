@@ -56,3 +56,51 @@ def load_bigquery_settings(env: Mapping[str, str] | None = None) -> BigQuerySett
         location=location,
         max_bytes_billed=_int(env, "HUB_BQ_MAX_BYTES_BILLED", 1_000_000_000, 10_000_000, 20_000_000_000),
     )
+
+
+@dataclass(frozen=True)
+class BigQueryConnection:
+    """Where queries run: the project that runs (and pays for) them, the key and the location."""
+
+    project: str
+    credentials_path: Path | None
+    location: str
+
+
+def load_bq_connection(env: Mapping[str, str] | None = None) -> BigQueryConnection:
+    """The connection settings alone (the facts source and the data checks need no transcript
+    table setting of their own)."""
+    env = os.environ if env is None else env
+    project = _get(env, "HUB_BQ_PROJECT", None)
+    if not project or not _PROJECT_RE.fullmatch(project):
+        raise ConfigError("HUB_BQ_PROJECT must be set to a BigQuery project id")
+    creds_raw = _get(env, "HUB_BQ_CREDENTIALS", None)
+    creds = Path(creds_raw).expanduser() if creds_raw else None
+    if creds is not None and not creds.is_file():
+        raise ConfigError("HUB_BQ_CREDENTIALS must name an existing service-account key file")
+    location = _get(env, "HUB_BQ_LOCATION", "US") or "US"
+    if not _LOCATION_RE.fullmatch(location):
+        raise ConfigError("HUB_BQ_LOCATION must be a BigQuery location such as US")
+    return BigQueryConnection(project, creds, location)
+
+
+@dataclass(frozen=True)
+class FactsQuerySettings:
+    # design 4.7: every facts query is capped (5 GB) and a process stops at 20 GB in total
+    max_bytes_per_query: int = 5_000_000_000
+    max_bytes_total: int = 20_000_000_000
+    # design 4.4 and A4: the working set is leads whose latest cycle started in the last 6 months
+    # (or that were dialled or sold in that time); calls(None) reads the same window
+    working_months: int = 6
+    # design 4.4 step 4: activity(None) reads 90 days
+    activity_backfill_days: int = 90
+
+
+def load_facts_query_settings(env: Mapping[str, str] | None = None) -> FactsQuerySettings:
+    env = os.environ if env is None else env
+    return FactsQuerySettings(
+        max_bytes_per_query=_int(env, "HUB_BQ_FACTS_MAX_BYTES", 5_000_000_000, 10_000_000, 5_000_000_000),
+        max_bytes_total=_int(env, "HUB_BQ_TOTAL_MAX_BYTES", 20_000_000_000, 10_000_000, 500_000_000_000),
+        working_months=_int(env, "HUB_FACTS_WORKING_MONTHS", 6, 1, 36),
+        activity_backfill_days=_int(env, "HUB_FACTS_ACTIVITY_BACKFILL_D", 90, 1, 730),
+    )

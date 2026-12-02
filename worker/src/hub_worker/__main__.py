@@ -4,16 +4,24 @@ Modes:
   (none)           take the single-instance lock, close runs a dead process left open, run the
                    scheduler with the design 7.12 loops and serve /healthz
   --housekeeping   take the lock, run the nightly list once and exit
-  --check          check settings, private content and that the database answers, then exit;
-                   runs nothing, takes no lock, calls no model and no BigQuery
+  --check          check settings, private content and that the database answers, say which
+                   sources are configured (never their names), then exit; runs nothing, takes
+                   no lock, calls no model and no BigQuery
+  --backfill-facts take the lock and load people, leads, calls and activity for the last
+                   --months (default 6) through the facts sync, in batches of --batch-days
+                   (default 31), resuming an unfinished backfill; --restart starts it again;
+                   --dry-run prints the bytes the queries would scan and runs nothing
 
 Before anything runs, the settings and the private content are checked; a missing or invalid
 setting stops the process with exit code 2 and a message naming it. Required beyond the
 defaults: HUB_LOG_SALT (16 characters or more, so log references stay stable across restarts),
 every private file in HUB_PRIVATE_DIR, the name model when HUB_MASK_REQUIRE_NER is on,
 HUB_DATABASE_URL (and HUB_DATABASE_SESSION_URL behind a transaction pooler), and the transcript
-source settings (HUB_BQ_PROJECT, HUB_BQ_TRANSCRIPT_TABLE). A database that cannot be reached
-gives exit code 3. When another worker process already holds the lock, this one exits with 0.
+source settings (HUB_BQ_PROJECT, HUB_BQ_TRANSCRIPT_TABLE). The facts source is used when the
+private directory also holds `sources.json`; without it the facts loop says "not configured".
+A database that cannot be reached gives exit code 3. When another worker process already holds
+the lock, this one exits with 0 (a backfill exits with 4: it did not run). A backfill batch that
+fails gives exit code 1.
 """
 
 from __future__ import annotations
@@ -24,12 +32,13 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
 
 from hub_worker.config import ConfigError, Settings, load_settings
-from hub_worker.db import SingleInstanceLock, connect_from, load_db_settings, transaction
+from hub_worker.db import SingleInstanceLock, Timeouts, connect_from, load_db_settings, transaction
 from hub_worker.db.settings import DbSettings
 from hub_worker.extraction.prompt import PromptBuilder
 from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
@@ -47,6 +56,7 @@ log = get_logger("hub_worker")
 MIN_SALT_CHARS = 16
 EXIT_CONFIG = 2
 EXIT_UNREACHABLE = 3
+EXIT_BUSY = 4  # a backfill found another worker process holding the lock and did not run
 
 SourcesFactory = Callable[[Settings, Mapping[str, str] | None], Sources]
 
@@ -78,13 +88,55 @@ def startup_check(settings: Settings, *, spacy_loader: Callable[[str], tuple[Any
         raise ConfigError("; ".join(problems))
 
 
+def build_facts_source(settings: Settings, env: Mapping[str, str] | None) -> Any | None:
+    """The real facts source on BigQuery when the private directory holds `sources.json`, else
+    None. Its runner keeps this process's byte account (per-query and total caps). The BigQuery
+    library is imported only when the first query runs."""
+    from hub_worker.sources.bigquery_facts import BigQueryFactsSource
+    from hub_worker.sources.bq_runner import BigQueryRunner, LazyGoogleClient
+    from hub_worker.sources.facts_config import load_facts_sources
+    from hub_worker.sources.settings import load_bq_connection, load_facts_query_settings
+
+    config = load_facts_sources(settings.private_dir)
+    if config is None:
+        return None
+    conn = load_bq_connection(env)
+    limits = load_facts_query_settings(env)
+    client = LazyGoogleClient(conn.project, conn.credentials_path, conn.location)
+    runner = BigQueryRunner(client, conn.location, limits.max_bytes_per_query, limits.max_bytes_total)
+    return BigQueryFactsSource(config, runner, limits)
+
+
 def default_sources(settings: Settings, env: Mapping[str, str] | None) -> Sources:
-    """The real transcript source on BigQuery (its library is imported only when first queried).
-    No real facts source exists yet, so the facts loop reports itself as not configured."""
+    """The real transcript source on BigQuery and, when `sources.json` is present, the real facts
+    source (libraries imported only when first queried). Without `sources.json` the facts loop
+    reports itself as not configured."""
     from hub_worker.sources.bigquery import BigQueryTranscriptSource
     from hub_worker.sources.settings import load_bigquery_settings
 
-    return Sources(transcripts=BigQueryTranscriptSource(load_bigquery_settings(env)))
+    return Sources(
+        transcripts=BigQueryTranscriptSource(load_bigquery_settings(env)),
+        facts=build_facts_source(settings, env),
+    )
+
+
+def describe_sources(sources: Sources) -> str:
+    """Which sources are configured, without naming any table."""
+    facts = sources.facts
+    if facts is None:
+        facts_text = "facts not configured (no sources.json)"
+    else:
+        describe = getattr(facts, "describe", None)
+        d = describe() if callable(describe) else {}
+        if d:
+            lookup = "yes" if d.get("lookup") else "no"
+            facts_text = (
+                f"facts configured (people, leads, calls; CRM record lookup {lookup}; "
+                f"activity sources {d.get('activity_sources', 0)})"
+            )
+        else:
+            facts_text = "facts configured"
+    return f"sources: transcripts configured; {facts_text}"
 
 
 def check_database(db: DbSettings) -> None:
@@ -120,12 +172,112 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--check", action="store_true", help="check settings, private content and the database, then exit"
     )
+    mode.add_argument(
+        "--backfill-facts", action="store_true", help="load the facts for the last --months, in batches"
+    )
+    p.add_argument("--months", type=int, default=6, help="backfill window in months (default 6)")
+    p.add_argument("--batch-days", type=int, default=31, help="days of calls per backfill batch (default 31)")
+    p.add_argument("--restart", action="store_true", help="start the backfill again from a new window")
+    p.add_argument(
+        "--dry-run", action="store_true", help="backfill: print the bytes it would scan, run nothing"
+    )
     return p
 
 
 def _refuse(message: str, code: int) -> int:
     print(f"hub-worker: refusing to start: {message}", file=sys.stderr)
     return code
+
+
+def _backfill_window(months: int, activity_days: int) -> tuple[datetime, datetime, datetime]:
+    from hub_worker.sources.bigquery_facts import months_back
+
+    now = datetime.now(UTC)
+    start_day = months_back(now.date(), months)
+    start = datetime(start_day.year, start_day.month, start_day.day, tzinfo=UTC)
+    return start, now, now - timedelta(days=activity_days)
+
+
+def backfill_facts(
+    args: argparse.Namespace,
+    settings: Settings,
+    db: DbSettings,
+    sources: Sources,
+    env: Mapping[str, str] | None,
+) -> int:
+    """`--backfill-facts`: design 4.4 steps 1 to 4 through the facts sync (see sync.backfill)."""
+    from hub_worker.sources.settings import load_facts_query_settings
+    from hub_worker.sync.backfill import plan_batches, run_backfill
+    from hub_worker.sync.settings import load_facts_settings
+
+    source = sources.facts
+    if source is None:
+        return _refuse("the facts source is not configured (no sources.json in HUB_PRIVATE_DIR)", EXIT_CONFIG)
+    if not 1 <= args.months <= 36 or not 1 <= args.batch_days <= 366:
+        return _refuse("--months must be 1 to 36 and --batch-days 1 to 366", EXIT_CONFIG)
+    try:
+        limits = load_facts_query_settings(env)
+        facts_settings = load_facts_settings(env)
+    except ConfigError as e:
+        return _refuse(str(e), EXIT_CONFIG)
+    start, end, activity_from = _backfill_window(args.months, limits.activity_backfill_days)
+
+    if args.dry_run:
+        return _backfill_dry_run(source, plan_batches(start, end, args.batch_days), activity_from)
+
+    lock = SingleInstanceLock(db.session_url, application_name="hub-worker-backfill")
+    try:
+        if not lock.acquire():
+            print(
+                "hub-worker: another worker process holds the lock; stop it before the backfill",
+                file=sys.stderr,
+            )
+            return EXIT_BUSY
+    except psycopg.Error as e:
+        return _refuse(f"the database cannot be reached for the lock ({type(e).__name__})", EXIT_UNREACHABLE)
+    try:
+        result = run_backfill(
+            lambda: connect_from(db),
+            source,
+            StatusMap.load(settings.private_dir),
+            facts_settings,
+            window_start=start,
+            window_end=end,
+            batch_days=args.batch_days,
+            activity_from=activity_from,
+            restart=args.restart,
+            timeouts=Timeouts.from_settings(db, facts=True),
+        )
+    except psycopg.OperationalError as e:
+        return _refuse(f"the database cannot be reached ({type(e).__name__})", EXIT_UNREACHABLE)
+    finally:
+        lock.release()
+    return 0 if result.ok else 1
+
+
+def _backfill_dry_run(source: Any, batches: list[tuple[datetime, datetime]], activity_from: datetime) -> int:
+    """Bytes each query of the backfill would scan, from dry runs; nothing runs."""
+    planned = getattr(source, "planned_queries", None)
+    runner = getattr(source, "runner", None)
+    if not callable(planned) or runner is None:
+        return _refuse("this facts source cannot report a dry run", EXIT_CONFIG)
+    per: dict[str, int] = {}
+    for name, sql, params in planned():
+        try:
+            per[name] = runner.dry_run(name, sql, params)
+        except Exception as e:
+            print(f"facts backfill dry run: {name} FAILED: {e}")
+            return 1
+        print(f"facts backfill dry run: {name}: {per[name]:,} bytes")
+    activity_batches = sum(1 for _, end in batches if end > activity_from)
+    activity = sum(v for k, v in per.items() if k.startswith("activity_"))
+    total = per.get("people", 0) + per.get("leads", 0) + len(batches) * per.get("calls_backfill_batch", 0)
+    total += activity_batches * activity
+    print(
+        f"facts backfill dry run: {len(batches)} batches; estimated scan {total:,} bytes "
+        f"({total / 1e9:.2f} GB) against the process cap of {runner.max_bytes_total:,}"
+    )
+    return 0
 
 
 def main(
@@ -154,7 +306,11 @@ def main(
                 f"the database cannot be reached as the worker ({type(e).__name__})", EXIT_UNREACHABLE
             )
         log.info("settings, private content and the database are fine")
+        print(describe_sources(sources))
         return 0
+
+    if args.backfill_facts:
+        return backfill_facts(args, settings, db, sources, env)
 
     lock = SingleInstanceLock(db.session_url, application_name="hub-worker-lock")
     try:
