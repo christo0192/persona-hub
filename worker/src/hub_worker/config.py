@@ -87,6 +87,11 @@ class Settings:
     # /healthz warnings the cron alerts on (design 4.7); they never make /healthz fail
     health_facts_max_age_s: float = 7200.0
     health_queue_max_wait_s: float = 1800.0
+    # design 7.8: today's quote pass rate under this warns, once this many calls were read
+    health_quote_pass_min: float = 0.97
+    health_quote_min_calls: int = 20
+    # design 10.1: more lead opens than this by one user in the last hour warns
+    health_lead_opens_max: int = 200
 
     @property
     def codex_command(self) -> tuple[str, ...]:
@@ -243,4 +248,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         # design 4.7: alert when no facts run succeeded in 2 hours, or a call waited over 30 minutes
         health_facts_max_age_s=_float(env, "HUB_HEALTH_FACTS_MAX_AGE_S", 7200.0, 600.0, 86400.0),
         health_queue_max_wait_s=_float(env, "HUB_HEALTH_QUEUE_MAX_WAIT_S", 1800.0, 60.0, 86400.0),
+        # design 7.8: alert if the daily quote pass rate is under 97%; a minimum sample of calls
+        # so a handful of calls early in the day cannot alert
+        health_quote_pass_min=_float(env, "HUB_HEALTH_QUOTE_PASS_MIN", 0.97, 0.5, 1.0),
+        health_quote_min_calls=_int(env, "HUB_HEALTH_QUOTE_MIN_CALLS", 20, 1, 100_000),
+        # design 10.1: alert on more than 200 lead opens in an hour by one person
+        health_lead_opens_max=_int(env, "HUB_HEALTH_LEAD_OPENS_MAX", 200, 1, 100_000),
     )

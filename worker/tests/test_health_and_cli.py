@@ -78,10 +78,31 @@ def test_only_a_stale_loop_fails_healthz_and_the_body_stays_free_of_lead_data() 
     code, body = evaluate({"poller": 1000.0, "monitor": 800.0}, 1060.0, 120.0, lambda: reading(), LIMITS)
     assert code == 503 and body["status"] == "stale" and body["stale_loops"] == ["monitor"]
     allowed = {"status", "stale_loops", "warnings", "info", "facts_age_s", "waiting_jobs", "oldest_wait_s",
-               "model_paused_until", "model_health", "model_health_age_s", "monitor_age_s"}  # fmt: skip
+               "model_paused_until", "model_health", "model_health_age_s", "monitor_age_s", "quote_pass_rate",
+               "quote_calls", "lead_open_users_over", "lead_open_max", "access_check",
+               "access_check_differences"}  # fmt: skip
     assert set(body) <= allowed
     for value in body.values():
-        assert value is None or isinstance(value, (int, str, list))
+        assert value is None or isinstance(value, (int, float, str, list))
+
+
+def test_the_nightly_and_quality_alerts_are_warnings_never_failures() -> None:
+    limits = MonitorLimits(quote_pass_min=0.97, quote_min_calls=20)
+    low_quotes = reading(quote_calls_today=20, quote_pass_rate_today=0.96)
+    few_calls = reading(quote_calls_today=19, quote_pass_rate_today=0.5)
+    good = reading(quote_calls_today=200, quote_pass_rate_today=0.97)
+    burst = reading(lead_open_users_over=1, lead_open_max=250)
+    access = reading(access_check_status="failed", access_check_differences=2)
+    access_error = reading(access_check_status="error")
+    for r, expected in ((low_quotes, ["quote_pass_low"]), (few_calls, []), (good, []),
+                        (burst, ["lead_open_burst"]), (access, ["access_check_failed"]),
+                        (access_error, ["access_check_failed"]),
+                        (reading(access_check_status="ok"), [])):  # fmt: skip
+        code, body = evaluate(BEATS, 1060.0, 120.0, lambda r=r: r, limits)
+        assert code == 200 and body["warnings"] == expected, (r, body)
+    body = evaluate(BEATS, 1060.0, 120.0, lambda: burst, limits)[1]
+    assert body["lead_open_users_over"] == 1 and body["lead_open_max"] == 250
+    assert evaluate(BEATS, 1060.0, 120.0, lambda: low_quotes, limits)[1]["quote_pass_rate"] == 0.96
 
 
 def test_healthz_serves_the_warnings(beats: dict[str, float]) -> None:

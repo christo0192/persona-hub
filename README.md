@@ -25,6 +25,7 @@ runbooks) is in the repository; see "Deploying and operating".
 | `db/seed/seed.py` | Synthetic data for the dev environment |
 | `tools/pgtest/` | Project-local Postgres 17 for tests (no Docker, nothing system-wide) |
 | `tools/devstack/` | Local development stack for the web app: database `hub_dev`, pinned PostgREST, dev sign-in gateway |
+| `tools/loadtest/` | Load test: volume generator of invented data, timing harness, table sizes (docs/loadtest.md) |
 | `web/` | The app: React, Vite and TypeScript, built as static files (see `web/README.md`) |
 | `worker/src/hub_worker/` | The worker process (Python package `hub_worker`) |
 | `worker/tests/` | Worker tests; `worker/tests/db/` run against a real Postgres as role `hub_worker` |
@@ -135,7 +136,9 @@ once if no browser is installed).
 One long-running Python process (`python -m hub_worker`) that keeps Postgres up to date and
 reads each sales call once with one model, through the model's command line (`codex exec`).
 It logs in as `hub_worker`, a plain login role that reaches the data only through the views in
-schema `worker` and may execute one function, `worker.prune_retention()`.
+schema `worker` and may execute four narrow functions in that schema: `worker.prune_retention()`,
+`worker.access_check()`, `worker.lead_open_burst(integer)` and `worker.export_rows(text)` (none
+of them executable by any web role).
 
 What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
 
@@ -146,7 +149,7 @@ What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
 | facts sync | on the hour, and at once on start when the last good run is over 60 minutes old | people, leads, calls and activity from the facts source on BigQuery (below); then re-checks transcripts waiting for their lead. Without `sources.json` in the private directory the loop says "not configured" once and stays idle |
 | model health | every 15 minutes | a real job that succeeded in the last 15 minutes counts; otherwise one tiny probe when the queue is idle. Recorded in `sync_state` (`analysis` / `codex_health`) |
 | lease reclaimer | every minute, also outside working hours | jobs whose lease ran out go back to the queue (failed after 3 attempts); stops the process if its single-instance lock was lost |
-| monitor | every minute, also outside working hours | reads what `/healthz` reports as warnings: the age of the last good facts run, the oldest waiting job, the model's pause and health record (counts and times only) |
+| monitor | every minute, also outside working hours | reads what `/healthz` reports as warnings: the age of the last good facts run, the oldest waiting job, the model's pause and health record, today's share of quotes that passed the verbatim check, users over the lead-open limit in the last hour (a count, never who), and the last nightly access check (counts, times and rates only) |
 
 Rules the job runner keeps: two slots never hold the same lead; the lease is extended every 60
 seconds while the model runs; a usage limit or login problem pauses all claiming for 30 minutes
@@ -162,10 +165,28 @@ amount or program that is not in the calls or the digest sent, and it never feed
 promises or statistics. A stop (SIGTERM) finishes in-flight work for up to 75 seconds,
 then ends the model's processes and leaves unfinished jobs to lease expiry.
 
-`--housekeeping` (run once at night) sweeps 60 days of transcripts for late rows, re-checks
-waiting rows, and prunes rate counters older than 2 days, access-log rows older than 90 days
-and replaced lead cards older than 30 days. `--check` checks settings, the private files and that
-the database answers, prints which sources are configured (never their names), and runs nothing.
+`--housekeeping` (run once at night) runs these steps in order, each on its own (a step that
+fails is logged and the next one still runs); the night's `sync_run` row (lane `housekeeping`)
+lists the failed steps and each step's counts:
+
+| Step | What |
+|---|---|
+| `late_transcript_sweep` | sweeps 60 days of transcripts for late rows |
+| `reconciliation` | re-checks rows waiting for their lead or its qualification |
+| `approach_stat` | "what moved leads forward" (design 7.10) for today: per persona, objection and approach, leads and enrolled with the rate and its 95% Wilson interval; the unit is a lead and objection at the first raise before the sale, the outcome a sale within 60 days (only raises whose 60 days have passed count); `gate_passed` on the winner only, when it has 30 leads or more, 10 enrolled or more, a 95% interval of its difference from the rest of the cell (Newcombe) that excludes zero, and holds in both halves of a stable split of the leads. While no exchange carries an approach code (the approach list is not approved yet) it writes nothing and says so once in the log |
+| `persona_stat` | each persona's row for today: `leads`, `enrolled` (enrolled and not a prior customer), `provisional`, and the method split of design 7.11 (`by_method`, `new_method_leads`); removed and erased leads are not counted. A rerun the same day replaces that day's nightly rows; earlier days, and a same-day row written by the importer, are never changed |
+| `access_check` | the nightly production access check (design 10.2): for every user who has signed in, the lead count the access rules give (written out again from the design) against what the API's own identity check and scope predicate give, through `worker.access_check()`, which logs nothing and returns only counts and opaque user keys of differences. The result goes to `sync_state` (`housekeeping` / `access_check`); a difference fails the step and `/healthz` warns `access_check_failed` until a later night passes |
+| `quality_audit` | the weekly quality audit (design 7.8), **off by default** because it spends model capacity (`HUB_QUALITY_AUDIT=true` switches it on): see "The quality gate and the weekly audit" below. Off, it says `{"skipped": "off"}` |
+| `prune_history` | deletes rate counters older than 2 days, access-log rows older than 90 days, replaced lead cards older than 30 days and quality audit rows older than 90 days |
+| `export_app_tables` | **built, never run** (it needs write access to a BigQuery results dataset that no account of this project has yet): replaces six app-owned tables of design 5.4 in the results dataset and keeps a date-stamped copy (`<table>_YYYYMMDD`) of each for `HUB_EXPORT_KEEP_DAYS` days; the access log is append-only instead (BigQuery keeps it longer than the database's 90 days): each night only the rows with an id above the last id sent (kept in `sync_state`, `housekeeping` / `export_access_log`), in batches in id order, appended and never truncated, copied or pruned. Delivery of the log is at least once: a crash between a load and the write of the last id sends that batch again, with the same ids, so duplicates can be removed by id. It writes only to the destinations named in the `exports` object of `sources.json` (all seven tables, none ending in `_` and eight digits; without it the step says "not configured" and does nothing). Its own module (`app_export.py`), separate from the read-only query guard, sends no query text, only load, copy, list and delete jobs |
+
+The exported rows carry personal data: emails (leadership allowlist, and `approved_by` or
+`requested_by` where an email was recorded), user ids (promise marks, access log), people's
+names (manual owner aliases), lead ids (promise marks, erasure requests, access log) and the
+filters of logged calls (access log). The results dataset must be as closed as the source data.
+
+`--check` checks settings, the private files and that the database answers, prints which sources
+are configured (never their names), and runs nothing.
 
 Exit codes: 0 done (also when another worker already holds the lock), 1 a backfill batch
 failed, 2 a setting or private file is missing or wrong, 3 the database cannot be reached, 4 a
@@ -268,6 +289,93 @@ cd worker
   `worker/private.example/`, which holds an invented miniature run; format in
   `worker/src/hub_worker/analysis_import/config.py`). It prints counts and codes only.
 
+### The quality gate and the weekly audit
+
+Production reads each call once, at low effort, with one model; the earlier, owner-approved
+analysis read whole leads at high effort with a second model and is the baseline (the rows
+`analysis_import` stored, stamped with its `method`). Two tools measure the difference (design
+7.8). The step-by-step for the owner is `docs/runbooks/quality-gate.md`.
+
+**Before launch: the gate** (`python -m hub_worker.quality`, run by hand over several nights).
+
+```powershell
+cd worker
+.venv\Scripts\python -m hub_worker.quality sample --run gate1            # arms A, B and the batch run
+.venv\Scripts\python -m hub_worker.quality masking-sample --run gate1    # masked calls for a person
+.venv\Scripts\python -m hub_worker.quality run --run gate1 --arm A [--limit N] [--max-calls N]
+.venv\Scripts\python -m hub_worker.quality run --run gate1 --arm B
+.venv\Scripts\python -m hub_worker.quality run --run gate1 --arm batch
+.venv\Scripts\python -m hub_worker.quality report --run gate1            # report and hand-check sheets
+.venv\Scripts\python -m hub_worker.quality score-sheets --run gate1      # after a person fills the sheets
+```
+
+- `sample` picks from the baseline leads that are not removed or erased and have a loaded call:
+  arm A, a quota per persona (`--persona-quota`, 20) plus a shared total from the groups that are
+  not counted (`--groups`, `--group-total`, 50, taken in turn from each group); arm B, the first
+  `--arm-b-quota` (10) of arm A per persona, so always a subset; the batch run, arm A leads with
+  two calls or more up to `--batch-calls` (60). Within a stratum the order is a hash of the lead
+  id with `--seed` (the run name by default), so the same baseline and seed give the same sample;
+  `--gold` puts listed leads first. It prints each stratum's count and where it is short, and the
+  model runs each arm needs. Persona and group codes are parameters; none is in this repository.
+- `run` reads each lead of the arm call by call, in start order, through the production code path
+  (`analysis.pipeline.analyse_batch`: masking and its gate, the prompt with the lead digest, the
+  schema and quote checks, the per-call persona rule), arm A and the batch run at
+  `HUB_GATE_EFFORT_A` (`low`), arm B at `HUB_GATE_EFFORT_B` (`high`); the batch run sends up to 3
+  calls of a lead per model run. The rows the pipeline returns are applied to an in-memory copy
+  of the lead (`quality.replay`) instead of the database, so the next call sees what the earlier
+  ones would have stored; the lead starts with nothing stored (the baseline's items and paragraph
+  never reach the model). **Nothing is written to the database**, not even the pause flag or the
+  model health record; a test compares every table before and after. Transcripts come through the
+  transcript source (keys from the poller's records, else one `detect` of small columns, kept in
+  `keys.json`); the database is only read, as the worker role. A run starts no new lead outside
+  `HUB_GATE_WINDOW` (`22:30-07:30` IST; `--any-time` overrides), after `--limit` leads, or past
+  about `--max-calls` calls; a usage limit, lock or login problem drops the lead in hand and holds
+  the arm until the time in `pause.json` (`HUB_PAUSE_BASE_S` later). A finished lead is never read
+  again, so the next night simply runs the same command. Each run logs its tokens to `runs.jsonl`.
+- `report` computes every measure code can: arm A persona agreement on counted-persona leads, arm
+  B against the baseline (the per-call effect) and A against B (the effort effect) with the leads
+  that changed, the quote pass rate, objection recall and precision per call against the stored
+  items of that call, the objection outcome label, and batches against single calls (quote pass
+  and recall within `HUB_GATE_MARK_BATCH_POINTS`, no quote kept under the wrong call). Each comes
+  with its count, its pass mark (`HUB_GATE_MARK_*`, the design's by default), pass or fail, and what
+  failing switches off. It also writes the hand-check sheets (promises, promise updates on later
+  calls, speaker of quoted lead lines, lead-confirmed summaries, lead stories): CSV files of rows
+  picked by hash, with the masked evidence and empty `y`/`n` columns; an existing sheet is never
+  overwritten. `score-sheets` reads them back (and the masking sheet) into the report.
+- `masking-sample` masks `--calls` (200) calls picked by hash with the production masker and writes
+  the masked text only, with the counts per tag, for a person to count names left
+  (`names_left`); the pass mark is names left in under 1% of calls.
+
+The run folder is `<HUB_PRIVATE_DIR>/gate/<run>/` (gitignored, local to the machine that runs the
+gate): `sample.json`, `baseline.json` (codes only), `keys.json`, `arm_A|arm_B|arm_batch/leads/<lead
+id>.json` (one file per lead: outcomes, masked text, items, promises, persona after each call,
+tokens), `runs.jsonl`, `pause.json`, `report.md`, `report.json`, `sheets/*.csv`,
+`sheets/scores.json`, `masking/`. It holds lead ids and masked call text: keep it on that
+machine, never in the repository, a chat or a ticket. What the owner decides from the report:
+whether arm A's persona agreement allows launch (and, if not, whether reading call by call or
+the low effort is the cause), the persona rule question with the per-call and effort effects, for
+each failing measure whether to accept what it switches off, and whether batching may be on.
+
+**After launch: the weekly audit** (housekeeping step `quality_audit`, **off by default**: it
+spends model capacity; `HUB_QUALITY_AUDIT=true` switches it on). On the first night of each week
+(IST) on which the queue is empty and the model is not paused, it picks `HUB_QUALITY_AUDIT_CALLS`
+(40) calls the live job analysed in the last `HUB_QUALITY_AUDIT_LOOKBACK_D` (7) days, by a hash of
+the call id with the week, in turn across the leads' personas and groups, and re-reads each at
+`HUB_QUALITY_AUDIT_EFFORT` (`high`) through the same code path with the lead as stored; it stops
+starting calls at the working hours or after `HUB_QUALITY_AUDIT_MAX_MINUTES`, and a later night
+of the same week finishes the sample. A usage limit pauses the queue exactly as the job runner
+does. The re-read's rows are compared and thrown away: it never changes a lead and is never
+shown. **Stored**, in `private.quality_audit` (the worker may select and insert, never update or
+delete): week, call and lead id, stratum, model and effort, outcome, the persona stored and
+re-read and whether they agree, objection categories stored / re-read / matched on the call,
+promises stored / re-read / matched, quotes checked and passed, tokens. **Not stored**: any text
+of the re-read (quote, summary, story, transcript). Rows are kept 90 days (`prune_history`). The
+rolling measures over `HUB_QUALITY_AUDIT_WEEKS` (4) weeks go to `sync_state` (`housekeeping` /
+`quality_audit`); `/healthz` warns `quality_persona_low` under `HUB_QUALITY_AUDIT_PERSONA_MIN`
+(0.85) and `quality_objection_recall_low` under `HUB_QUALITY_AUDIT_RECALL_MIN` (0.80), once
+`HUB_QUALITY_AUDIT_MIN_CALLS` (20) calls were re-read in the window, never a 503. The daily quote
+pass rate has its own warning (`quote_pass_low`).
+
 ### Running the worker tests
 
 ```powershell
@@ -349,7 +457,19 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_HEARTBEAT_STALE_S` | 120 | `/healthz` fails (503) when a loop is quiet this long; nothing else makes it fail |
 | `HUB_HEALTH_FACTS_MAX_AGE_S` | 7200 | `/healthz` warns (200, `facts_stale`) when no facts run succeeded this long in working hours |
 | `HUB_HEALTH_QUEUE_MAX_WAIT_S` | 1800 | `/healthz` warns (200, `queue_waiting`) when a job waited this long while the model is not paused |
+| `HUB_HEALTH_QUOTE_PASS_MIN` / `HUB_HEALTH_QUOTE_MIN_CALLS` | 0.97 / 20 | `/healthz` warns (200, `quote_pass_low`) when today's (IST) share of checked quotes that passed the verbatim check is under the first, once at least the second number of calls were read today |
+| `HUB_HEALTH_LEAD_OPENS_MAX` | 200 | `/healthz` warns (200, `lead_open_burst`) when any one user opened more leads than this in the last hour |
+| `HUB_EXPORT_KEEP_DAYS` | 7 | days of date-stamped copies the nightly export keeps per table (1 to 366) |
+| `HUB_BQ_EXPORT_CREDENTIALS` | host default | the nightly export only: a key file whose roles may write the results dataset and nothing else (not the read-only key) |
 | `HUB_HEALTH_HOST` / `HUB_HEALTH_PORT` | `127.0.0.1` / 8080 | where `/healthz` listens (the image sets `0.0.0.0`) |
+| `HUB_QUALITY_AUDIT` | `false` | the weekly quality audit step (it spends model capacity) |
+| `HUB_QUALITY_AUDIT_CALLS` / `HUB_QUALITY_AUDIT_EFFORT` | 40 / `high` | calls re-read per week, and their effort |
+| `HUB_QUALITY_AUDIT_WEEKS` / `HUB_QUALITY_AUDIT_MIN_CALLS` | 4 / 20 | window of the rolling measures; no warning on fewer re-read calls |
+| `HUB_QUALITY_AUDIT_PERSONA_MIN` / `HUB_QUALITY_AUDIT_RECALL_MIN` | 0.85 / 0.80 | `/healthz` warns under these |
+| `HUB_QUALITY_AUDIT_MAX_MINUTES` / `HUB_QUALITY_AUDIT_LOOKBACK_D` | 120 / 7 | no new call after this budget; calls analysed this many days back are candidates |
+| `HUB_GATE_EFFORT_A` / `HUB_GATE_EFFORT_B` | `low` / `high` | the gate's arm A (and batch run) and arm B efforts |
+| `HUB_GATE_WINDOW` | `22:30-07:30` | IST window in which a gate run starts new leads |
+| `HUB_GATE_MARK_*` | the design's marks | pass marks of the gate report (`quality/settings.py` lists them) |
 | `HUB_PROMISE_DEFAULT_WORKDAYS` / `HUB_GOING_QUIET_DAYS` | 2 / 3 | read and checked; the to-do rules currently run in the database functions |
 
 ### Operator steps
@@ -374,6 +494,26 @@ activity and objection exchanges. Every name says "Synthetic" and every quote is
 sentence. It refuses to run on a database that holds any lead not starting with `SYN-`, and
 a re-run replaces the previous synthetic rows. Run it with the migration role (a member of
 `hub_api`).
+
+## Load test
+
+The read functions timed at volume, on the project-local Postgres. Results, what they mean and
+what they do not: [docs/loadtest.md](docs/loadtest.md).
+
+```powershell
+# a database of invented data (default about 80,000 leads; --scale 2 for twice that)
+.venv\Scripts\python tools/loadtest/loadgen.py --name hub_load [--scale 1] [--seed 1]
+# time every screen's calls for five kinds of user; --http also times a subset through PostgREST
+.venv\Scripts\python tools/loadtest/loadbench.py --name hub_load --out .loadtest/run.json [--http]
+.venv\Scripts\python tools/loadtest/loadsize.py --name hub_load      # size of each table
+.venv\Scripts\python tools/loadtest/loadgen.py --name hub_load --drop
+```
+
+The generator refuses to start with less than 2.5 GB free (`--min-free-gb`); a full-volume
+database takes about 0.6 GB, twice the volume about 1 GB, plus write-ahead log while it loads.
+Every parameter is a command-line flag (`--help`); pass a real shape on the command line, never
+in a file. The unit tests for the generator's rules run in the `db` job
+(`db/tests/test_loadtest_generator.py`); the big run is a manual command.
 
 ## Database design in brief
 
@@ -463,7 +603,10 @@ schemas, grants, default privileges and RLS of 5.2; `current_access`, `in_scope`
 limits, the access log; the IST date and working-day rules of 5.6; the two sign-in hooks
 and role resolution of section 6; the api functions listed above; the worker role and its
 views; the worker (facts sync, transcript poller, job queue, analysis pipeline, job runner,
-scheduler, health endpoint, housekeeping with the retention prune); the tests, the seed, CI.
+scheduler, health endpoint, housekeeping with the nightly statistics, the access check and the
+retention prune, and the quote-pass, lead-open and access-check warnings); the quality tooling
+(the pre-launch gate's sample, shadow run, report, hand-check sheets and masking sample, and the
+weekly audit step, off by default); the tests, the seed, CI.
 
 Must happen before production:
 
@@ -485,9 +628,17 @@ Not built yet:
 - The real facts source and the importer for the earlier analysis are built but have not been
   run against the hosted database; the transcript source has not been run against the real
   table. No CRM activity source is configured yet.
-- Export (`access_log` accepts the action `export`; there is no export function).
-- Nightly statistics (`persona_stat`, `approach_stat`) and exports; the housekeeping steps
-  exist as placeholders.
-- The alert at 200 lead opens an hour (the data is in `access_log`; the check runs outside).
+- Export for users (`access_log` accepts the action `export`; there is no export function).
+- The nightly export of the app-owned tables to BigQuery is built and tested against a fake
+  client but has **never run**: it needs a key that may write the results dataset, which no
+  account of this project has, and destinations in `sources.json`.
+- `approach_stat` has nothing to count until the approach list is approved and the analysis
+  writes approach codes; the design's "holds in the next quarter" check is left to a person.
+  The "what moved" figures do not show the method split yet (persona pages do).
 - `card_feedback` and the other Phase 2 tables.
-- Load test of `list_leads` and `home_counts` at full volume.
+- The quality gate has never run against a real model or real transcripts: only against the
+  stub runner and invented calls. Running it (`docs/runbooks/quality-gate.md`) is the owner's
+  step before launch. The weekly audit has never run for real either; it is off by default.
+- The load test tool exists (`tools/loadtest`, "Load test" above) and has run at 5% of its
+  default volume only; the full-volume and double-volume runs are outstanding
+  (docs/loadtest.md).

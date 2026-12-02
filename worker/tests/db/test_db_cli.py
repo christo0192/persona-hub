@@ -135,4 +135,16 @@ def test_housekeeping_sweeps_prunes_and_records_its_run(su, worker_url, example_
     assert cli.main(["--housekeeping"], _env(example_dir, worker_url), sources_factory=memory_sources) == 0
     assert su.execute("select count(*) from private.rate_counter").fetchone()[0] == 0
     run = su.execute("select lane, status, rows from private.sync_run").fetchall()
-    assert run == [("housekeeping", "ok", {"failed_steps": []})]
+    assert [(lane, status) for lane, status, _ in run] == [("housekeeping", "ok")]
+    rows = run[0][2]
+    assert rows["failed_steps"] == []
+    # every step's counts are on the night's run row
+    assert set(rows["steps"]) == {
+        "late_transcript_sweep", "reconciliation", "approach_stat", "persona_stat", "access_check",
+        "quality_audit", "prune_history", "export_app_tables",
+    }  # fmt: skip
+    assert rows["steps"]["prune_history"]["rate_counter"] == 1
+    assert rows["steps"]["approach_stat"] == {"skipped": "no approach codes yet"}
+    assert rows["steps"]["export_app_tables"] == {"skipped": "not configured"}
+    assert rows["steps"]["access_check"]["differences"] == 0
+    assert rows["steps"]["quality_audit"] == {"skipped": "off"}  # off by default: it spends model capacity

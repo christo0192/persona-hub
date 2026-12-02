@@ -96,6 +96,12 @@ export interface HealthBody {
   model_paused_until?: unknown;
   model_health?: unknown;
   monitor_age_s?: unknown;
+  quote_pass_rate?: unknown;
+  quote_calls?: unknown;
+  lead_open_users_over?: unknown;
+  lead_open_max?: unknown;
+  access_check?: unknown;
+  access_check_differences?: unknown;
 }
 
 /** The JSON object inside a check's output, or null when there is none (Fly may not pass the
@@ -114,6 +120,10 @@ export function healthBody(output: string): HealthBody | null {
     }
   }
   return null;
+}
+
+function count(v: unknown): number | null {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
 }
 
 function minutes(v: unknown): number | null {
@@ -145,6 +155,18 @@ export function healthWarnings(output: string): string[] {
     } else if (w === "monitor_stale") {
       const m = minutes(body.monitor_age_s);
       out.push(m === null ? "the worker has not read its own status yet" : `the worker could not read its status for ${m} minutes (the database?)`);
+    } else if (w === "quote_pass_low") {
+      const r = body.quote_pass_rate;
+      const pct = typeof r === "number" && Number.isFinite(r) && r >= 0 && r <= 1 ? ` (${(100 * r).toFixed(1)}%)` : "";
+      out.push(`today's share of quotes that passed the verbatim check is under the alert threshold${pct}; see the Ops page, daily figures`);
+    } else if (w === "lead_open_burst") {
+      const n = count(body.lead_open_users_over);
+      const top = count(body.lead_open_max);
+      out.push(`${n ?? "some"} user(s) opened more leads in the last hour than the alert limit${top === null ? "" : ` (highest ${top})`}; see the access log on the Admin page`);
+    } else if (w === "access_check_failed") {
+      const n = count(body.access_check_differences);
+      const what = body.access_check === "error" ? "could not run" : `found ${n ?? "some"} user(s) whose lead access differs from the rules`;
+      out.push(`the nightly access check ${what}; see the Ops page, the housekeeping run`);
     } else {
       unknown += 1;
     }

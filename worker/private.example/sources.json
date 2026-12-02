@@ -37,6 +37,18 @@
       "where_equals": {"task_type": "Follow up"}
     }
   ],
+  "exports": {
+    "_note": "The nightly export of the app-owned tables (design 5.4): the destination of each table. Remove this object to switch the export off.",
+    "tables": {
+      "leadership_allowlist": "example-project.hub_results.leadership_allowlist",
+      "owner_alias": "example-project.hub_results.owner_alias_manual",
+      "promise_mark": "example-project.hub_results.promise_mark",
+      "program_fact": "example-project.hub_results.program_fact",
+      "playbook_snippet": "example-project.hub_results.playbook_snippet",
+      "erasure_suppression": "example-project.hub_results.erasure_suppression",
+      "access_log": "example-project.hub_results.access_log"
+    }
+  },
   "checks": {
     "inventory": {
       "projects": ["example-project"],

@@ -12,12 +12,18 @@ output) to alert a person. So:
   hours with a facts source configured (`facts_stale`), the oldest waiting analysis job older
   than its limit while the model is not paused (`queue_waiting`), the model health record
   failing (`model_health_failing`), and the conditions not read for a while because the
-  database did not answer (`monitor_stale`). A paused model is information (`info`:
-  `model_paused`, with `model_paused_until`), not a failure. A stale facts lane or a locked model
-  subscription must never get the worker killed in a loop, which a 503 would do.
+  database did not answer (`monitor_stale`). Also (design 7.8, 10.1, 10.2): today's share of
+  quotes that passed the verbatim check under its threshold once enough calls were read
+  (`quote_pass_low`), any one user with more lead opens in the last hour than the limit
+  (`lead_open_burst`), the last nightly access check finding a difference or failing to run
+  (`access_check_failed`), and the weekly quality audit's rolling persona agreement or objection
+  recall under its limit (`quality_persona_low`, `quality_objection_recall_low`). A paused model
+  is information (`info`: `model_paused`, with `model_paused_until`), not a failure. A stale facts
+  lane or a locked model subscription must never get the worker killed in a loop, which a 503
+  would do.
 
-The body holds names of loops and conditions, ages in seconds, counts and the pause time only,
-never lead data. Any other path is 404. Requests are not logged.
+The body holds names of loops and conditions, ages in seconds, counts, rates and the pause time
+only, never lead data and never who. Any other path is 404. Requests are not logged.
 """
 
 from __future__ import annotations
@@ -31,7 +37,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 HEALTH_PATH = "/healthz"
-WARNINGS = ("facts_stale", "queue_waiting", "model_health_failing", "monitor_stale")
+WARNINGS = (
+    "facts_stale", "queue_waiting", "model_health_failing", "monitor_stale", "quote_pass_low",
+    "lead_open_burst", "access_check_failed", "quality_persona_low", "quality_objection_recall_low",
+)  # fmt: skip
 INFO = ("model_paused",)
 
 
@@ -51,6 +60,19 @@ class MonitorReading:
     model_paused_until: str | None  # ISO time, or None
     model_health_status: str | None  # the last health record's status; None when none yet
     model_health_age_s: float | None
+    # design 7.8: today's (IST) analysed calls that checked at least one quote, and the share of
+    # checked quotes that passed (None when no quote was checked today)
+    quote_calls_today: int = 0
+    quote_pass_rate_today: float | None = None
+    # design 10.1: users over the lead-open limit in the last hour, and the highest count
+    lead_open_users_over: int = 0
+    lead_open_max: int = 0
+    # design 10.2: the last nightly access check: ok, failed (a difference) or error; None: never ran
+    access_check_status: str | None = None
+    access_check_differences: int = 0
+    # design 7.8: the weekly quality audit's rolling measures under their limits (flags it wrote)
+    quality_persona_low: bool = False
+    quality_recall_low: bool = False
 
 
 @dataclass(frozen=True)
@@ -58,6 +80,8 @@ class MonitorLimits:
     facts_max_age_s: float = 7200.0  # design 4.7: no good facts run in 2 hours
     queue_max_wait_s: float = 1800.0  # design 4.7: a call waiting over 30 minutes
     reading_max_age_s: float = 300.0  # the monitor loop reads every minute
+    quote_pass_min: float = 0.97  # design 7.8: alert if the daily quote pass rate is under 97%
+    quote_min_calls: int = 20  # no alert on a sample smaller than this many calls
 
 
 def _age(value: float | None, elapsed: float) -> int | None:
@@ -84,6 +108,18 @@ def conditions(reading: MonitorReading | None, now: float, limits: MonitorLimits
         warnings.append("model_health_failing")
     if elapsed > limits.reading_max_age_s:
         warnings.append("monitor_stale")
+    rate = reading.quote_pass_rate_today
+    enough = reading.quote_calls_today >= limits.quote_min_calls
+    if rate is not None and enough and rate < limits.quote_pass_min:
+        warnings.append("quote_pass_low")
+    if reading.lead_open_users_over > 0:
+        warnings.append("lead_open_burst")
+    if reading.access_check_status in ("failed", "error"):
+        warnings.append("access_check_failed")
+    if reading.quality_persona_low:
+        warnings.append("quality_persona_low")
+    if reading.quality_recall_low:
+        warnings.append("quality_objection_recall_low")
     if reading.model_paused:
         info.append("model_paused")
     return {
@@ -96,6 +132,12 @@ def conditions(reading: MonitorReading | None, now: float, limits: MonitorLimits
         "model_health": reading.model_health_status,
         "model_health_age_s": _age(reading.model_health_age_s, elapsed),
         "monitor_age_s": int(elapsed),
+        "quote_pass_rate": None if rate is None else round(rate, 4),
+        "quote_calls": reading.quote_calls_today,
+        "lead_open_users_over": reading.lead_open_users_over,
+        "lead_open_max": reading.lead_open_max,
+        "access_check": reading.access_check_status,
+        "access_check_differences": reading.access_check_differences,
     }
 
 

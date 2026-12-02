@@ -23,6 +23,7 @@ def test_defaults_without_any_environment() -> None:
     assert s.going_quiet_days == 3
     assert s.codex_bin in ("codex", "codex.cmd")
     assert s.codex_command == (s.codex_bin,)
+    assert (s.health_quote_pass_min, s.health_quote_min_calls, s.health_lead_opens_max) == (0.97, 20, 200)
 
 
 def test_values_are_read_and_typed(tmp_path: Path) -> None:
@@ -60,6 +61,9 @@ def test_values_are_read_and_typed(tmp_path: Path) -> None:
         ("HUB_LOG_LEVEL", "LOUD"),
         ("HUB_MODEL", "two words"),
         ("HUB_CODEX_BIN_ARGS", '"unclosed'),
+        ("HUB_HEALTH_QUOTE_PASS_MIN", "1.5"),
+        ("HUB_HEALTH_QUOTE_MIN_CALLS", "0"),
+        ("HUB_HEALTH_LEAD_OPENS_MAX", "lots"),
     ],
 )
 def test_invalid_values_name_the_variable(name: str, value: str) -> None:

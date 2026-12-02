@@ -21,7 +21,9 @@ with invented names.
         "people_active": ["..."]               lower-case HR employment statuses meaning active
       },
       "activity": [ ... ],                     CRM activity sources, none by default (below)
-      "checks": { ... }                        names the data checks need (hub_worker.checks)
+      "checks": { ... },                       names the data checks need (hub_worker.checks)
+      "exports": {"tables": {...}}             optional: where the nightly export writes
+                                               (hub_worker.app_export; without it the export is off)
     }
 
 An activity source is a small declared mapping, so adding one is configuration plus a test:

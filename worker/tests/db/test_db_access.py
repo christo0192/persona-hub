@@ -184,25 +184,32 @@ def test_prune_removes_only_expired_rows(wconn, su):
         )
     with transaction(wconn):
         counts = wconn.execute("select worker.prune_retention()").fetchone()[0]
-    assert counts == {"rate_counter": 1, "access_log": 1, "lead_insight_history": 1}
+    assert counts == {"rate_counter": 1, "access_log": 1, "lead_insight_history": 1, "quality_audit": 0}
     assert su.execute("select count(*) from private.rate_counter").fetchone()[0] == 1
     assert su.execute("select count(*) from private.access_log").fetchone()[0] == 1
     assert su.execute("select count(*) from private.lead_insight_history").fetchone()[0] == 2
     with transaction(wconn):
         again = wconn.execute("select worker.prune_retention()").fetchone()[0]
-    assert again == {"rate_counter": 0, "access_log": 0, "lead_insight_history": 0}
+    assert again == {"rate_counter": 0, "access_log": 0, "lead_insight_history": 0, "quality_audit": 0}
     su.execute("delete from private.rate_counter")
     su.execute("delete from private.access_log")
 
 
-def test_prune_is_the_only_function_the_worker_can_call(su):
+def test_the_worker_can_call_only_its_own_narrow_functions(su):
     rows = su.execute(
         """select n.nspname, p.proname
              from pg_proc p join pg_namespace n on n.oid = p.pronamespace
             where has_function_privilege('hub_worker', p.oid, 'execute')
-              and n.nspname in ('private', 'api', 'app', 'worker')"""
+              and n.nspname in ('private', 'api', 'app', 'worker')
+            order by 2"""
     ).fetchall()
-    assert rows == [("worker", "prune_retention")]
+    assert rows == [
+        ("worker", "access_check"),
+        ("worker", "export_access_log"),
+        ("worker", "export_rows"),
+        ("worker", "lead_open_burst"),
+        ("worker", "prune_retention"),
+    ]
 
 
 def test_transient_classification():
