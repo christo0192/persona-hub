@@ -224,6 +224,43 @@ transcript text, no names of people; pods are numbered, not named) and prints on
 check. Checks need `sources.json` (with its `checks` section for the CRM checks) and, for V1 to
 V7, `HUB_BQ_TRANSCRIPT_TABLE`; a check whose settings are missing is skipped and says so.
 
+### Importing the earlier analysis
+
+`python -m hub_worker.analysis_import` (design 4.4 steps 5 and 6; not the facts backfill above)
+loads an earlier, approved whole-lead analysis from local files into the tables the app reads,
+in the same shapes the job runner writes. It has two parts, run in this order:
+
+```powershell
+cd worker
+# 1. reference content: persona definitions -> app.persona, taxonomy labels -> app.taxonomy_label
+.venv\Scripts\python -m hub_worker.analysis_import reference --dry-run --admin-url <administrator url>
+.venv\Scripts\python -m hub_worker.analysis_import reference --admin-url <administrator url>
+# 2. per-lead results, as hub_worker (HUB_DATABASE_URL)
+.venv\Scripts\python -m hub_worker.analysis_import leads --dry-run
+.venv\Scripts\python -m hub_worker.analysis_import leads [--limit 50] [--batch-size 200]
+```
+
+- `reference` is a provisioning step: the worker role cannot write those tables, so it takes an
+  administrator connection (`--admin-url` or `HUB_ADMIN_DATABASE_URL`). It upserts by key, never
+  deletes, and prints added / changed / unchanged.
+- `leads` first counts the input's totals (leads, enrolled, each persona's leads, enrolled and
+  provisional, the four groups) and compares them with the expected totals; any difference stops
+  it before anything is written, naming the measure. It then writes `lead_persona`,
+  `lead_insight` (the card with the earlier `situation` paragraph, no story), `lead_item` and
+  `objection_exchange`, stamped with the earlier run's model, method and as-of date (no promises),
+  in batches of leads, one transaction each; counts again from the database; and on a full run
+  writes `persona_stat` for the as-of day. Every text passes the masking leak scan and the live
+  length and character rules, or its row is dropped and counted by reason. Only allowlisted
+  fields are read from the files.
+- A lead must already exist (the facts sync loads it): a missing, removed or erased lead is
+  counted and skipped. A lead with results from the live job (a `call_analysis` row, or a card,
+  persona or item stamped by another model or method) is never overwritten. Running it again
+  writes nothing; after a failed batch, run it again to resume.
+- The input file paths, the stamp and the expected totals are private: `analysis_import.json`
+  and `analysis_import_expected.json` in the private directory (shapes in
+  `worker/private.example/`, which holds an invented miniature run; format in
+  `worker/src/hub_worker/analysis_import/config.py`). It prints counts and codes only.
+
 ### Running the worker tests
 
 ```powershell

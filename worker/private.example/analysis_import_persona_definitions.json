@@ -1,0 +1,63 @@
+{
+ "personas": [
+  {
+   "id": "P91",
+   "name": "The Example Restarter",
+   "one_liner": "Invented one-line description of P91.",
+   "defining_rule": "Invented rule text for P91.",
+   "discovery_questions": [
+    "Invented question one for P91?",
+    "Invented question two for P91?"
+   ],
+   "how_to_sell": "Invented selling note for P91.",
+   "call_ids": [
+    "EXC-990001-1"
+   ]
+  },
+  {
+   "id": "P92",
+   "name": "The Example Climber",
+   "one_liner": "Invented one-line description of P92.",
+   "defining_rule": "Invented rule text for P92.",
+   "discovery_questions": [
+    "Invented question one for P92?",
+    "Invented question two for P92?"
+   ],
+   "how_to_sell": "Invented selling note for P92.",
+   "call_ids": [
+    "EXC-990001-1"
+   ]
+  },
+  {
+   "id": "P93",
+   "name": "The Example Explorer",
+   "one_liner": "Invented one-line description of P93.",
+   "defining_rule": "Invented rule text for P93.",
+   "discovery_questions": [
+    "Invented question one for P93?",
+    "Invented question two for P93?"
+   ],
+   "how_to_sell": "Invented selling note for P93.",
+   "call_ids": [
+    "EXC-990001-1"
+   ]
+  },
+  {
+   "id": "P94",
+   "name": "The Example Mover",
+   "one_liner": "Invented one-line description of P94.",
+   "defining_rule": "Invented rule text for P94.",
+   "discovery_questions": [
+    "Invented question one for P94?",
+    "Invented question two for P94?"
+   ],
+   "how_to_sell": "Invented selling note for P94.",
+   "call_ids": [
+    "EXC-990001-1"
+   ]
+  }
+ ],
+ "_meta": {
+  "model": "invented"
+ }
+}

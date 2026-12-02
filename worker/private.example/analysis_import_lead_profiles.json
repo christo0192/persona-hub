@@ -1,0 +1,4332 @@
+{
+ "990001": {
+  "lead_id": "990001",
+  "n_calls_read": 2,
+  "n_calls_total": 2,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E01"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Restarter",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 1: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990001-1",
+    "time": "2026-08-03 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990001-2",
+    "time": "2026-08-04 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990001-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 1.",
+     "minute": 2.5,
+     "cat": "PAIN_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990001-1",
+     "call_no": 2,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 1.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990001-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 1.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990001-1",
+     "call_no": 2,
+     "what": "invented goal",
+     "quote": "Invented goal words 1.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990001-1",
+     "call_no": 2,
+     "what": "invented objection",
+     "quote": "Invented objection words 1.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "pushback",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 1?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990002": {
+  "lead_id": "990002",
+  "n_calls_read": 3,
+  "n_calls_total": 3,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E01"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Restarter",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 2: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990002-1",
+    "time": "2026-08-04 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990002-2",
+    "time": "2026-08-05 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 3,
+    "call_id": "EXC-990002-3",
+    "time": "2026-08-06 13:15:00",
+    "minutes": 12.0,
+    "chars": 4300,
+    "summary": "Invented call 3: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990002-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 2.",
+     "minute": 2.5,
+     "cat": "PAIN_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990002-1",
+     "call_no": 3,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 2.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990002-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 2.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990002-1",
+     "call_no": 3,
+     "what": "invented goal",
+     "quote": "Invented goal words 2.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990002-1",
+     "call_no": 3,
+     "what": "invented objection",
+     "quote": "Invented objection words 2.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "neutral",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 2?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990003": {
+  "lead_id": "990003",
+  "n_calls_read": 1,
+  "n_calls_total": 1,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E01"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Restarter",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 3: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990003-1",
+    "time": "2026-08-05 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990003-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 3.",
+     "minute": 2.5,
+     "cat": "PAIN_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990003-1",
+     "call_no": 1,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 3.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990003-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 3.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990003-1",
+     "call_no": 1,
+     "what": "invented goal",
+     "quote": "Invented goal words 3.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990003-1",
+     "call_no": 1,
+     "what": "invented objection",
+     "quote": "Invented objection words 3.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "unanswered",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 3?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990004": {
+  "lead_id": "990004",
+  "n_calls_read": 2,
+  "n_calls_total": 2,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E01"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Restarter",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 4: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990004-1",
+    "time": "2026-08-06 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990004-2",
+    "time": "2026-08-07 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990004-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 4.",
+     "minute": 2.5,
+     "cat": "PAIN_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990004-1",
+     "call_no": 2,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 4.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990004-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 4.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990004-1",
+     "call_no": 2,
+     "what": "invented goal",
+     "quote": "Invented goal words 4.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990004-1",
+     "call_no": 2,
+     "what": "invented objection",
+     "quote": "Invented objection words 4.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "advanced",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 4?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990005": {
+  "lead_id": "990005",
+  "n_calls_read": 3,
+  "n_calls_total": 3,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E01"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Restarter",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 5: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990005-1",
+    "time": "2026-08-07 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990005-2",
+    "time": "2026-08-08 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 3,
+    "call_id": "EXC-990005-3",
+    "time": "2026-08-09 13:15:00",
+    "minutes": 12.0,
+    "chars": 4300,
+    "summary": "Invented call 3: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990005-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 5.",
+     "minute": 2.5,
+     "cat": "PAIN_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990005-1",
+     "call_no": 3,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 5.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990005-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 5.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990005-1",
+     "call_no": 3,
+     "what": "invented goal",
+     "quote": "Invented goal words 5.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990005-1",
+     "call_no": 3,
+     "what": "invented objection",
+     "quote": "Invented objection words 5.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "pushback",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    },
+    {
+     "id": "OBJ-990005-2",
+     "call_no": 1,
+     "what": "invented uncoded objection",
+     "quote": "Invented other objection 5.",
+     "minute": 9.0,
+     "response": "",
+     "outcome": "neutral",
+     "cat": "none",
+     "tag": "contested",
+     "theme": "No matching category"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 5?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990006": {
+  "lead_id": "990006",
+  "n_calls_read": 1,
+  "n_calls_total": 1,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E01"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Restarter",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 6: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990006-1",
+    "time": "2026-08-08 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990006-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 6.",
+     "minute": 2.5,
+     "cat": "PAIN_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990006-1",
+     "call_no": 1,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 6.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990006-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 6.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990006-1",
+     "call_no": 1,
+     "what": "invented goal",
+     "quote": "Invented goal words 6.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990006-1",
+     "call_no": 1,
+     "what": "invented objection",
+     "quote": "Invented objection words 6.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "neutral",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 6?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990007": {
+  "lead_id": "990007",
+  "n_calls_read": 2,
+  "n_calls_total": 2,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E01"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Restarter",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 7: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990007-1",
+    "time": "2026-08-09 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990007-2",
+    "time": "2026-08-10 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990007-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 7.",
+     "minute": 2.5,
+     "cat": "PAIN_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    },
+    {
+     "id": "PAIN-990007-2",
+     "call_no": 1,
+     "what": "invented confirmed pain",
+     "quote": "Invented combined quote.",
+     "minute": 3.0,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme",
+     "recovered": true,
+     "kind": "confirmed_summary",
+     "advisor_quote": "Invented advisor summary of the problem.",
+     "lead_quote": "Yes, that is right."
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990007-1",
+     "call_no": 2,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 7.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990007-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 7.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990007-1",
+     "call_no": 2,
+     "what": "invented goal",
+     "quote": "Invented goal words 7.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990007-1",
+     "call_no": 2,
+     "what": "invented objection",
+     "quote": "Invented objection words 7.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "unanswered",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 7?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990008": {
+  "lead_id": "990008",
+  "n_calls_read": 3,
+  "n_calls_total": 3,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E01"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Restarter",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 8: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990008-1",
+    "time": "2026-08-10 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990008-2",
+    "time": "2026-08-11 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 3,
+    "call_id": "EXC-990008-3",
+    "time": "2026-08-12 13:15:00",
+    "minutes": 12.0,
+    "chars": 4300,
+    "summary": "Invented call 3: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990008-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 8.",
+     "minute": 2.5,
+     "cat": "PAIN_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990008-1",
+     "call_no": 3,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 8.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990008-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 8.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990008-1",
+     "call_no": 3,
+     "what": "invented goal",
+     "quote": "Invented goal words 8.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990008-1",
+     "call_no": 3,
+     "what": "invented objection",
+     "quote": "Invented objection words 8.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "advanced",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 8?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990009": {
+  "lead_id": "990009",
+  "n_calls_read": 1,
+  "n_calls_total": 1,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E02"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Climber",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 9: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990009-1",
+    "time": "2026-08-11 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990009-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 9.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990009-1",
+     "call_no": 1,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 9.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990009-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 9.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990009-1",
+     "call_no": 1,
+     "what": "invented goal",
+     "quote": "Invented goal words 9.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990009-1",
+     "call_no": 1,
+     "what": "invented objection",
+     "quote": "Invented objection words 9.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "pushback",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 9?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990010": {
+  "lead_id": "990010",
+  "n_calls_read": 2,
+  "n_calls_total": 2,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E02"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Climber",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 10: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990010-1",
+    "time": "2026-08-12 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990010-2",
+    "time": "2026-08-13 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990010-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 10.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990010-1",
+     "call_no": 2,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 10.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990010-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 10.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990010-1",
+     "call_no": 2,
+     "what": "invented goal",
+     "quote": "Invented goal words 10.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990010-1",
+     "call_no": 2,
+     "what": "invented objection",
+     "quote": "Invented objection words 10.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "neutral",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    },
+    {
+     "id": "OBJ-990010-2",
+     "call_no": 1,
+     "what": "invented uncoded objection",
+     "quote": "Invented other objection 10.",
+     "minute": 9.0,
+     "response": "",
+     "outcome": "neutral",
+     "cat": "none",
+     "tag": "contested",
+     "theme": "No matching category"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 10?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990011": {
+  "lead_id": "990011",
+  "n_calls_read": 3,
+  "n_calls_total": 3,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E02"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Climber",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 11: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990011-1",
+    "time": "2026-08-13 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990011-2",
+    "time": "2026-08-14 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 3,
+    "call_id": "EXC-990011-3",
+    "time": "2026-08-15 13:15:00",
+    "minutes": 12.0,
+    "chars": 4300,
+    "summary": "Invented call 3: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990011-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 11.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990011-1",
+     "call_no": 3,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 11.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990011-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 11.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990011-1",
+     "call_no": 3,
+     "what": "invented goal",
+     "quote": "Invented goal words 11.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990011-1",
+     "call_no": 3,
+     "what": "invented objection",
+     "quote": "Invented objection words 11.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "unanswered",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 11?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990012": {
+  "lead_id": "990012",
+  "n_calls_read": 1,
+  "n_calls_total": 1,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E02"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Climber",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 12: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990012-1",
+    "time": "2026-08-14 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990012-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 12.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990012-1",
+     "call_no": 1,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 12.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990012-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 12.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990012-1",
+     "call_no": 1,
+     "what": "invented goal",
+     "quote": "Invented goal words 12.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990012-1",
+     "call_no": 1,
+     "what": "invented objection",
+     "quote": "Invented objection words 12.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "advanced",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 12?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990013": {
+  "lead_id": "990013",
+  "n_calls_read": 2,
+  "n_calls_total": 2,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E02"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Climber",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 13: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990013-1",
+    "time": "2026-08-15 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990013-2",
+    "time": "2026-08-16 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990013-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 13.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990013-1",
+     "call_no": 2,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 13.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990013-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 13.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990013-1",
+     "call_no": 2,
+     "what": "invented goal",
+     "quote": "Invented goal words 13.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990013-1",
+     "call_no": 2,
+     "what": "invented objection",
+     "quote": "Invented objection words 13.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "pushback",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 13?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990014": {
+  "lead_id": "990014",
+  "n_calls_read": 3,
+  "n_calls_total": 3,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E02"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Climber",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 14: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990014-1",
+    "time": "2026-08-16 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990014-2",
+    "time": "2026-08-17 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 3,
+    "call_id": "EXC-990014-3",
+    "time": "2026-08-18 13:15:00",
+    "minutes": 12.0,
+    "chars": 4300,
+    "summary": "Invented call 3: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990014-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 14.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    },
+    {
+     "id": "PAIN-990014-2",
+     "call_no": 1,
+     "what": "invented confirmed pain",
+     "quote": "Invented combined quote.",
+     "minute": 3.0,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme",
+     "recovered": true,
+     "kind": "confirmed_summary",
+     "advisor_quote": "Invented advisor summary of the problem.",
+     "lead_quote": "Yes, that is right."
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990014-1",
+     "call_no": 3,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 14.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990014-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 14.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990014-1",
+     "call_no": 3,
+     "what": "invented goal",
+     "quote": "Invented goal words 14.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990014-1",
+     "call_no": 3,
+     "what": "invented objection",
+     "quote": "Invented objection words 14.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "neutral",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 14?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990015": {
+  "lead_id": "990015",
+  "n_calls_read": 1,
+  "n_calls_total": 1,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E02"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Climber",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 15: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990015-1",
+    "time": "2026-08-17 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990015-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 15.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990015-1",
+     "call_no": 1,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 15.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990015-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 15.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990015-1",
+     "call_no": 1,
+     "what": "invented goal",
+     "quote": "Invented goal words 15.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990015-1",
+     "call_no": 1,
+     "what": "invented objection",
+     "quote": "Invented objection words 15.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "unanswered",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    },
+    {
+     "id": "OBJ-990015-2",
+     "call_no": 1,
+     "what": "invented uncoded objection",
+     "quote": "Invented other objection 15.",
+     "minute": 9.0,
+     "response": "",
+     "outcome": "neutral",
+     "cat": "none",
+     "tag": "contested",
+     "theme": "No matching category"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 15?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990016": {
+  "lead_id": "990016",
+  "n_calls_read": 2,
+  "n_calls_total": 2,
+  "anchor": {
+   "type": "motivation",
+   "category": "MOT_E03"
+  },
+  "anchor_call_no": 2,
+  "motivations": [
+   "MOT_E03"
+  ],
+  "persona": "Example Explorer",
+  "how": "motivation",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 16: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990016-1",
+    "time": "2026-08-18 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990016-2",
+    "time": "2026-08-19 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990016-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 16.",
+     "minute": 2.5,
+     "cat": "none",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990016-1",
+     "call_no": 2,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 16.",
+     "minute": 4.0,
+     "cat": "MOT_E03",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990016-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 16.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990016-1",
+     "call_no": 2,
+     "what": "invented goal",
+     "quote": "Invented goal words 16.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990016-1",
+     "call_no": 2,
+     "what": "invented objection",
+     "quote": "Invented objection words 16.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "advanced",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 16?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990017": {
+  "lead_id": "990017",
+  "n_calls_read": 3,
+  "n_calls_total": 3,
+  "anchor": {
+   "type": "motivation",
+   "category": "MOT_E03"
+  },
+  "anchor_call_no": 3,
+  "motivations": [
+   "MOT_E03"
+  ],
+  "persona": "Example Explorer",
+  "how": "motivation",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 17: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990017-1",
+    "time": "2026-08-19 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990017-2",
+    "time": "2026-08-20 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 3,
+    "call_id": "EXC-990017-3",
+    "time": "2026-08-21 13:15:00",
+    "minutes": 12.0,
+    "chars": 4300,
+    "summary": "Invented call 3: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990017-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 17.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990017-1",
+     "call_no": 3,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 17.",
+     "minute": 4.0,
+     "cat": "MOT_E03",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990017-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 17.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990017-1",
+     "call_no": 3,
+     "what": "invented goal",
+     "quote": "Invented goal words 17.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990017-1",
+     "call_no": 3,
+     "what": "invented objection",
+     "quote": "Invented objection words 17.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "pushback",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 17?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990018": {
+  "lead_id": "990018",
+  "n_calls_read": 1,
+  "n_calls_total": 1,
+  "anchor": {
+   "type": "motivation",
+   "category": "MOT_E03"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E03"
+  ],
+  "persona": "Example Explorer",
+  "how": "motivation",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 18: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990018-1",
+    "time": "2026-08-20 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990018-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 18.",
+     "minute": 2.5,
+     "cat": "none",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990018-1",
+     "call_no": 1,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 18.",
+     "minute": 4.0,
+     "cat": "MOT_E03",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990018-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 18.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990018-1",
+     "call_no": 1,
+     "what": "invented goal",
+     "quote": "Invented goal words 18.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990018-1",
+     "call_no": 1,
+     "what": "invented objection",
+     "quote": "Invented objection words 18.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "neutral",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 18?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990019": {
+  "lead_id": "990019",
+  "n_calls_read": 2,
+  "n_calls_total": 2,
+  "anchor": {
+   "type": "motivation",
+   "category": "MOT_E03"
+  },
+  "anchor_call_no": 2,
+  "motivations": [
+   "MOT_E03"
+  ],
+  "persona": "Example Explorer",
+  "how": "motivation",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 19: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990019-1",
+    "time": "2026-08-21 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990019-2",
+    "time": "2026-08-22 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990019-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 19.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990019-1",
+     "call_no": 2,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 19.",
+     "minute": 4.0,
+     "cat": "MOT_E03",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990019-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 19.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990019-1",
+     "call_no": 2,
+     "what": "invented goal",
+     "quote": "Invented goal words 19.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990019-1",
+     "call_no": 2,
+     "what": "invented objection",
+     "quote": "Invented objection words 19.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "unanswered",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 19?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990020": {
+  "lead_id": "990020",
+  "n_calls_read": 3,
+  "n_calls_total": 3,
+  "anchor": {
+   "type": "motivation",
+   "category": "MOT_E03"
+  },
+  "anchor_call_no": 3,
+  "motivations": [
+   "MOT_E03"
+  ],
+  "persona": "Example Explorer",
+  "how": "motivation",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 20: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990020-1",
+    "time": "2026-08-02 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990020-2",
+    "time": "2026-08-03 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 3,
+    "call_id": "EXC-990020-3",
+    "time": "2026-08-04 13:15:00",
+    "minutes": 12.0,
+    "chars": 4300,
+    "summary": "Invented call 3: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990020-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 20.",
+     "minute": 2.5,
+     "cat": "none",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990020-1",
+     "call_no": 3,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 20.",
+     "minute": 4.0,
+     "cat": "MOT_E03",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990020-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 20.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990020-1",
+     "call_no": 3,
+     "what": "invented goal",
+     "quote": "Invented goal words 20.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990020-1",
+     "call_no": 3,
+     "what": "invented objection",
+     "quote": "Invented objection words 20.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "advanced",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    },
+    {
+     "id": "OBJ-990020-2",
+     "call_no": 1,
+     "what": "invented uncoded objection",
+     "quote": "Invented other objection 20.",
+     "minute": 9.0,
+     "response": "",
+     "outcome": "neutral",
+     "cat": "none",
+     "tag": "contested",
+     "theme": "No matching category"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 20?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990021": {
+  "lead_id": "990021",
+  "n_calls_read": 1,
+  "n_calls_total": 1,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E03"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Mover",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 21: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990021-1",
+    "time": "2026-08-03 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990021-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 21.",
+     "minute": 2.5,
+     "cat": "PAIN_E03",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    },
+    {
+     "id": "PAIN-990021-2",
+     "call_no": 1,
+     "what": "invented confirmed pain",
+     "quote": "Invented combined quote.",
+     "minute": 3.0,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme",
+     "recovered": true,
+     "kind": "confirmed_summary",
+     "advisor_quote": "Invented advisor summary of the problem.",
+     "lead_quote": "Yes, that is right."
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990021-1",
+     "call_no": 1,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 21.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990021-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 21.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990021-1",
+     "call_no": 1,
+     "what": "invented goal",
+     "quote": "Invented goal words 21.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990021-1",
+     "call_no": 1,
+     "what": "invented objection",
+     "quote": "Invented objection words 21.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "pushback",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 21?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990022": {
+  "lead_id": "990022",
+  "n_calls_read": 2,
+  "n_calls_total": 2,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E03"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Mover",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 22: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990022-1",
+    "time": "2026-08-04 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990022-2",
+    "time": "2026-08-05 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990022-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 22.",
+     "minute": 2.5,
+     "cat": "PAIN_E03",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990022-1",
+     "call_no": 2,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 22.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990022-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 22.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990022-1",
+     "call_no": 2,
+     "what": "invented goal",
+     "quote": "Invented goal words 22.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990022-1",
+     "call_no": 2,
+     "what": "invented objection",
+     "quote": "Invented objection words 22.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "neutral",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 22?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990023": {
+  "lead_id": "990023",
+  "n_calls_read": 3,
+  "n_calls_total": 3,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E03"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Mover",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 23: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990023-1",
+    "time": "2026-08-05 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990023-2",
+    "time": "2026-08-06 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 3,
+    "call_id": "EXC-990023-3",
+    "time": "2026-08-07 13:15:00",
+    "minutes": 12.0,
+    "chars": 4300,
+    "summary": "Invented call 3: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990023-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 23.",
+     "minute": 2.5,
+     "cat": "PAIN_E03",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990023-1",
+     "call_no": 3,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 23.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990023-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 23.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990023-1",
+     "call_no": 3,
+     "what": "invented goal",
+     "quote": "Invented goal words 23.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990023-1",
+     "call_no": 3,
+     "what": "invented objection",
+     "quote": "Invented objection words 23.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "unanswered",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 23?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990024": {
+  "lead_id": "990024",
+  "n_calls_read": 1,
+  "n_calls_total": 1,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E03"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Mover",
+  "how": "pain",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 24: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990024-1",
+    "time": "2026-08-06 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990024-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 24.",
+     "minute": 2.5,
+     "cat": "PAIN_E03",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990024-1",
+     "call_no": 1,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 24.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990024-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 24.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990024-1",
+     "call_no": 1,
+     "what": "invented goal",
+     "quote": "Invented goal words 24.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990024-1",
+     "call_no": 1,
+     "what": "invented objection",
+     "quote": "Invented objection words 24.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "advanced",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 24?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990025": {
+  "lead_id": "990025",
+  "n_calls_read": 2,
+  "n_calls_total": 2,
+  "anchor": {
+   "type": "insufficient_signal",
+   "category": null
+  },
+  "anchor_call_no": null,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Restarter",
+  "how": "tiebreak",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 25: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990025-1",
+    "time": "2026-08-07 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990025-2",
+    "time": "2026-08-08 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990025-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 25.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990025-1",
+     "call_no": 2,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 25.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990025-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 25.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990025-1",
+     "call_no": 2,
+     "what": "invented goal",
+     "quote": "Invented goal words 25.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990025-1",
+     "call_no": 2,
+     "what": "invented objection",
+     "quote": "Invented objection words 25.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "pushback",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    },
+    {
+     "id": "OBJ-990025-2",
+     "call_no": 1,
+     "what": "invented uncoded objection",
+     "quote": "Invented other objection 25.",
+     "minute": 9.0,
+     "response": "",
+     "outcome": "neutral",
+     "cat": "none",
+     "tag": "contested",
+     "theme": "No matching category"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 25?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990026": {
+  "lead_id": "990026",
+  "n_calls_read": 3,
+  "n_calls_total": 3,
+  "anchor": {
+   "type": "insufficient_signal",
+   "category": null
+  },
+  "anchor_call_no": null,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Restarter",
+  "how": "tiebreak",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 26: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990026-1",
+    "time": "2026-08-08 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990026-2",
+    "time": "2026-08-09 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 3,
+    "call_id": "EXC-990026-3",
+    "time": "2026-08-10 13:15:00",
+    "minutes": 12.0,
+    "chars": 4300,
+    "summary": "Invented call 3: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990026-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 26.",
+     "minute": 2.5,
+     "cat": "none",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990026-1",
+     "call_no": 3,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 26.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990026-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 26.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990026-1",
+     "call_no": 3,
+     "what": "invented goal",
+     "quote": "Invented goal words 26.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990026-1",
+     "call_no": 3,
+     "what": "invented objection",
+     "quote": "Invented objection words 26.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "neutral",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 26?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990027": {
+  "lead_id": "990027",
+  "n_calls_read": 1,
+  "n_calls_total": 1,
+  "anchor": {
+   "type": "insufficient_signal",
+   "category": null
+  },
+  "anchor_call_no": null,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Climber",
+  "how": "tiebreak",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 27: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990027-1",
+    "time": "2026-08-09 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990027-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 27.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990027-1",
+     "call_no": 1,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 27.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990027-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 27.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990027-1",
+     "call_no": 1,
+     "what": "invented goal",
+     "quote": "Invented goal words 27.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990027-1",
+     "call_no": 1,
+     "what": "invented objection",
+     "quote": "Invented objection words 27.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "unanswered",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 27?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990028": {
+  "lead_id": "990028",
+  "n_calls_read": 2,
+  "n_calls_total": 2,
+  "anchor": {
+   "type": "insufficient_signal",
+   "category": null
+  },
+  "anchor_call_no": null,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Explorer",
+  "how": "tiebreak",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 28: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990028-1",
+    "time": "2026-08-10 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990028-2",
+    "time": "2026-08-11 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990028-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 28.",
+     "minute": 2.5,
+     "cat": "none",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    },
+    {
+     "id": "PAIN-990028-2",
+     "call_no": 1,
+     "what": "invented confirmed pain",
+     "quote": "Invented combined quote.",
+     "minute": 3.0,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme",
+     "recovered": true,
+     "kind": "confirmed_summary",
+     "advisor_quote": "Invented advisor summary of the problem.",
+     "lead_quote": "Yes, that is right."
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990028-1",
+     "call_no": 2,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 28.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990028-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 28.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990028-1",
+     "call_no": 2,
+     "what": "invented goal",
+     "quote": "Invented goal words 28.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990028-1",
+     "call_no": 2,
+     "what": "invented objection",
+     "quote": "Invented objection words 28.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "advanced",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 28?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990029": {
+  "lead_id": "990029",
+  "n_calls_read": 3,
+  "n_calls_total": 3,
+  "anchor": {
+   "type": "insufficient_signal",
+   "category": null
+  },
+  "anchor_call_no": null,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Explorer",
+  "how": "tiebreak",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 29: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990029-1",
+    "time": "2026-08-11 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990029-2",
+    "time": "2026-08-12 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 3,
+    "call_id": "EXC-990029-3",
+    "time": "2026-08-13 13:15:00",
+    "minutes": 12.0,
+    "chars": 4300,
+    "summary": "Invented call 3: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990029-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 29.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990029-1",
+     "call_no": 3,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 29.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990029-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 29.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990029-1",
+     "call_no": 3,
+     "what": "invented goal",
+     "quote": "Invented goal words 29.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990029-1",
+     "call_no": 3,
+     "what": "invented objection",
+     "quote": "Invented objection words 29.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "pushback",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 29?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990030": {
+  "lead_id": "990030",
+  "n_calls_read": 1,
+  "n_calls_total": 1,
+  "anchor": {
+   "type": "insufficient_signal",
+   "category": null
+  },
+  "anchor_call_no": null,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Example Explorer",
+  "how": "tiebreak",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 30: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990030-1",
+    "time": "2026-08-12 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990030-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 30.",
+     "minute": 2.5,
+     "cat": "none",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990030-1",
+     "call_no": 1,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 30.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990030-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 30.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990030-1",
+     "call_no": 1,
+     "what": "invented goal",
+     "quote": "Invented goal words 30.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990030-1",
+     "call_no": 1,
+     "what": "invented objection",
+     "quote": "Invented objection words 30.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "neutral",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    },
+    {
+     "id": "OBJ-990030-2",
+     "call_no": 1,
+     "what": "invented uncoded objection",
+     "quote": "Invented other objection 30.",
+     "minute": 9.0,
+     "response": "",
+     "outcome": "neutral",
+     "cat": "none",
+     "tag": "contested",
+     "theme": "No matching category"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 30?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990031": {
+  "lead_id": "990031",
+  "n_calls_read": 2,
+  "n_calls_total": 2,
+  "anchor": {
+   "type": "insufficient_signal",
+   "category": null
+  },
+  "anchor_call_no": null,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "No clear persona",
+  "how": "no_clear_persona",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 31: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990031-1",
+    "time": "2026-08-13 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990031-2",
+    "time": "2026-08-14 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990031-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 31.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990031-1",
+     "call_no": 2,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 31.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990031-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 31.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990031-1",
+     "call_no": 2,
+     "what": "invented goal",
+     "quote": "Invented goal words 31.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990031-1",
+     "call_no": 2,
+     "what": "invented objection",
+     "quote": "Invented objection words 31.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "unanswered",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 31?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990032": {
+  "lead_id": "990032",
+  "n_calls_read": 3,
+  "n_calls_total": 3,
+  "anchor": {
+   "type": "insufficient_signal",
+   "category": null
+  },
+  "anchor_call_no": null,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "No clear persona",
+  "how": "no_clear_persona",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 32: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990032-1",
+    "time": "2026-08-14 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990032-2",
+    "time": "2026-08-15 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 3,
+    "call_id": "EXC-990032-3",
+    "time": "2026-08-16 13:15:00",
+    "minutes": 12.0,
+    "chars": 4300,
+    "summary": "Invented call 3: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990032-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 32.",
+     "minute": 2.5,
+     "cat": "none",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990032-1",
+     "call_no": 3,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 32.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990032-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 32.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990032-1",
+     "call_no": 3,
+     "what": "invented goal",
+     "quote": "Invented goal words 32.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990032-1",
+     "call_no": 3,
+     "what": "invented objection",
+     "quote": "Invented objection words 32.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "advanced",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 32?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990033": {
+  "lead_id": "990033",
+  "n_calls_read": 1,
+  "n_calls_total": 1,
+  "anchor": {
+   "type": "insufficient_signal",
+   "category": null
+  },
+  "anchor_call_no": null,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "No clear persona",
+  "how": "no_clear_persona",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 33: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990033-1",
+    "time": "2026-08-15 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990033-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 33.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990033-1",
+     "call_no": 1,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 33.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990033-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 33.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990033-1",
+     "call_no": 1,
+     "what": "invented goal",
+     "quote": "Invented goal words 33.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990033-1",
+     "call_no": 1,
+     "what": "invented objection",
+     "quote": "Invented objection words 33.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "pushback",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 33?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990034": {
+  "lead_id": "990034",
+  "n_calls_read": 2,
+  "n_calls_total": 2,
+  "anchor": {
+   "type": "insufficient_signal",
+   "category": null
+  },
+  "anchor_call_no": null,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Logistics only",
+  "how": "logistics_only",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 34: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990034-1",
+    "time": "2026-08-16 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990034-2",
+    "time": "2026-08-17 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990034-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 34.",
+     "minute": 2.5,
+     "cat": "none",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990034-1",
+     "call_no": 2,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 34.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990034-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 34.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990034-1",
+     "call_no": 2,
+     "what": "invented goal",
+     "quote": "Invented goal words 34.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990034-1",
+     "call_no": 2,
+     "what": "invented objection",
+     "quote": "Invented objection words 34.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "neutral",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 34?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990035": {
+  "lead_id": "990035",
+  "n_calls_read": 3,
+  "n_calls_total": 3,
+  "anchor": {
+   "type": "insufficient_signal",
+   "category": null
+  },
+  "anchor_call_no": null,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "Logistics only",
+  "how": "logistics_only",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 35: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990035-1",
+    "time": "2026-08-17 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 2,
+    "call_id": "EXC-990035-2",
+    "time": "2026-08-18 12:15:00",
+    "minutes": 7.5,
+    "chars": 4200,
+    "summary": "Invented call 2: the example lead talked about the course and the next step."
+   },
+   {
+    "no": 3,
+    "call_id": "EXC-990035-3",
+    "time": "2026-08-19 13:15:00",
+    "minutes": 12.0,
+    "chars": 4300,
+    "summary": "Invented call 3: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990035-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 35.",
+     "minute": 2.5,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    },
+    {
+     "id": "PAIN-990035-2",
+     "call_no": 1,
+     "what": "invented confirmed pain",
+     "quote": "Invented combined quote.",
+     "minute": 3.0,
+     "cat": "PAIN_E02",
+     "tag": "agreed",
+     "theme": "Invented theme",
+     "recovered": true,
+     "kind": "confirmed_summary",
+     "advisor_quote": "Invented advisor summary of the problem.",
+     "lead_quote": "Yes, that is right."
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990035-1",
+     "call_no": 3,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 35.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990035-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 35.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990035-1",
+     "call_no": 3,
+     "what": "invented goal",
+     "quote": "Invented goal words 35.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990035-1",
+     "call_no": 3,
+     "what": "invented objection",
+     "quote": "Invented objection words 35.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "unanswered",
+     "cat": "OBJ_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    },
+    {
+     "id": "OBJ-990035-2",
+     "call_no": 1,
+     "what": "invented uncoded objection",
+     "quote": "Invented other objection 35.",
+     "minute": 9.0,
+     "response": "",
+     "outcome": "neutral",
+     "cat": "none",
+     "tag": "contested",
+     "theme": "No matching category"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 35?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": false
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ },
+ "990036": {
+  "lead_id": "990036",
+  "n_calls_read": 1,
+  "n_calls_total": 1,
+  "anchor": {
+   "type": "pain",
+   "category": "PAIN_E09"
+  },
+  "anchor_call_no": 1,
+  "motivations": [
+   "MOT_E02"
+  ],
+  "persona": "No matching persona",
+  "how": "none",
+  "behaviour": "Invented behaviour",
+  "summary": "Invented whole-lead paragraph 36: an example lead weighing the course.",
+  "timeline": [
+   {
+    "no": 1,
+    "call_id": "EXC-990036-1",
+    "time": "2026-08-18 11:15:00",
+    "minutes": 3.5,
+    "chars": 4100,
+    "summary": "Invented call 1: the example lead talked about the course and the next step."
+   }
+  ],
+  "calls_not_read": [],
+  "items": {
+   "pain_points": [
+    {
+     "id": "PAIN-990036-1",
+     "call_no": 1,
+     "what": "invented pain",
+     "quote": "Invented pain words 36.",
+     "minute": 2.5,
+     "cat": "PAIN_E09",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "motivations": [
+    {
+     "id": "MOT-990036-1",
+     "call_no": 1,
+     "what": "invented reason to act now",
+     "quote": "Invented motivation words 36.",
+     "minute": 4.0,
+     "cat": "MOT_E02",
+     "tag": "contested",
+     "theme": "Invented theme"
+    }
+   ],
+   "skill_gaps": [
+    {
+     "id": "GAP-990036-1",
+     "call_no": 1,
+     "what": "invented gap",
+     "quote": "Invented gap words 36.",
+     "minute": 6.0,
+     "source": "self_stated",
+     "cat": "GAP_E01",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ],
+   "target_outcomes": [
+    {
+     "id": "OUT-990036-1",
+     "call_no": 1,
+     "what": "invented goal",
+     "quote": "Invented goal words 36.",
+     "minute": null,
+     "cat": "OUT_E01",
+     "tag": "opus_only",
+     "theme": "Invented theme"
+    }
+   ],
+   "objections": [
+    {
+     "id": "OBJ-990036-1",
+     "call_no": 1,
+     "what": "invented objection",
+     "quote": "Invented objection words 36.",
+     "minute": 8.5,
+     "response": "Invented summary of the advisor's reply.",
+     "outcome": "advanced",
+     "cat": "OBJ_E02",
+     "tag": "agreed",
+     "theme": "Invented theme"
+    }
+   ]
+  },
+  "questions": [
+   {
+    "what": "invented question",
+    "quote": "Invented question 36?",
+    "call_no": 1,
+    "minute": 5.0,
+    "answered": true
+   }
+  ],
+  "situation": {
+   "employment_status": "employed",
+   "current_role": "invented role",
+   "city": null
+  },
+  "status": "follow_up_scheduled"
+ }
+}
