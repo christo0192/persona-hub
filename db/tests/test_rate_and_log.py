@@ -8,6 +8,12 @@ from test_role_matrix import ALL_FUNCTIONS, args_for
 
 from helpers import expect_error
 
+NEW_ADMIN = [
+    "admin_list_program_facts", "admin_save_program_fact", "admin_set_program_fact_state",
+    "admin_list_playbook_snippets", "admin_save_playbook_snippet", "admin_set_playbook_snippet_state",
+    "admin_access_log", "admin_list_users", "admin_list_people", "admin_list_work_days", "admin_ops_status",
+    "admin_resume_queue",
+]
 ACTION = {
     "list_leads": "list", "search_leads": "search", "home_counts": "home", "open_lead": "open",
     "lead_activity": "open", "call_card": "open", "recent_calls": "calls", "mark_promise": "mark",
@@ -15,15 +21,19 @@ ACTION = {
     "admin_list_leadership": "admin", "admin_add_leadership": "admin", "admin_remove_leadership": "admin",
     "admin_set_user_disabled": "admin", "admin_unmatched_owners": "admin", "admin_add_owner_alias": "admin",
     "admin_set_work_day": "admin",
+    "me": "me", "lead_filter_options": "options", "home_breakdown": "home", "personas": "persona",
+    "persona_page": "persona",
+    **{fn: "admin" for fn in NEW_ADMIN},
 }
 LIMITS = {"list": 600, "search": 300, "home": 600, "open": 300, "calls": 600, "mark": 300, "fresh": 600,
-          "admin": 300}
+          "admin": 300, "me": 600, "options": 600, "persona": 600}
 LOGGED = {
     "list_leads": "list", "search_leads": "search", "open_lead": "open_lead", "lead_activity": "lead_activity",
     "call_card": "call_card", "mark_promise": "mark_promise",
     "admin_list_leadership": "admin", "admin_add_leadership": "admin", "admin_remove_leadership": "admin",
     "admin_set_user_disabled": "admin", "admin_unmatched_owners": "admin", "admin_add_owner_alias": "admin",
     "admin_set_work_day": "admin",
+    **{fn: "admin" for fn in NEW_ADMIN},
 }
 
 

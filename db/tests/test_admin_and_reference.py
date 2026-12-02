@@ -97,9 +97,13 @@ def reference_rows(su, world):
     su.execute("insert into app.persona (pid, name) values ('P91', 'Synthetic persona 91') on conflict do nothing")
     su.execute("delete from app.program_fact")
     su.execute("delete from app.playbook_snippet")
-    su.execute("insert into app.program_fact (topic, text) values ('fee_plan', 'Synthetic fact, current')")
-    su.execute("insert into app.program_fact (topic, text, valid_from, valid_to) values "
-               "('fee_plan', 'Synthetic fact, expired', now() - interval '2 days', now() - interval '1 day')")
+    # Facts are shown only once approved (20261203000700); the draft must stay hidden.
+    su.execute("insert into app.program_fact (topic, text, approved_by, approved_at) values "
+               "('fee_plan', 'Synthetic fact, current', 'fixture', now())")
+    su.execute("insert into app.program_fact (topic, text, valid_from, valid_to, approved_by, approved_at) values "
+               "('fee_plan', 'Synthetic fact, expired', now() - interval '2 days', now() - interval '1 day', "
+               "'fixture', now() - interval '2 days')")
+    su.execute("insert into app.program_fact (topic, text) values ('fee_plan', 'Synthetic fact, draft')")
     su.execute("insert into app.playbook_snippet (pid, trigger_kind, trigger_code, text, active) values "
                "('P91', 'objection', 'OBJ_C01', 'Synthetic active snippet', true), "
                "('P91', 'objection', 'OBJ_C01', 'Synthetic draft snippet', false)")

@@ -7,12 +7,18 @@ from datetime import date
 
 import pytest
 
-from helpers import ApiError, World
+from helpers import FACT_DRAFT, SNIPPET_DRAFT, ApiError, World
 
 LEAD_FUNCTIONS = ["list_leads", "search_leads", "home_counts", "open_lead", "lead_activity", "recent_calls",
-                  "call_card", "mark_promise", "data_freshness"]
-ALLOWLIST_FUNCTIONS = ["admin_list_leadership", "admin_add_leadership", "admin_remove_leadership"]
-ADMIN_ONLY = ["admin_set_user_disabled", "admin_unmatched_owners", "admin_add_owner_alias", "admin_set_work_day"]
+                  "call_card", "mark_promise", "data_freshness",
+                  "me", "lead_filter_options", "home_breakdown", "personas", "persona_page"]
+ALLOWLIST_FUNCTIONS = ["admin_list_leadership", "admin_add_leadership", "admin_remove_leadership",
+                       "admin_list_program_facts", "admin_save_program_fact", "admin_set_program_fact_state",
+                       "admin_list_playbook_snippets", "admin_save_playbook_snippet",
+                       "admin_set_playbook_snippet_state", "admin_access_log"]
+ADMIN_ONLY = ["admin_set_user_disabled", "admin_unmatched_owners", "admin_add_owner_alias", "admin_set_work_day",
+              "admin_list_users", "admin_list_people", "admin_list_work_days", "admin_ops_status",
+              "admin_resume_queue"]
 ALL_FUNCTIONS = LEAD_FUNCTIONS + ALLOWLIST_FUNCTIONS + ADMIN_ONLY
 
 ACTIVE = ["pa_a1", "mgr_a", "leader", "admin"]
@@ -44,6 +50,24 @@ def args_for(world: World, fn: str, key: str) -> dict:
         "admin_unmatched_owners": {},
         "admin_add_owner_alias": {"p_alias": "Unmatched Owner One", "p_person_id": world.person_ids["pa_a1"]},
         "admin_set_work_day": {"p_day": date(2026, 12, 25), "p_is_working": False},
+        "me": {},
+        "lead_filter_options": {},
+        "home_breakdown": {},
+        "personas": {},
+        "persona_page": {"p_pid": "P01"},
+        "admin_list_program_facts": {},
+        "admin_save_program_fact": {"p_topic": "fee_plan", "p_text": "Fixture fact, edited"},
+        "admin_set_program_fact_state": {"p_fact_id": FACT_DRAFT, "p_action": "approve"},
+        "admin_list_playbook_snippets": {},
+        "admin_save_playbook_snippet": {"p_pid": "P01", "p_trigger_kind": "objection", "p_trigger_code": "OBJ_C01",
+                                        "p_text": "Fixture snippet, edited"},
+        "admin_set_playbook_snippet_state": {"p_snippet_id": SNIPPET_DRAFT, "p_action": "approve"},
+        "admin_access_log": {},
+        "admin_list_users": {},
+        "admin_list_people": {},
+        "admin_list_work_days": {},
+        "admin_ops_status": {},
+        "admin_resume_queue": {},
     }[fn]
 
 
