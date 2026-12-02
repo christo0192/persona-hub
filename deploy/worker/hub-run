@@ -1,0 +1,24 @@
+#!/bin/sh
+# Run one worker command as the worker's user (hub), with the worker's settings, from
+# `fly ssh console` (root). Examples:
+#   hub-run python -m hub_worker --check
+#   hub-run python -m hub_worker --housekeeping
+# The BigQuery key is used from the file the entrypoint wrote (/run/hub/bq-key.json); the
+# base64 copy in the environment is dropped first.
+set -eu
+if [ "$(id -u)" != 0 ]; then
+  echo "hub-run: run this as root (fly ssh console)" >&2
+  exit 2
+fi
+if [ $# -eq 0 ]; then
+  echo "usage: hub-run <command> [arguments...]" >&2
+  exit 2
+fi
+unset HUB_BQ_KEY_JSON_B64
+if [ -f /run/hub/bq-key.json ]; then
+  HUB_BQ_CREDENTIALS=/run/hub/bq-key.json
+  export HUB_BQ_CREDENTIALS
+fi
+cd /tmp/hub
+exec setpriv --reuid=hub --regid=hub --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- \
+  env HOME=/tmp/hub TMPDIR=/tmp/hub PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin "$@"

@@ -10,5 +10,16 @@ ignore = [
   "S311",  # the seed uses a seeded random generator on purpose
 ]
 
+[lint.per-file-ignores]
+# the deploy tools' tests use invented token and password strings on purpose
+"tools/deploy/tests/*" = ["S105", "S106"]
+# the gate's tests use fixed socket paths under /tmp on purpose
+"deploy/worker/tests/*" = ["S108"]
+
 [lint.isort]
-known-first-party = ["helpers", "pgtest", "seed"]
+known-first-party = [
+  "helpers", "pgtest", "seed",
+  # tools/deploy and deploy/worker modules, imported by path from their own folders
+  "conftest", "deploylib", "migrate", "provision", "auth_config", "verify", "rehearse", "dump",
+  "hub_model_gate", "hub_watchdog",
+]

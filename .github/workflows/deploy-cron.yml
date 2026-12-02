@@ -1,0 +1,58 @@
+name: deploy-cron
+
+# Deploys the Cloudflare cron Worker (deploy/cloudflare/cron) after its tests. Manual only,
+# from main, after a person approves the `production-cron` environment. The Worker's own
+# secrets (its Fly token and the alert webhook) are set once with `wrangler secret put`
+# (docs/runbooks/first-deployment.md); this workflow never sees them.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-cron
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production-cron
+    defaults:
+      run:
+        working-directory: deploy/cloudflare/cron
+    steps:
+      - name: Required secrets and variables
+        working-directory: .
+        env:
+          REF_NAME: ${{ github.ref }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FLY_APP: ${{ vars.FLY_APP }}
+        run: |
+          if [ "$REF_NAME" != "refs/heads/main" ]; then
+            echo "::error::Deploys run from main only (this run is on $REF_NAME)."; exit 1
+          fi
+          missing=""
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || missing="$missing CLOUDFLARE_API_TOKEN (environment secret)"
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID (environment secret)"
+          [ -n "$FLY_APP" ] || missing="$missing FLY_APP (repository variable)"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing for the production-cron deploy:$missing. See docs/runbooks/first-deployment.md."; exit 1
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Install, typecheck and test
+        run: npm ci && npm run typecheck && npm test
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FLY_APP: ${{ vars.FLY_APP }}
+          WRANGLER_SEND_METRICS: "false"
+        run: npx wrangler deploy --var "FLY_APP:$FLY_APP"

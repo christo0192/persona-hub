@@ -1,0 +1,15 @@
+# Single-page app fallback on Cloudflare Pages: the app's routes are served index.html (status
+# 200) and the browser router takes over. Pages also falls back to index.html for any other
+# unknown path because the build has no 404.html. No catch-all "/*" rule here: it would also
+# match /index.html itself, which Pages reports as a loop and ignores.
+/signin       /index.html 200
+/my-leads     /index.html 200
+/leads        /index.html 200
+/leads/*      /index.html 200
+/personas     /index.html 200
+/personas/*   /index.html 200
+/calls        /index.html 200
+/calls/*      /index.html 200
+/search       /index.html 200
+/admin        /index.html 200
+/ops          /index.html 200

@@ -1,0 +1,9 @@
+# Inputs of requirements.lock: the worker's runtime dependencies with the `bigquery` and `ner`
+# extras of worker/pyproject.toml, the small English name model, and the build backend the
+# image uses to install the worker package itself. Regenerate the lock with the command at the
+# top of requirements.lock after changing this file or worker/pyproject.toml.
+psycopg[binary]==3.3.7
+google-cloud-bigquery>=3.20,<4
+spacy>=3.8,<3.9
+en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+setuptools>=69

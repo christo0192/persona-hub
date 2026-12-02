@@ -1,0 +1,280 @@
+"""verify.py, provision.py and auth_config.py (the Management API against a local stub)."""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+import auth_config
+import deploylib
+import provision
+import verify
+from conftest import as_url, write_env
+from deploylib import ToolError
+
+REF = "abcdefghij0123456789"
+
+
+def _conn(conninfo: str):
+    return deploylib.connect(deploylib.parse_db_url(as_url(conninfo)), [], autocommit=True)
+
+
+# --- verify ---------------------------------------------------------------------------------
+
+
+def test_closed_door_checks_pass_on_the_migrated_schema(migrated_db):
+    conn = _conn(migrated_db)
+    try:
+        checks = verify.database_checks(conn)
+    finally:
+        conn.close()
+    assert [c for c in checks if not c.ok] == []
+    assert len(checks) == 5
+
+
+def test_closed_door_checks_name_what_is_open(migrated_db):
+    conn = _conn(migrated_db)
+    try:
+        conn.execute("create table public.deploy_tools_open (x int)")
+        conn.execute("create function public.deploy_tools_fn() returns int language sql as 'select 1'")
+        conn.execute("grant execute on function public.deploy_tools_fn() to anon")
+        failed = {c.name: c.detail for c in verify.database_checks(conn) if not c.ok}
+        assert "public.deploy_tools_open" in failed["row-level security on every table"]
+        assert "public.deploy_tools_fn()" in failed["no function executable by anon"]
+        allowed = verify.database_checks(conn, allow_anon=["public.deploy_tools_fn"])
+        assert all(c.ok for c in allowed if c.name == "no function executable by anon")
+    finally:
+        conn.close()
+
+
+def test_http_checks_judge_status_and_codes():
+    answers = {
+        ("POST", "api"): verify.HttpResult(401, "42501"),
+        ("GET", "private"): verify.HttpResult(406, "PGRST106"),
+        ("GET", "public"): verify.HttpResult(406, "PGRST106"),
+    }
+
+    def fake(base, key, method, path, headers, body=None):
+        return answers[(method, headers.get("Content-Profile") or headers.get("Accept-Profile"))]
+
+    assert all(c.ok for c in verify.http_checks("https://x", "anon", call=fake))
+    answers[("POST", "api")] = verify.HttpResult(200, "")
+    answers[("GET", "private")] = verify.HttpResult(200, "")
+    failed = [c.name for c in verify.http_checks("https://x", "anon", call=fake) if not c.ok]
+    assert failed == ["unsigned call to api.data_freshness is refused", "schema private is not exposed by the API"]
+
+
+class _Stub(BaseHTTPRequestHandler):
+    """Answers every request from `routes[(method, path)]` and records what it got."""
+
+    routes: dict = {}
+    seen: list = []
+
+    def _go(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        type(self).seen.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+        status, payload = type(self).routes.get((self.command, self.path), (404, {"message": "no route"}))
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = do_PATCH = _go
+
+    def log_message(self, *args):
+        return
+
+
+@pytest.fixture
+def stub():
+    _Stub.routes, _Stub.seen = {}, []
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Stub)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}", _Stub
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_http_call_reads_status_and_postgrest_code(stub):
+    base, s = stub
+    s.routes[("GET", "/rest/v1/lead?select=lead_id&limit=1")] = (406, {"code": "PGRST106", "message": "no"})
+    r = verify.http_call(base, "anon-key", "GET", "/rest/v1/lead?select=lead_id&limit=1", {"Accept-Profile": "private"})
+    assert r == verify.HttpResult(406, "PGRST106")
+    assert s.seen[0][2]["apikey"] == "anon-key"
+
+
+def test_verify_cli_database_only_on_a_local_database(migrated_db, tmp_path, capsys):
+    env = write_env(tmp_path / ".env.t", {"SUPABASE_DB_URL": as_url(migrated_db)})
+    assert verify.main(["--env-file", str(env), "--local", "--skip-http"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("PASS") == 5 and "0 failed" in out
+
+
+def test_verify_cli_refuses_a_supabase_url_of_another_project(tmp_path, capsys):
+    env = write_env(tmp_path / ".env.t", {"SUPABASE_URL": "https://zyxwvutsrq9876543210.supabase.co",
+                                          "SUPABASE_ANON_KEY": "k", "SUPABASE_PROJECT_REF": REF})
+    assert verify.main(["--env-file", str(env), "--skip-db"]) == 1
+    assert "REFUSED" in capsys.readouterr().err
+
+
+# --- provision ------------------------------------------------------------------------------
+
+
+def test_domain_and_admin_rules():
+    assert provision.parse_domain(" Example.COM ") == "example.com"
+    for bad in ("example", "exa mple.com", "@example.com", "-x.com", "x.c"):
+        with pytest.raises(ToolError):
+            provision.parse_domain(bad)
+    assert provision.parse_admins("example.com", "B@example.com, a@example.com,a@example.com") == [
+        "a@example.com", "b@example.com"]
+    for bad in ("", "a@other.com", "a@sub.example.com", "a b@example.com", "a@example.com,x"):
+        with pytest.raises(ToolError):
+            provision.parse_admins("example.com", bad)
+    assert provision.parse_bool("", "X") is None and provision.parse_bool("TRUE", "X") is True
+    with pytest.raises(ToolError):
+        provision.parse_bool("maybe", "X")
+
+
+def test_worker_urls_use_the_pooler_in_both_modes():
+    urls = provision.worker_urls(REF, "pw_-123", "aws-0-xx.pooler.supabase.com")
+    assert urls["HUB_DATABASE_URL"] == (
+        f"postgresql://hub_worker.{REF}:pw_-123@aws-0-xx.pooler.supabase.com:6543/postgres?sslmode=require")
+    assert ":5432/" in urls["HUB_DATABASE_SESSION_URL"]
+    with pytest.raises(ToolError):
+        provision.worker_urls(REF, "pw", "evil.example.com")
+    with pytest.raises(ToolError):
+        provision.worker_urls(REF, "p@ss", "aws-0-xx.pooler.supabase.com")
+    assert len(provision.new_password()) >= 40
+
+
+@pytest.fixture
+def keep_worker_password(server):
+    """Restores hub_worker's password verifier after a test that changes it (the role is
+    cluster-wide on the shared test server)."""
+    import psycopg
+
+    with psycopg.connect(server, autocommit=True) as c:
+        before = c.execute("select rolpassword from pg_authid where rolname = 'hub_worker'").fetchone()
+    yield
+    with psycopg.connect(server, autocommit=True) as c:
+        if before is not None:
+            from psycopg import sql
+
+            value = sql.Literal(before[0]) if before[0] else sql.SQL("null")
+            c.execute(sql.SQL("alter role hub_worker password {}").format(value))
+
+
+def test_provision_cli_sets_rows_and_never_prints_the_password(migrated_db, tmp_path, capsys, keep_worker_password):
+    env_path = write_env(tmp_path / ".env.t", {
+        "SUPABASE_DB_URL": as_url(migrated_db),
+        "SUPABASE_PROJECT_REF": REF,
+        "ALLOWED_DOMAIN": "example.test",
+        "ADMIN_EMAILS": "boss@example.test, ops@example.test",
+        "REQUIRE_HD_CLAIM": "true",
+        "HUB_WORKER_DB_PASSWORD": "",
+        "SUPABASE_POOLER_HOST": "aws-0-xx.pooler.supabase.com",
+    })
+    worker_env = tmp_path / ".env.worker"
+    assert provision.main(["--env-file", str(env_path), "--local", "--worker-env", str(worker_env)]) == 0
+    printed = capsys.readouterr()
+    password = deploylib.load_env(env_path)["HUB_WORKER_DB_PASSWORD"]
+    assert len(password) >= 40
+    assert password not in printed.out + printed.err
+    worker = deploylib.load_env(worker_env)
+    assert password in worker["HUB_DATABASE_URL"] and password in worker["HUB_DATABASE_SESSION_URL"]
+    assert len(worker["HUB_LOG_SALT"]) >= 32
+    assert worker["HUB_LOG_SALT"] not in printed.out
+
+    conn = _conn(migrated_db)
+    try:
+        flags = dict(conn.execute("select name, value from private.app_flag "
+                                  "where name in ('allowed_email_domain', 'require_hd_claim')").fetchall())
+        assert flags == {"allowed_email_domain": "example.test", "require_hd_claim": True}
+        admins = [r[0] for r in conn.execute("select email from private.admin_email order by 1").fetchall()]
+        assert admins == ["boss@example.test", "ops@example.test"]
+        verifier = conn.execute("select rolpassword from pg_authid where rolname = 'hub_worker'").fetchone()[0]
+        assert verifier.startswith("SCRAM-SHA-256$") and password not in verifier
+    finally:
+        conn.close()
+
+    salt = worker["HUB_LOG_SALT"]
+    assert provision.main(["--env-file", str(env_path), "--local", "--worker-env", str(worker_env)]) == 0
+    assert deploylib.load_env(env_path)["HUB_WORKER_DB_PASSWORD"] == password  # kept, not rotated
+    assert deploylib.load_env(worker_env)["HUB_LOG_SALT"] == salt
+    assert provision.main(["--env-file", str(env_path), "--local", "--rotate-worker-password"]) == 0
+    assert deploylib.load_env(env_path)["HUB_WORKER_DB_PASSWORD"] != password
+
+
+def test_provision_refuses_an_unmigrated_database(scratch_db, tmp_path, capsys):
+    env_path = write_env(tmp_path / ".env.t", {"SUPABASE_DB_URL": as_url(scratch_db), "ALLOWED_DOMAIN": "example.test",
+                                               "ADMIN_EMAILS": "a@example.test"})
+    assert provision.main(["--env-file", str(env_path), "--local"]) == 1
+    assert "not migrated" in capsys.readouterr().err
+
+
+# --- auth_config ----------------------------------------------------------------------------
+
+
+def _auth_env(tmp_path, **extra):
+    values = {"SUPABASE_PROJECT_REF": REF, "SUPABASE_ACCESS_TOKEN": "sbp_secret_token_value",
+              "SITE_URL": "https://hub.example.test/", "REDIRECT_URLS": "https://preview.example.test"}
+    values.update(extra)
+    return write_env(tmp_path / ".env.t", values)
+
+
+def test_auth_body_matches_the_repository_settings():
+    body = auth_config.auth_body({"SITE_URL": "https://hub.example.test", "REDIRECT_URLS": ""})
+    assert body["uri_allow_list"] == "https://hub.example.test/**"
+    assert body["hook_before_user_created_uri"] == "pg-functions://postgres/private/hook_before_user_created"
+    assert body["hook_custom_access_token_uri"] == "pg-functions://postgres/private/hook_custom_access_token"
+    assert body["external_email_enabled"] is False and body["external_anonymous_users_enabled"] is False
+    assert "external_google_enabled" not in body
+    assert auth_config.postgrest_body()["db_schema"] == "api,app"
+    for bad in ("http://hub.example.test", "ftp://x", "https://u:p@x.test", "https://x.test/?a=1", "hub.example.test"):
+        with pytest.raises(ToolError):
+            auth_config.https_url(bad, "SITE_URL")
+    assert auth_config.https_url("http://localhost:5173/", "SITE_URL") == "http://localhost:5173"
+
+
+def test_auth_set_sends_settings_and_shows_no_secret(stub, tmp_path, capsys):
+    base, s = stub
+    p = f"/projects/{REF}"
+    s.routes.update({
+        ("PATCH", p + "/postgrest"): (200, {}),
+        ("PATCH", p + "/config/auth"): (200, {}),
+        ("GET", p + "/postgrest"): (200, auth_config.postgrest_body()),
+        ("GET", p + "/config/auth"): (200, {"site_url": "https://hub.example.test", "external_google_enabled": True,
+                                            "external_google_client_id": "cid.apps.example",
+                                            "external_google_secret": "google-secret-value"}),
+    })
+    env = _auth_env(tmp_path, GOOGLE_OAUTH_CLIENT_ID="cid.apps.example",
+                    GOOGLE_OAUTH_CLIENT_SECRET="google-secret-value")
+    assert auth_config.main(["--env-file", str(env), "set"], base=base) == 0
+    printed = capsys.readouterr()
+    text = printed.out + printed.err
+    for secret in ("sbp_secret_token_value", "google-secret-value", "cid.apps.example"):
+        assert secret not in text
+    assert "auth external_google_secret: set" in text
+    patches = {path: json.loads(body) for method, path, _h, body in s.seen if method == "PATCH"}
+    assert patches[p + "/postgrest"]["db_schema"] == "api,app"
+    sent = patches[p + "/config/auth"]
+    assert sent["site_url"] == "https://hub.example.test"
+    assert sent["uri_allow_list"] == "https://hub.example.test/**,https://preview.example.test/**"
+    assert sent["external_google_enabled"] is True
+    assert all(h["authorization"] == "Bearer sbp_secret_token_value" for _m, _p, h, _b in s.seen)
+
+
+def test_auth_errors_are_masked(stub, tmp_path, capsys):
+    base, s = stub
+    s.routes[("GET", f"/projects/{REF}/postgrest")] = (401, {"message": "bad token sbp_secret_token_value"})
+    assert auth_config.main(["--env-file", str(_auth_env(tmp_path)), "show"], base=base) == 1
+    printed = capsys.readouterr()
+    assert "sbp_secret_token_value" not in printed.out + printed.err
+    assert "HTTP 401" in printed.out

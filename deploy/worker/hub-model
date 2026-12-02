@@ -1,0 +1,5 @@
+#!/bin/sh
+# The model command the worker runs (HUB_CODEX_BIN). It does not run the model CLI itself: it
+# hands its arguments and stdin to the model gate, which runs the CLI as user codexrun. See
+# /usr/local/lib/hub-model/hub_model_gate.py.
+exec /usr/local/bin/python3 -I -S /usr/local/lib/hub-model/hub_model_gate.py client "$@"
