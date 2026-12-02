@@ -1,0 +1,53 @@
+/* The lead page: additions to hub.css (which already has .rec, .kv, .callout, .tl, .play).
+   Same tokens and conventions. Loaded with the lead page's chunk. */
+
+/* summary column */
+.lf-kv>div{grid-template-columns:96px minmax(0,1fr)}
+.lf-kv dd{overflow-wrap:anywhere}
+.lf-kv .st{white-space:normal}
+.lf-gone{display:flex;gap:8px;align-items:flex-start;margin-top:12px;color:var(--warn)}
+.lf-gone .ic{margin-top:2px;flex:none}
+
+/* promises */
+.prom-list{display:flex;flex-direction:column;gap:8px}
+.prom{align-items:flex-start}
+.prom-h{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}
+.prom-h .st{font-size:13px;line-height:20px}
+.prom-q{margin-top:4px;color:var(--tx2);overflow-wrap:anywhere}
+.prom-a{flex:none}
+.prom-p{flex:1 1 100%;margin-top:0}
+
+/* overview */
+.lov-since{display:flex;align-items:center;gap:8px;margin-top:12px;color:var(--tx2)}
+.lov-since .ic{flex:none;color:var(--mut)}
+.lq-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:20px 32px}
+@media (min-width:1100px){.lq-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.lq-k h4{font-size:13px;line-height:20px;font-weight:500;color:var(--tx2);margin-bottom:4px}
+.lq{display:flex;flex-direction:column}
+.lq li{display:flex;flex-direction:column;padding:8px 0;border-bottom:1px solid var(--line)}
+.lq li:first-child{padding-top:0}
+.lq li:last-child{border-bottom:0;padding-bottom:0}
+.lq-c{font-weight:500}
+.lq-q{display:block;margin-top:2px;color:var(--tx);overflow-wrap:anywhere}
+.dt.lx th .lq-q{font-weight:400;color:var(--tx2)}
+.dt.lx th,.dt.lx td,.dt.lc th,.dt.lc td{overflow-wrap:anywhere}
+.lc+.cs,.tw>.cs{margin-top:8px}
+
+/* activity */
+.act-s{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:12px;line-height:16px;color:var(--mut)}
+.act-src{color:var(--tx2);font-weight:500}
+.tp .act-f{padding:12px 0 0;margin-top:16px}
+
+/* persona column */
+.pl-n{display:flex;flex-direction:column;gap:2px;min-width:0}
+.pl-n .conf{white-space:normal}
+.pl-l{display:flex;flex-direction:column;gap:4px}
+.pl-l li{position:relative;padding-left:12px}
+.pl-l li::before{content:"";position:absolute;left:0;top:8px;width:4px;height:4px;border-radius:1px;background:var(--mut)}
+.play [data-testid=playbook]{margin-top:20px}
+.pl-mx{display:inline-flex;align-items:center;gap:8px}
+.r-play p,.r-play li{overflow-wrap:anywhere}
+.pl-m{display:inline-flex;flex:none}
+
+/* two columns (900 to 1359 wide): the playbook sits right under the facts, not pushed down */
+@media (min-width:900px) and (max-width:1359px){.rec{grid-template-rows:auto 1fr}}

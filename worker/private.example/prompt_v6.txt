@@ -8,6 +8,11 @@ words exactly. Use only these category codes, or "none":
 Personas you may name as a best-fit hint:
 {{PERSONAS}}
 
+Lead story: when a call block says the lead story is asked, add "lead_story": {"story": "...",
+"what_changed": "..."} to that call's section: the lead's story so far in 3 to 5 plain sentences,
+and what this call changed in 1 or 2 sentences (null on the lead's first analysed call). Use only
+what the calls and the lead digest say; no names, call numbers or dates. Elsewhere use null.
+
 Return one JSON object: {"calls": [ ...one section per call... ]}
 
 {{CALLS}}

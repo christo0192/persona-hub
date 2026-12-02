@@ -1,0 +1,475 @@
+# Persona Hub API contract
+
+What the app may call, what it sends and what comes back. The source of truth is the SQL in
+`supabase/migrations/`; this file describes it for the people writing the app. When the two
+disagree, the SQL wins and this file is wrong: fix it in the same change.
+
+Migrations covered: `20261202000300` (helpers and hooks), `20261202000400` (lead functions),
+`20261202000500` (first admin functions), `20261203000700` (app support).
+
+## How to call
+
+- Every function lives in schema `api` and is called as a PostgREST RPC:
+  `POST /rest/v1/rpc/<name>` with the header `Content-Profile: api` and a JSON body of named
+  arguments (`{"p_lead_id": "..."}`). With supabase-js: `supabase.schema('api').rpc('<name>', {...})`.
+- Reference tables live in schema `app` and are read with plain selects
+  (`supabase.schema('app').from('persona').select('*')`). Nothing in `app` can be written.
+- Only a signed-in user (role `authenticated`) can call anything. `anon` gets permission denied
+  (42501) from every function and table.
+- Role and active state are read from the database on every call. The token's `app_role` and
+  `person_id` claims are for deciding which pages to show; they never widen access.
+- Argument names all start with `p_`. Omitted optional arguments take the default shown.
+- Dates are ISO strings (`2026-12-02`), timestamps ISO with offset (`2026-12-02T06:30:00+00:00`).
+  "Today" is computed in IST (Asia/Kolkata) on the server and returned as `today` wherever it
+  matters, so the app never computes it from the browser clock.
+- Lists that can be long are keyset paged: a page carries `next_cursor` (null on the last page);
+  send it back unchanged as `p_cursor`. Cursors are opaque, belong to one function (and, for
+  `list_leads`, to one sort) and are refused (`invalid_cursor`) anywhere else.
+
+## Errors
+
+Errors arrive as PostgREST errors with `code` (SQLSTATE) and `message`:
+
+| message | code | meaning | the app should |
+|---|---|---|---|
+| `not_authorised` | 42501 | not signed in, no account row, disabled by an admin, inactive in HR, no role, or the role may not use this function | show "You do not have access" (or sign in again when there is no session) |
+| `permission denied ...` | 42501 | called as `anon` | send to sign-in |
+| `rate_limited` | PT429 | over the hourly limit for this kind of call | say so politely and offer a retry later |
+| `not_found` | P0002 | does not exist, **or is outside the caller's scope** (existence is never revealed) | show a not-found page |
+| `invalid_argument`, `invalid_filter`, `invalid_sort`, `invalid_cursor` | 22023 | a bad argument; `details` names it | treat as a bug; for a cursor, restart from the first page |
+| `invalid_state` | 55000 | the action does not fit the row's state (for example approving an approved fact) | refresh and show the current state |
+| `maintenance` | 55000 | writes are paused (`maintenance` flag on) | disable write controls; `data_freshness().maintenance` and `me().maintenance` say this ahead of time |
+
+A refused call writes nothing: no rate count, no log row, no change.
+
+## Rate limits (per user, rolling 60 minutes)
+
+| action | limit | functions |
+|---|---|---|
+| `list` | 600 | `list_leads` |
+| `search` | 300 | `search_leads` |
+| `home` | 600 | `home_counts`, `home_breakdown` |
+| `open` | 300 | `open_lead`, `lead_activity`, `call_card` (shared) |
+| `calls` | 600 | `recent_calls` |
+| `mark` | 300 | `mark_promise` |
+| `fresh` | 600 | `data_freshness` |
+| `me` | 600 | `me` |
+| `options` | 600 | `lead_filter_options` |
+| `persona` | 600 | `personas`, `persona_page` |
+| `admin` | 300 | every `admin_*` function (shared) |
+
+## Scope
+
+Which leads a caller sees (design 5.2): a PA the leads they own; a manager the leads they own
+and the leads owned by their direct reports; leadership and admin every lead. A lead whose owner
+matches nobody in HR is leadership and admin only. A lead the facts sync removed is seen by
+nobody. Every count, list and page below is computed inside that scope.
+
+## Codes
+
+- `status_bucket`: `dcd` Discovery call done, `fu` Follow up, `int` Interested, `ni` Not
+  interested, `other`. "My leads" are `dcd`, `fu`, `int`, `ni`.
+- `stage` (CRM stage): `new`, `followup`, `rte` (ready to enrol), `later`, `lost`, `archived`, `enrolled`.
+- To-do state (`todo_state`, the list filter `stages`), most urgent first: `overdue`,
+  `due_today`, `ready_to_enrol`, `promise_open`, `first_call`, `followup_due`, `going_quiet`,
+  `on_track`, `waiting`, `not_interested`, `enrolled`, `other_status`.
+- `todo_reason` (why the lead is in "Calls to make today", null when it is not):
+  `overdue_promise`, `promise_due_today`, `ready_to_enrol`, `new_no_call`, `followup_due`, `going_quiet`.
+- Persona codes: `P01` to `P99`, and the groups `PROV` (best fit, provisional; see
+  `persona_suggested`), `NCP` (no clear persona), `LOG` (logistics only), `NMP` (no matching
+  persona), `INSUF` (not enough yet).
+- Category, objection theme and approach codes (`PAIN_C01`, `OBJ_C03`, `APP_C02`): labels are in
+  `app.taxonomy_label`.
+- Roles: `pa`, `manager`, `leadership`, `admin`.
+
+## Functions for every role
+
+### `me()`
+
+The signed-in user, for the sidebar profile block. Not logged.
+
+```json
+{
+  "user_id": "uuid", "email": "a.b@example.test", "person_id": 12, "name": "Name from HR",
+  "role": "pa", "pod": "Pod North",
+  "manager": {"person_id": 3, "name": "Manager name"},
+  "reports": 0,
+  "scope": "own",
+  "leads_in_scope": 42,
+  "maintenance": false,
+  "today": "2026-12-02"
+}
+```
+
+`scope` is `own` (pa), `team` (manager) or `all`. `name`, `person_id`, `pod` and `manager` are
+null for a leadership or admin account with no HR row. `reports` counts active direct reports.
+
+### `data_freshness()`
+
+For the header line (design 4.8). Not logged.
+`{server_time, today, facts_as_of, facts_age_minutes, facts_level, facts_last_run_status,
+analysed_through, analysis_waiting, analysis_delayed, maintenance}`. `facts_level` is `fresh`,
+`amber` (over 2 hours) or `red` (over 6 hours, or never).
+
+### `home_counts()`
+
+The stat band. Not logged.
+`{today, in_scope, my_leads, by_bucket: {dcd, fu, int, ni, other}, open, calls_today,
+promises_due, promises_overdue, ready_to_enrol, going_quiet, enrolled, prior_customers, calls,
+connected_calls}`.
+
+### `home_breakdown()`
+
+The lists and tables under the stat band. Not logged. Shares the `home` limit.
+
+```json
+{
+  "today": "2026-12-02", "month_start": "2026-12-01",
+  "persona_mix": [{"code": "P03", "leads": 18}, {"code": null, "leads": 4}],
+  "top_objections": [{"theme": "OBJ_C02", "leads": 7}],
+  "by_status": [{"bucket": "fu", "status": "Follow up", "leads": 11}],
+  "by_owner": [{"person_id": 7, "name": "...", "pod": "...", "leads": 40, "my_leads": 31,
+                "calls_today": 6, "promises_due": 2, "going_quiet": 3, "ready_to_enrol": 1,
+                "enrolled": 2, "enrolled_this_month": 1, "calls": 96}],
+  "by_pod": [{"pod": "...", "owners": 9, "leads": 400, "...": "same counts as by_owner"}]
+}
+```
+
+- `persona_mix`: every lead in scope by `persona_code` (null = not analysed yet).
+- `top_objections`: the 10 themes raised by the most leads (the lead's own objections only).
+- `by_status`: up to 200 rows, most leads first.
+- `by_owner`: null for a PA; the owners of leads in scope otherwise (for a manager, their team
+  and themselves; `person_id` null is the unmatched-owner row for leadership). Up to 500 rows.
+- `by_pod`: leadership and admin only, else null. Up to 200 rows.
+- `enrolled_this_month` counts enrolled leads with a sale date from `month_start` to today (IST).
+
+### `lead_filter_options(p_pod text default null)`
+
+Every choice the leads list offers, with counts that match `list_leads` exactly. Not logged.
+
+```json
+{
+  "today": "2026-12-02", "total": 139,
+  "default_buckets": ["dcd", "fu", "int", "ni"],
+  "buckets": [{"bucket": "int", "leads": 28,
+               "statuses": [{"status": "Interested - ready to enrol", "leads": 11}]}],
+  "stages": [{"stage": "overdue", "leads": 3}],
+  "todo": [{"todo": "today", "leads": 19}, {"todo": "promise", "leads": 4}],
+  "personas": [{"code": "P01", "name": "...", "kind": "persona", "leads": 12},
+               {"code": "PROV", "name": null, "kind": "group", "leads": 5}],
+  "enrolled": {"yes": 9, "no": 130},
+  "prior_customer": {"yes": 2, "no": 137},
+  "people_filters": "pod_and_pa",
+  "pod": null,
+  "pods": [{"pod": "Pod North", "leads": 11}],
+  "pas": [{"person_id": 7, "name": "...", "pod": "...", "leads": 5}]
+}
+```
+
+- `buckets` always lists all five in order; `statuses` (up to 200 a bucket) are the exact
+  `lead_status` values for the "Lead status" tree and for the `statuses` filter.
+- `stages` always lists all twelve to-do states in order.
+- `people_filters`: `none` (pa: no PA or pod control), `pa` (manager: one PA dropdown),
+  `pod_and_pa` (leadership and admin: two dropdowns). `pods` is null unless `pod_and_pa`;
+  `pas` is null for a PA.
+- `p_pod` (leadership and admin only, else `invalid_argument`) narrows `pas` to owners of leads
+  in that pod, so choosing a pod narrows the PA dropdown.
+
+### `list_leads(p_filters jsonb default '{}', p_sort text default 'priority', p_cursor text default null, p_size int default 50)`
+
+Logged (`list`). Filters (any other key raises `invalid_filter`):
+
+| key | type | matches |
+|---|---|---|
+| `buckets` | string[] | `status_bucket` |
+| `statuses` | string[] | exact `lead_status` |
+| `stages` | string[] | to-do state |
+| `todo` | `today` or `promise` | in "Calls to make today" / a promise overdue or due today |
+| `personas` | string[] | `persona_code` (persona or group code) |
+| `enrolled` | boolean | enrolled or CRM stage enrolled |
+| `prior_customer` | boolean | |
+| `pa` | number | owner `person_id` |
+| `pod` | string | lead pod |
+
+Sorts: `priority` (to-do rank), `last_call` (newest first), `entry_date` (newest first),
+`lead_id`; ties break on `lead_id`. `p_size` 1 to 100 (larger is capped).
+
+Returns `{rows, next_cursor, total, today}`; each row: `lead_id, persona_code,
+persona_suggested, enrolled, prior_customer, lead_status, status_bucket, stage, calls,
+connected_calls, role_domain, experience_band, city, owner_person_id, owner_name, entry_date,
+sale_date, first_call_at, last_call_at, last_connected_at, channel, course, pod,
+objection_count, objection_themes, open_promises, promise_due, promise_state (overdue |
+due_today | open | null), followup_on, todo_state, todo_reason`. No quotes.
+
+### `search_leads(p_q text, p_cursor text default null)`
+
+Logged (`search`). `p_q` 2 to 100 characters. Matches a lead id (prefix first, then anywhere)
+or words in the analysed quotes and summaries of the lead card. **The lead story is never
+searched** (see the card below). Pages of 50: `{rows, next_cursor}`; each row `lead_id,
+persona_code, lead_status, status_bucket, owner_name, matched (lead_id | text), snippet`. In
+`snippet` the matched words are wrapped in `[[` and `]]`; render it as text and turn only those
+markers into highlighting.
+
+### `open_lead(p_lead_id text)`
+
+The lead page. Logged (`open_lead`), `open` limit. Returns:
+
+- `today`
+- `lead`: `lead_id, sf_record_id, owner_person_id, owner_name, owner_name_raw,
+  manager_person_id, manager_name, pod, lead_status, status_bucket, stage, entry_date,
+  sale_date, enrolled, prior_customer, l10x, calls, connected_calls, first_call_at,
+  last_call_at, last_connected_at, followup_on, recontact_on, role_domain, experience_band,
+  city, channel, course, missing_since, synced_at`
+- `state`: `todo_state, todo_reason, promise_due`
+- `persona` (null if not placed): `persona_code, persona_suggested, placement, qualified_at,
+  method, rules_version, changed_at`
+- `insight` (null if not analysed): `card` (below), `placement, prompt_version,
+  taxonomy_version, rules_version, source_calls, analysed_through, analysed_at,
+  calls_since_analysis`
+- `items` (up to 500, oldest call first): `item_id, call_id, call_started_at, kind (pain |
+  motivation | gap | outcome | objection | question), category, quote, minute, is_primary,
+  method, provisional, what, source (stated | confirmed_summary | advisor_turn), detail`.
+  `detail` holds small facts by kind, for example `{"answered": false}` on a question or
+  `{"speaker": "lead"}`; unknown keys may appear and should be ignored.
+- `exchanges` (up to 200, oldest call first; the "Objections so far" table):
+  `exchange_id, call_id, call_no, call_started_at, persona_code, objection_theme, lead_quote,
+  advisor_reply_summary, advisor_turn, outcome (advanced | pushback | neutral | unanswered),
+  approach_code, before_sale`
+- `promises` (up to 200, newest first): `promise_key, made_by (advisor | lead), what, quote,
+  call_id, call_no, minute, made_on, due, due_source (stated | default_2_working_days), state
+  (open | kept_in_call | superseded), resolved_by_call_id, mark (sent | not_needed | null),
+  marked_at`
+- `calls` (the latest 20): `call_id, call_id_kind, call_no, started_at, duration_ms,
+  connected, connected_3min, pa_person_id, pa_name, analysis_state, state_changed_at`
+- `activity`: the first page of `lead_activity`
+
+#### The lead card (`insight.card`)
+
+The card is passed through exactly as the worker stored it; the database adds, removes and
+renames nothing, so a key the app does not know yet arrives untouched and should be ignored.
+Keys written today: `summary` (latest call's one-line summary), `situation`, `pains`,
+`motivations`, `gaps`, `outcomes`, `objections`, `questions`, `call_summaries`
+(`[{call_id, started_at, summary}]`), `pay_quotes`, and `story`.
+
+`story` (owner decision, 2 December 2026; design 7.6) is the model's short story of the lead
+across all analysed calls. It is **optional**: absent (or null) on leads analysed before the
+story existed, on a lead's first analysis if the checks dropped it, and on every lead until the
+worker writes it. Shape when present:
+
+| field | type | notes |
+|---|---|---|
+| `text` | string | 3 to 5 sentences, at most 600 characters |
+| `what_changed` | string or null | what the `as_of` call changed, at most 240 characters; null on a lead's first call |
+| `as_of_call_id` | string | the call the story was written after |
+| `as_of_call_at` | timestamp | that call's start time |
+| `calls_covered` | integer | calls the story covers |
+| `model` | string | model that wrote it |
+| `stale` | boolean | true when a later call was analysed without replacing the story (none was returned, or it failed the checks), so this one is out of date |
+
+On screen (design 7.6): the overview opens with "Story so far" and "after call
+`calls_covered` on `as_of_call_at` (IST date)", then "What changed on that call" when
+`what_changed` is not null, labelled "AI summary of the calls. The quotes below are the
+evidence." When `stale` is true add "not updated after the latest call". When the call it was
+written after is not the lead's latest call, show `what_changed` with that call's date, not as
+"the last call".
+
+When there is no `story`, show `situation` instead (a paragraph from the earlier whole-lead
+reading; for the leads of the 3-month run it is labelled "as of 6 Oct 2026"), and when there is
+neither, the per-call one-line timeline from `call_summaries`. `situation` is a string or null.
+
+The story is display only: it is not searched (`search_leads` and the `search_tsv` column
+leave it out), not counted, and never feeds personas, to-do states or statistics.
+
+### `lead_activity(p_lead_id text, p_cursor text default null)`
+
+The Activity tab after the first page. Logged, `open` limit. `{rows, next_cursor}`, 50 a page,
+newest first; each row `source (transcript | salesforce | persona_hub), source_id, occurred_at,
+kind (call_logged | task | email | status_change | owner_change | attempts_day |
+persona_change), actor_person_id, actor_name, title, detail`.
+
+### `recent_calls(p_cursor text default null)`
+
+Calls on leads in scope, newest first, 50 a page. Not logged. Each row `call_id, lead_id,
+call_no, started_at, duration_ms, connected, pa_person_id, pa_name, analysis_state,
+state_changed_at, delayed, summary`.
+
+### `call_card(p_call_id text)`
+
+One call and its latest analysis. Logged, `open` limit.
+`{call: {call_id, call_id_kind, lead_id, sf_record_id, call_no, started_at, duration_ms,
+connected, connected_3min, pa_person_id, pa_name, analysis_state, state_changed_at}, job: {state,
+next_attempt_at, created_at} | null, analysis: {version, card, persona_before, persona_after,
+prompt_version, rules_version, transcript_source, timings, checks, created_at} | null}`.
+
+`analysis_state` of a call: `logged`, `waiting_transcript`, `analysing`, `ready`,
+`no_transcript`, `not_eligible`, `failed`; `delayed` true means the model is paused.
+
+### `mark_promise(p_lead_id text, p_promise_key text, p_mark text)`
+
+The lead's owner or the owner's manager marks an open promise `sent` or `not_needed`. Logged.
+`{ok, lead_id, promise_key, mark}`. Others in scope get `not_authorised`; a closed promise
+`invalid_state`; maintenance `maintenance`.
+
+### `personas()`
+
+The personas page. Not logged.
+`{today, personas: [{pid, name, one_liner, portrait, tier, stats: {as_of, stats} | null,
+in_scope: {placed, provisional}}], groups: [{code, leads}]}`. `stats` is the latest
+`app.persona_stat` row (a free-form object from the nightly job); `in_scope` counts the caller's
+leads placed on the persona and provisional leads suggested for it.
+
+### `persona_page(p_pid text)`
+
+One persona. Not logged. `p_pid` must look like `P01` (`invalid_argument`) and exist (`not_found`).
+
+```json
+{
+  "persona": {"pid": "P01", "name": "...", "one_liner": "...", "portrait": "...", "rule": "...",
+              "discovery_questions": ["..."], "how_to_sell": ["..."], "confirm_by_asking": "...",
+              "mix_up_with": "P02", "mix_up_with_name": "...", "mix_up_note": "...", "tier": "core"},
+  "stats": {"as_of": "2026-12-01", "stats": {}},
+  "approaches_as_of": "2026-12-01",
+  "approaches": [{"objection_theme": "OBJ_C01", "approach_code": "APP_C01", "leads": 40,
+                  "enrolled": 10, "rate": 0.25, "rate_low": 0.12, "rate_high": 0.38,
+                  "gate_passed": true,
+                  "examples": [{"objection_theme": "OBJ_C01", "approach_code": "APP_C01",
+                                "advisor_reply_summary": "...", "advisor_turn": "...",
+                                "outcome": "advanced"}]}],
+  "snippets": [{"snippet_id": 4, "pid": "P01", "trigger_kind": "objection", "trigger_code": "OBJ_C01",
+                "text": "...", "fact_ids": [9], "evidence_n": 12, "evidence_enrolled": 3,
+                "version": 1, "approved_at": "..."}],
+  "facts": [{"fact_id": 9, "topic": "fee_plan", "text": "...", "value": null, "version": 1}],
+  "in_scope": {"placed": 12, "provisional": 3}
+}
+```
+
+- `approaches` come from the latest `as_of` of `app.approach_stat` for this persona. Say
+  "linked to more enrolment", never "proven", and only where `gate_passed` (design 7.10);
+  otherwise "not enough evidence yet (n = leads)".
+- `examples`: at most three real exchanges per approach, advisor side only. No lead id, call id,
+  exchange id or lead quote, and nothing from a removed or erased lead.
+- `snippets`: active approved snippets for this persona and those for any persona (`pid` null).
+- `facts`: the current approved program facts those snippets cite.
+
+## Reference tables (schema `app`, select only)
+
+Readable by any signed-in user with a role (a user without one sees no rows):
+
+| table | what |
+|---|---|
+| `app.persona` | `pid, name, one_liner, rule, discovery_questions, how_to_sell, tier, portrait, confirm_by_asking, mix_up_with, mix_up_note` |
+| `app.persona_stat` | `pid, as_of, stats` |
+| `app.approach_stat` | `pid, objection_theme, approach_code, as_of, leads, enrolled, rate, rate_low, rate_high, gate_passed, example_exchange_ids` |
+| `app.program_fact` | approved and currently valid rows only: `fact_id, topic, text, value, valid_from, valid_to, approved_by, approved_at, version` |
+| `app.playbook_snippet` | active rows only (see `persona_page` for the shape) |
+| `app.taxonomy_label` | `code, kind (pain, motivation, gap, outcome, objection, question, approach, other), label, description, taxonomy_version` |
+
+Persona names, definitions, labels and playbook text are private content loaded by an operator;
+they reach the app only from these tables at run time.
+
+## Admin and leadership functions
+
+All are logged (`admin`, with `filters.fn` naming the function) and share the `admin` limit.
+Writes are refused under maintenance.
+
+### Leadership allowlist (admin, leadership)
+
+- `admin_list_leadership()` → `[{email, added_by, added_at, note}]`
+- `admin_add_leadership(p_email, p_note default null)` → `{ok, email}`; company domain only.
+- `admin_remove_leadership(p_email)` → `{ok, email}`; `not_found` when absent.
+
+### Program facts (admin, leadership)
+
+Life cycle: a fact is a **draft** until approved; approving makes it **current** and retires
+the topic's previous current fact; an approved fact is never edited in place (saving it creates
+the next version as a draft); **retired** facts stay for the record. Only current facts are
+visible in `app.program_fact` and `persona_page`.
+
+- `admin_list_program_facts(p_topic default null, p_include_retired boolean default false)` →
+  `[{fact_id, topic, text, value, valid_from, valid_to, approved_by, approved_at, version,
+  state (draft | current | scheduled | retired)}]`, by topic, newest version first.
+- `admin_save_program_fact(p_topic, p_text, p_value jsonb default null, p_fact_id default null)`
+  → `{ok, fact_id, topic, version, state: "draft"}`. No `p_fact_id`: a new draft (next version of
+  the topic). A draft's id: edits it. An approved fact's id: a new draft version (the topic cannot
+  change). `topic` is lower snake case; `text` 1 to 4000 characters.
+- `admin_set_program_fact_state(p_fact_id, p_action)` with `approve` (a draft), `retire` (a
+  current fact) or `delete` (a draft) → `{ok, fact_id, state, retired_previous}`; a wrong state is
+  `invalid_state`.
+
+### Playbook snippets (admin, leadership)
+
+Same life cycle: **draft**, **active**, **retired**. Approving activates the snippet and
+deactivates the active one with the same persona and trigger. A snippet can be approved only
+while every fact it cites is current.
+
+- `admin_list_playbook_snippets(p_pid default null, p_include_retired boolean default false)` →
+  `[{snippet_id, pid, trigger_kind, trigger_code, text, fact_ids, evidence_exchange_ids,
+  evidence_n, evidence_enrolled, approved_by, approved_at, version, active, state}]`.
+- `admin_save_playbook_snippet(p_pid, p_trigger_kind, p_trigger_code, p_text, p_fact_ids bigint[]
+  default '{}', p_evidence_exchange_ids text[] default '{}', p_snippet_id default null)` →
+  `{ok, snippet_id, version, state: "draft", evidence_n, evidence_enrolled}`. `p_pid` null means
+  any persona; `trigger_kind` is `pain`, `objection` or `motivation`; at most 20 facts (must
+  exist) and 50 evidence exchanges (must exist on a lead that is not removed). `evidence_n` and
+  `evidence_enrolled` are computed from the exchanges.
+- `admin_set_playbook_snippet_state(p_snippet_id, p_action)` with `approve`, `retire` or
+  `delete` → `{ok, snippet_id, state, deactivated_previous}`.
+
+### Access log (admin, leadership)
+
+`admin_access_log(p_email default null, p_from date default null, p_to date default null,
+p_action default null, p_cursor default null, p_size int default 50)` → `{rows, next_cursor}`,
+newest first. Dates are IST days, inclusive. `p_action` is one of `list, search, open_lead,
+lead_activity, call_card, mark_promise, export, signin, admin`. Each row `id, at, user_id, email,
+name, app_role, action, lead_id, filters, rows_returned`. Reading the log is itself logged.
+
+### Users and people (admin)
+
+- `admin_list_users(p_q default null, p_cursor default null)` → `{rows, next_cursor}`, 100 a page
+  by email. Accounts that have signed in: `user_id, email, person_id, name, role_at_signin,
+  role_now, resolved_from, resolved_at, disabled, disabled_at, created_at, last_active_at`.
+  `p_q` matches email or HR name.
+- `admin_set_user_disabled(p_email, p_disabled)` → `{ok, email, disabled}`; effective on that
+  user's next call; an admin cannot change their own access.
+- `admin_list_people(p_q default null, p_cursor default null)` → `{rows, next_cursor}`, 100 a page
+  by name. People in HR: `person_id, name, email, level, role_hr, role (as resolved now; none
+  when inactive), pod, manager_email, manager_name, is_active, hr_synced_at, leads, signed_in,
+  disabled`. Also the person picker for owner aliases.
+- `admin_unmatched_owners()` → `{unmatched: [{owner_name_raw, leads}], no_manager: [{person_id,
+  name, email, leads}]}`.
+- `admin_add_owner_alias(p_alias, p_person_id)` → `{ok, alias, person_id}`; leads move at the
+  next facts sync.
+
+### Work calendar (admin)
+
+- `admin_list_work_days(p_from date default today - 30, p_to date default today + 365)` →
+  `{from, to, days: [{day, is_working_day, weekday_default, note}]}`, only days that differ from
+  Monday to Friday or carry a note. At most about three years per call.
+- `admin_set_work_day(p_day, p_is_working, p_note default null)` → `{ok, day, is_working}`.
+
+### Ops (admin)
+
+`admin_ops_status()` returns:
+
+- `server_time`, `today`
+- `lanes`: for `facts`, `analysis`, `housekeeping`: `last_ok_at, age_minutes, last_status,
+  last_started_at, last_finished_at, running`
+- `runs`: the latest 30 `sync_run` rows (`error` cut to 500 characters, `duration_s`)
+- `sync_state`: every watermark row (`lane, source, watermark, updated_at, age_minutes, detail`)
+- `model`: `paused`, `paused_until` (null when not paused or paused with no end),
+  `health` (`{last_ok_at, updated_at, detail}` of the model health check, or null)
+- `queue`: `by_state` (queued, running, delayed, done, failed, skipped),
+  `by_priority_waiting` (`"1"`, `"2"`, `"3"`), `oldest_waiting_at`, `waiting_over_2h`,
+  `done_last_24h`, `failed_last_24h`
+- `failed_jobs`: the latest 20 (`call_id, transcript_id, lead_id, attempts, last_error, created_at, finished_at`)
+- `transcripts`: `by_state`, `seen_last_24h`, `closed_last_24h` (`[{reason, n}]`)
+- `calls`: counts by `analysis_state`
+- `daily`: the last 7 IST days, newest first: `day, analysed, median_minutes, p90_minutes`
+  (transcript seen to analysis done) and `quote_pass_rate`
+
+`admin_resume_queue()` → `{ok, was_paused_until, released}`: "Resume queue" (design 7.9). Clears
+the model pause and puts delayed jobs back in the queue.
+
+## Not built yet
+
+Export, the alert at 200 lead opens an hour, and the nightly statistics job that fills
+`app.persona_stat` and `app.approach_stat` (the dev seed fills them with invented numbers).

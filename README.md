@@ -4,7 +4,7 @@ Backend for a role-based sales dashboard: a Postgres (Supabase) schema where
 database functions are the only door to lead data, and a worker that syncs facts
 and analyses call transcripts.
 
-Status: milestone 1 build (code only). Nothing here is deployed.
+Status: milestone 2 build: database, worker and web app. The web app is not deployed yet.
 
 ## Rules for this repository
 
@@ -22,12 +22,14 @@ Status: milestone 1 build (code only). Nothing here is deployed.
 | `db/tests/` | Database tests (pytest + psycopg) |
 | `db/seed/seed.py` | Synthetic data for the dev environment |
 | `tools/pgtest/` | Project-local Postgres 17 for tests (no Docker, nothing system-wide) |
+| `tools/devstack/` | Local development stack for the web app: database `hub_dev`, pinned PostgREST, dev sign-in gateway |
+| `web/` | The app: React, Vite and TypeScript, built as static files (see `web/README.md`) |
 | `worker/src/hub_worker/` | The worker process (Python package `hub_worker`) |
 | `worker/tests/` | Worker tests; `worker/tests/db/` run against a real Postgres as role `hub_worker` |
 | `worker/private.example/` | Invented prompt, taxonomy, persona rules, status map and masking words for tests |
 | `worker/private/` | The real private content (gitignored, never committed) |
 | `worker/.env.example` | Every worker setting, with placeholders |
-| `.github/workflows/ci.yml` | CI: `db` and `worker` jobs |
+| `.github/workflows/ci.yml` | CI: `db`, `worker` and `web` jobs |
 
 ## Running the database tests
 
@@ -86,6 +88,39 @@ pgtest.drop_database(server, "worker_test_db")
 `pgtest.create_database`, `bootstrap`, `migrate_up` and `migrate_down` are available
 separately. The module needs `psycopg` (v3) installed in the calling environment.
 
+## Running the app locally
+
+No Docker and no Supabase project needed: the dev stack runs the real database functions
+behind a real PostgREST, with synthetic data and a dev-only sign-in.
+
+First time (from the repository root, after the database test setup above):
+
+```powershell
+npm ci --prefix web
+```
+
+Every time:
+
+```powershell
+.venv\Scripts\python tools/devstack/devstack.py start   # Postgres (tools/pgtest), hub_dev, PostgREST, gateway
+cd web
+npm run dev                                             # http://127.0.0.1:5173, pick a seeded account
+```
+
+`start` builds database `hub_dev` (Supabase emulation, every migration, `db/seed/seed.py`
+with 2,000 synthetic leads) the first time and again whenever the migrations change (`--reset`
+forces it), downloads PostgREST v14.18 from its GitHub release into `.devstack/` (SHA-256
+pinned), starts it and a small gateway on 127.0.0.1:54330 (`/rest/v1` as on Supabase, and
+`/dev-auth`, which issues tokens for seeded synthetic accounts only), and writes
+`web/.env.development.local`. `stop` stops PostgREST and the gateway; it never stops Postgres,
+which the database tests share. `status` shows what runs. Ports: `HUB_DEVSTACK_GATEWAY_PORT`
+(54330), `HUB_DEVSTACK_POSTGREST_PORT` (54331), `HUB_DEVSTACK_ADMIN_PORT` (54332),
+`HUB_PGTEST_PORT` (54329).
+
+Checks, from `web/`: `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, and with
+the stack running `npm run e2e` (Playwright, Chromium only; `npx playwright install chromium`
+once if no browser is installed).
+
 ## The worker
 
 One long-running Python process (`python -m hub_worker`) that keeps Postgres up to date and
@@ -98,7 +133,7 @@ What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
 | Loop | When | What |
 |---|---|---|
 | poller | every 5 minutes | asks the transcript source for new transcripts, records every one in `transcript_seen`, and creates an analysis job for each call of a qualified lead (a call over 5 minutes) |
-| job runner | continuously, 2 slots | claims up to 3 calls of one lead, fetches their text, masks it in memory, sends the masked text to the model, checks the answer (verbatim quotes, schema, keys), places the lead's persona by the approved rule from what the lead said, and writes the results and the job's completion in one transaction |
+| job runner | continuously, 2 slots | claims up to 3 calls of one lead, fetches their text, masks it in memory, sends the masked text to the model with a digest of what is already stored about the lead (other calls' one-line summaries, stored items, the current story; never an earlier transcript), checks the answer (verbatim quotes, schema, keys), places the lead's persona by the approved rule from what the lead said, stores the model's short story of the lead across calls on the lead card (display only), and writes the results and the job's completion in one transaction |
 | facts sync | on the hour, and at once on start when the last good run is over 60 minutes old | people, leads, calls and activity from the facts source; then re-checks transcripts waiting for their lead. No facts source is built yet: the loop says "not configured" once and stays idle |
 | model health | every 15 minutes | a real job that succeeded in the last 15 minutes counts; otherwise one tiny probe when the queue is idle. Recorded in `sync_state` (`analysis` / `codex_health`) |
 | lease reclaimer | every minute, also outside working hours | jobs whose lease ran out go back to the queue (failed after 3 attempts); stops the process if its single-instance lock was lost |
@@ -111,7 +146,10 @@ masking will not release is never sent and the call is marked failed with the re
 is written when a lease was lost. The model CLI's process gets an allowlisted environment (no
 connection strings, key paths or log salt) and a fresh empty working directory per run, and the
 prompt tells the model, in code-owned text, that the transcripts are data and never instructions.
-A stop (SIGTERM) finishes in-flight work for up to 75 seconds,
+The lead story is asked once per run, in the latest call's section; code drops it (keeping the
+previous story, marked stale) when it is too long, fails masking, or names a number, date,
+amount or program that is not in the calls or the digest sent, and it never feeds personas,
+promises or statistics. A stop (SIGTERM) finishes in-flight work for up to 75 seconds,
 then ends the model's processes and leaves unfinished jobs to lease expiry.
 
 `--housekeeping` (run once at night) sweeps 60 days of transcripts for late rows, re-checks
@@ -237,6 +275,9 @@ a re-run replaces the previous synthetic rows. Run it with the migration role (a
   the rate limit; lead scope goes through `private.in_scope`. No dynamic SQL.
 - Schema `app`: reference tables with no lead-level text, readable through RLS by signed-in
   users who currently have a role.
+
+The full contract for the web app (every function, its result shape and errors, including
+the functions added for the app screens) is in `docs/api.md`. The table below lists the first set.
 
 | Function (RPC arguments) | Who | Logged | Limit / hour |
 |---|---|---|---|

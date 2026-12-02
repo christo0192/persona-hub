@@ -126,7 +126,9 @@ def world(su, worker_url, example_dir, tmp_path, monkeypatch) -> dict[str, Any]:
         "HUB_CODEX_MAX_ATTEMPTS": "1",
         "HUB_CODEX_TIMEOUT_S": "60",
         "HUB_BATCH_MAX_CALLS": "1",
-        "HUB_CODEX_ENV_PASS": "FAKE_CODEX_MODE,FAKE_CODEX_STATE,FAKE_CODEX_LOG,FAKE_CODEX_REPLY",
+        "HUB_CODEX_ENV_PASS": (
+            "FAKE_CODEX_MODE,FAKE_CODEX_STATE,FAKE_CODEX_LOG,FAKE_CODEX_REPLY,FAKE_CODEX_STORY,FAKE_CODEX_CHANGED"
+        ),
     }
     settings = load_settings(env)
     service = Service(
@@ -187,6 +189,49 @@ def test_from_facts_to_the_pa_s_lead_page(su, world):
     recent = pa_one.call("recent_calls")["rows"]
     assert {r["call_id"]: r["analysis_state"] for r in recent} == {"E2E-C1": "ready", "E2E-C2": "ready"}
     assert all(r["summary"] == "Call about pay and the fee plan." for r in recent)
+
+
+STORY = "The lead says pay has not moved and waits for the fee plan quokkaword."
+CHANGED = "The lead asked again for the fee plan quokkaword."
+
+
+def test_the_lead_story_reaches_the_card_and_stays_out_of_search(su, world, monkeypatch):
+    monkeypatch.setenv("FAKE_CODEX_STORY", STORY)
+    monkeypatch.setenv("FAKE_CODEX_CHANGED", CHANGED)
+    svc: Service = world["service"]
+    svc.sync_facts(Ctx())
+    svc.poll(Ctx())
+    assert svc.runner.tick().actions["done"] == 3
+    entries = [json.loads(line) for line in world["log"].read_text(encoding="utf-8").splitlines()]
+    assert [e["story_keys"] for e in entries] == [["C1"]] * 3  # asked once per prompt (batches of 1)
+
+    pa_one = Api(su, world["users"]["pa.one"])
+    page = pa_one.call("open_lead", p_lead_id=LEAD_ONE)
+    story = page["insight"]["card"]["story"]  # passed through by the database unchanged
+    assert set(story) == {
+        "text", "what_changed", "as_of_call_id", "as_of_call_at", "calls_covered", "model", "stale",
+    }  # fmt: skip
+    assert story["text"] == STORY and story["what_changed"] == CHANGED
+    assert story["as_of_call_id"] in ("E2E-C1", "E2E-C2") and story["calls_covered"] == 2
+    assert story["stale"] is False and story["model"] == svc.settings.model
+    stored = su.execute("select card -> 'story' from private.lead_insight where lead_id = %s", [LEAD_ONE])
+    assert stored.fetchone()[0] == story
+    # the lead's first analysed call wrote a story with nothing changed; that card is in the history
+    (old,) = su.execute(
+        "select card -> 'story' from private.lead_insight_history where lead_id = %s", [LEAD_ONE]
+    ).fetchall()
+    assert old[0]["calls_covered"] == 1 and old[0]["what_changed"] is None
+    # display only: the search column leaves the story out, the quotes stay searchable
+    found = su.execute(
+        "select search_tsv @@ to_tsquery('simple', 'quokkaword'),"
+        " search_tsv @@ to_tsquery('simple', 'salary') from private.lead_insight where lead_id = %s",
+        [LEAD_ONE],
+    ).fetchone()
+    assert found == (False, True)
+    assert pa_one.call("search_leads", p_q="quokkaword")["rows"] == []
+    assert [r["lead_id"] for r in pa_one.call("search_leads", p_q="salary")["rows"]] == [LEAD_ONE]
+    # the persona is the same as without a story (test_from_facts_to_the_pa_s_lead_page)
+    assert page["persona"]["persona_code"] == "P92"
 
 
 def test_a_usage_limit_pauses_and_nothing_is_lost(su, world, monkeypatch):

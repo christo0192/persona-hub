@@ -343,9 +343,92 @@ def build_world(su: psycopg.Connection) -> World:
             [call_id, long_lead, person_ids["pa_a1"], base + timedelta(minutes=n // 2), n],
         )
 
+    build_reference(su)
+    restore_reference(su)
+
     scope = compute_scope(users, leads, person_ids, manager_of)
     return World(users=users, scope=scope, leads=leads, person_ids=person_ids,
                  open_promise=open_promise, calls=calls)
+
+
+# Exchanges named in the fixture approach statistics; the last id does not exist.
+EXAMPLE_EXCHANGES = ["X-T-A1-001-1", "X-T-B1-001-1", "X-MISSING"]
+FACT_CURRENT, FACT_DRAFT = 9001, 9002
+SNIPPET_ACTIVE, SNIPPET_DRAFT = 9101, 9102
+
+
+def build_reference(su: psycopg.Connection) -> None:
+    """Personas, their statistics, labels, objection exchanges and one question item with a
+    detail, for the persona pages and the lead page."""
+    for n in (1, 2, 3):
+        su.execute(
+            """insert into app.persona (pid, name, one_liner, rule, discovery_questions, how_to_sell, tier,
+                   portrait, confirm_by_asking, mix_up_note)
+               values (%s, %s, %s, %s, %s, %s, 'core', %s, %s, %s)""",
+            [f"P{n:02d}", f"Fixture persona {n}", f"Fixture one-liner {n}", f"Fixture rule {n}",
+             Jsonb([f"Fixture question {n}a"]), Jsonb([f"Fixture selling note {n}"]), f"Fixture portrait {n}",
+             f"Fixture confirm question {n}", f"Fixture mix-up note {n}"],
+        )
+    su.execute("update app.persona set mix_up_with = 'P02' where pid = 'P01'")
+    su.execute(
+        """insert into app.persona_stat (pid, as_of, stats) values
+           ('P01', '2026-11-30', '{"leads": 1, "marker": "old"}'),
+           ('P01', '2026-12-01', '{"leads": 2, "marker": "latest"}'),
+           ('P02', '2026-12-01', '{"leads": 3}')"""
+    )
+    su.execute(
+        """insert into app.approach_stat (pid, objection_theme, approach_code, as_of, leads, enrolled, rate,
+               rate_low, rate_high, gate_passed, example_exchange_ids)
+           values ('P01', 'OBJ_C01', 'APP_C01', '2026-12-01', 40, 10, 0.25, 0.12, 0.38, true, %s),
+                  ('P01', 'OBJ_C01', 'APP_C02', '2026-12-01', 12, 1, null, null, null, false, '{}'),
+                  ('P01', 'OBJ_C02', 'APP_C09', '2026-11-30', 30, 3, 0.1, 0.02, 0.2, false, '{}')""",
+        [EXAMPLE_EXCHANGES],
+    )
+    for lead_id in ("T-A1-001", "T-B1-001"):
+        su.execute(
+            """insert into private.objection_exchange (exchange_id, lead_id, call_id, persona_code, objection_theme,
+                   lead_quote, advisor_reply_summary, advisor_turn, outcome, approach_code, before_sale,
+                   lead_enrolled)
+               values (%s, %s, %s, 'P01', 'OBJ_C01', 'Fixture lead quote', 'Fixture reply summary',
+                       'Fixture advisor turn', 'advanced', 'APP_C01', true, false)""",
+            [f"X-{lead_id}-1", lead_id, f"C-{lead_id}-1"],
+        )
+    su.execute(
+        """insert into private.lead_item (item_id, lead_id, call_id, call_started_at, kind, category, quote,
+               method, detail)
+           values ('T-A1-002-q1', 'T-A1-002', 'C-T-A1-002-1', %s, 'question', null,
+                   'Fixture question quote', 'fixture', '{"answered": false}')""",
+        [datetime(2026, 11, 3, 10, 0, tzinfo=IST)],
+    )
+    su.execute(
+        """insert into app.taxonomy_label (code, kind, label, description) values
+           ('OBJ_C01', 'objection', 'Fixture objection one', null),
+           ('APP_C01', 'approach', 'Fixture approach one', 'Fixture description'),
+           ('PAIN_C01', 'pain', 'Fixture pain one', null)"""
+    )
+
+
+def restore_reference(conn: psycopg.Connection) -> None:
+    """Program facts and playbook snippets back to the fixture state (one current and one draft
+    of each), so tests that approve, retire or delete them start from the same rows."""
+    conn.execute("delete from app.playbook_snippet")
+    conn.execute("delete from app.program_fact")
+    conn.execute(
+        """insert into app.program_fact (fact_id, topic, text, valid_from, approved_by, approved_at, version)
+           overriding system value values
+           (%s, 'fee_plan', 'Fixture fact, current', now() - interval '1 day', 'fixture', now() - interval '1 day', 1),
+           (%s, 'fee_plan', 'Fixture fact, draft', now() - interval '1 hour', null, null, 2)""",
+        [FACT_CURRENT, FACT_DRAFT],
+    )
+    conn.execute(
+        """insert into app.playbook_snippet (snippet_id, pid, trigger_kind, trigger_code, text, fact_ids,
+               approved_by, approved_at, version, active)
+           overriding system value values
+           (%s, 'P01', 'objection', 'OBJ_C01', 'Fixture snippet, active', %s, 'fixture', now() - interval '1 day',
+            1, true),
+           (%s, 'P01', 'objection', 'OBJ_C01', 'Fixture snippet, draft', %s, null, null, 2, false)""",
+        [SNIPPET_ACTIVE, [FACT_CURRENT], SNIPPET_DRAFT, [FACT_CURRENT]],
+    )
 
 
 def compute_scope(users, leads, person_ids, manager_of) -> dict[str, set[str]]:

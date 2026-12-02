@@ -12,7 +12,7 @@ import pytest
 
 from hub_worker.config import DEFAULT_PRIVATE_DIR
 from hub_worker.extraction.prompt import PromptBuilder
-from hub_worker.extraction.schema import CALL_OUTPUT, PRICE, QUANTITY
+from hub_worker.extraction.schema import CALL_OUTPUT, LEAD_STORY, PRICE, QUANTITY, STORY_FIELD
 from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
 from hub_worker.masking import MaskWords
 from hub_worker.persona import PersonaRules
@@ -62,5 +62,6 @@ def test_real_prompt_names_every_output_field() -> None:
         pytest.skip("local only: no real prompt")
     text = PrivateDir(DEFAULT_PRIVATE_DIR).text(PROMPT_V6)
     fields = _field_names(CALL_OUTPUT) | _field_names(QUANTITY) | _field_names(PRICE)
+    fields |= _field_names(LEAD_STORY) | {STORY_FIELD}
     missing = sorted(f for f in fields if f'"{f}"' not in text)
     assert missing == []

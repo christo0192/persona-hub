@@ -107,6 +107,31 @@ def test_seed_fills_a_fresh_database(server):
             assert Api(conn, advisor).call("home_counts")["in_scope"] == owned
             page = Api(conn, leader).call("list_leads", p_size=100)
             assert len(page["rows"]) == 100 and page["total"] == 300
+
+            # the screens added by 20261203000700 have something to show
+            assert counts["stories"] > 0 and counts["stale_stories"] > 0 and counts["approach_stats"] > 0
+            persona = Api(conn, leader).call("persona_page", p_pid="P01")
+            assert persona["persona"]["portrait"] and persona["persona"]["mix_up_with"] == "P02"
+            assert persona["snippets"] and persona["stats"] and persona["facts"]
+            with_examples = [a for pid in ("P01", "P02", "P03")
+                             for a in Api(conn, leader).call("persona_page", p_pid=pid)["approaches"] if a["examples"]]
+            assert with_examples
+            admin = User("admin", "synthetic.admin001@example.test", uid("seed-admin"), "admin")
+            conn.execute("insert into private.app_user (user_id, email) values (%s, %s)", [admin.user_id, admin.email])
+            ops = Api(conn, admin).call("admin_ops_status")
+            assert ops["queue"]["by_state"]["done"] > 0 and ops["model"]["health"] is not None
+            assert {f["state"] for f in Api(conn, admin).call("admin_list_program_facts")} == {"current", "draft"}
+            assert {s["state"] for s in Api(conn, admin).call("admin_list_playbook_snippets")} == {"active", "draft"}
+
+            # stories: some fresh, some stale, some leads without one; never searchable
+            cards = [r[0] for r in conn.execute(
+                "select card from private.lead_insight where card ? 'story'").fetchall()]
+            assert {c["story"]["stale"] for c in cards} == {True, False}
+            assert all(len(c["story"]["text"]) <= 600 for c in cards)
+            assert all(c["story"]["what_changed"] is None or len(c["story"]["what_changed"]) <= 240 for c in cards)
+            assert all(c["situation"] for c in cards)
+            assert conn.execute("select count(*) from private.lead_insight where not card ? 'story'").fetchone()[0]
+            assert Api(conn, leader).call("search_leads", p_q="weekday")["rows"] == []  # a word only stories use
     finally:
         pgtest.drop_database(server, name)
 

@@ -67,6 +67,28 @@ QUOTES = {
     ],
     "question": ["Synthetic quote: how long does the programme run?"],
 }
+SITUATIONS = [
+    "Synthetic situation: works in support and wants a move into a build role.",
+    "Synthetic situation: between jobs and preparing for interviews.",
+    "Synthetic situation: in a stable role but feels the work has stopped growing.",
+]
+STORY_LINES = [
+    "Synthetic story: on the first call the lead mostly asked how the course is structured.",
+    "Synthetic story: by the second call they said the fee was the main question at home.",
+    "Synthetic story: they were waiting on a manager's answer about study time.",
+    "Synthetic story: the lead became more specific about the role they want next.",
+    "Synthetic story: they compared weekend and weekday batches.",
+]
+STORY_CHANGES = [
+    "Synthetic change: now asking about the payment plan.",
+    "Synthetic change: family has agreed; timing is the open point.",
+    "Synthetic change: moved from browsing to comparing batches.",
+]
+FACTS = [
+    ("fee_plan", "Synthetic fact: the fee can be paid in monthly instalments."),
+    ("batch_start", "Synthetic fact: new batches start on the first Monday of each month."),
+    ("weekly_hours", "Synthetic fact: the course expects about eight hours of study a week."),
+]
 PROMISES = ["Send the synthetic brochure", "Share a sample schedule", "Call back after the weekend",
             "Send the payment plan outline"]
 
@@ -102,7 +124,13 @@ def clear(conn: psycopg.Connection, domain: str) -> None:
     conn.execute("delete from private.app_user where email like %s", ["synthetic.%@" + domain])
     conn.execute("delete from private.person where email like %s", ["synthetic.%@" + domain])
     conn.execute("delete from private.sync_run where error = 'synthetic'")
-    conn.execute("delete from app.persona where name like 'Synthetic persona %'")
+    conn.execute("delete from app.persona where name like 'Synthetic persona %'")  # cascades stats, snippets
+    conn.execute("delete from app.playbook_snippet where text like 'Synthetic %'")
+    conn.execute("delete from app.program_fact where text like 'Synthetic %'")
+    conn.execute("delete from app.taxonomy_label where label like 'Synthetic %'")
+    conn.execute("delete from private.analysis_job where call_id like 'C-SYN-%'")
+    conn.execute("delete from private.transcript_seen where call_id like 'C-SYN-%'")
+    conn.execute("delete from private.sync_state where detail ->> 'synthetic' = 'true'")
 
 
 def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str) -> dict[str, int]:
@@ -142,18 +170,25 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
 
     for i, pid in enumerate(PERSONAS, start=1):
         conn.execute(
-            """insert into app.persona (pid, name, one_liner, rule, discovery_questions, how_to_sell, tier)
-               values (%s, %s, %s, %s, %s, %s, %s) on conflict (pid) do nothing""",
+            """insert into app.persona (pid, name, one_liner, rule, discovery_questions, how_to_sell, tier,
+                   portrait, confirm_by_asking, mix_up_note)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) on conflict (pid) do nothing""",
             [pid, f"Synthetic persona {i:02d}", f"Synthetic one-line description {i:02d}",
              f"Synthetic placement rule {i:02d}", Jsonb([f"Synthetic question {i}a", f"Synthetic question {i}b"]),
-             Jsonb([f"Synthetic selling note {i}"]), "core" if i <= 6 else "emerging"],
+             Jsonb([f"Synthetic selling note {i}"]), "core" if i <= 6 else "emerging",
+             f"Synthetic portrait {i:02d}", f"Synthetic confirming question {i:02d}",
+             f"Synthetic note on telling it apart {i:02d}"],
         )
+    for i, pid in enumerate(PERSONAS):
+        conn.execute("update app.persona set mix_up_with = %s where pid = %s and name like 'Synthetic persona %%'",
+                     [PERSONAS[(i + 1) % len(PERSONAS)], pid])
 
     advisors = [p for p in people if p["level"] == "L2"]
     managers = [p for p in people if p["level"] == "L4"]
     manager_of = {p["email"]: p["manager_email"] for p in people}
 
     leads, personas, insights, items, calls, analyses, events, promises, exchanges = ([] for _ in range(9))
+    stories = {"fresh": 0, "stale": 0}
     buckets = list(BUCKET_WEIGHTS)
     weights = list(BUCKET_WEIGHTS.values())
     for n in range(1, n_leads + 1):
@@ -205,11 +240,27 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
                              "synthetic-rules-1"))
             pain = rnd.choice(QUOTES["pain"])
             objection = rnd.choice(QUOTES["objection"])
+            card = {"summary": f"Synthetic summary for {lead_id}: lead weighing a course against current work.",
+                    "situation": rnd.choice(SITUATIONS),
+                    "pains": [{"category": rnd.choice(PAINS), "quote": pain}],
+                    "objections": [{"category": rnd.choice(OBJECTIONS), "quote": objection}]}
+            story_roll = rnd.random()
+            if n_calls >= 2 and story_roll < 0.7:
+                stale = story_roll >= 0.5
+                covered = n_calls - 1 if stale else n_calls
+                card["story"] = {
+                    "text": " ".join(rnd.sample(STORY_LINES, 3))[:600],
+                    "what_changed": rnd.choice(STORY_CHANGES) if rnd.random() < 0.7 else None,
+                    "as_of_call_id": f"C-{lead_id}-{covered}",
+                    "as_of_call_at": call_times[covered - 1].isoformat(),
+                    "calls_covered": covered,
+                    "model": "synthetic-model",
+                    "stale": stale,
+                }
+                stories["stale" if stale else "fresh"] += 1
             insights.append((
                 lead_id,
-                Jsonb({"summary": f"Synthetic summary for {lead_id}: lead weighing a course against current work.",
-                       "pains": [{"category": rnd.choice(PAINS), "quote": pain}],
-                       "objections": [{"category": rnd.choice(OBJECTIONS), "quote": objection}]}),
+                Jsonb(card),
                 Jsonb({"anchor": rnd.choice(PAINS)}), "synthetic-model", "synthetic-prompt-1", "synthetic-tax-1",
                 "synthetic-rules-1", [f"C-{lead_id}-{k}" for k in range(1, n_calls + 1)], call_times[-1],
             ))
@@ -218,8 +269,9 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
                     continue
                 category = {"pain": rnd.choice(PAINS), "motivation": rnd.choice(MOTIVATIONS),
                             "objection": rnd.choice(OBJECTIONS), "question": "QST_C01"}[kind]
+                detail = Jsonb({"answered": rnd.random() < 0.6} if kind == "question" else {})
                 items.append((f"{lead_id}-i{k}", lead_id, f"C-{lead_id}-1", call_times[0], kind, category,
-                              rnd.choice(QUOTES[kind]), rnd.randint(1, 30), k <= 2, "synthetic_v1", False))
+                              rnd.choice(QUOTES[kind]), rnd.randint(1, 30), k <= 2, "synthetic_v1", False, detail))
             exchanges.append((
                 f"{lead_id}-x1", lead_id, f"C-{lead_id}-1", code, rnd.choice(OBJECTIONS), objection,
                 "Synthetic reply summary: advisor explained the payment plan.",
@@ -267,7 +319,7 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
             insights)
         copy_rows(cur, "private.lead_item", (
             "item_id", "lead_id", "call_id", "call_started_at", "kind", "category", "quote", "minute", "is_primary",
-            "method", "provisional"), items)
+            "method", "provisional", "detail"), items)
         copy_rows(cur, "private.call", (
             "call_id", "lead_id", "pa_person_id", "started_at", "duration_ms", "connected", "connected_3min",
             "analysis_state", "call_no"), calls)
@@ -290,8 +342,121 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
            values ('facts', now() - interval '20 minutes', now() - interval '15 minutes', 'ok', %s, 'synthetic')""",
         [Jsonb({"leads": len(leads)})],
     )
+    reference = seed_reference(conn, rnd, today, leads, personas, exchanges, calls)
     return {"people": len(people), "leads": len(leads), "calls": len(calls), "items": len(items),
-            "promises": len(promises), "events": len(events), "insights": len(insights)}
+            "promises": len(promises), "events": len(events), "insights": len(insights),
+            "stories": stories["fresh"], "stale_stories": stories["stale"], **reference}
+
+
+def wilson(enrolled: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    if n == 0:
+        return 0.0, 0.0
+    p = enrolled / n
+    centre = p + z * z / (2 * n)
+    spread = z * ((p * (1 - p) + z * z / (4 * n)) / n) ** 0.5
+    denom = 1 + z * z / n
+    return max(0.0, (centre - spread) / denom), min(1.0, (centre + spread) / denom)
+
+
+def seed_reference(conn, rnd, today, leads, personas, exchanges, calls) -> dict[str, int]:
+    """Persona and approach statistics, labels, program facts, playbook snippets and a little Ops
+    state, so every screen of the app has something to show."""
+    enrolled = {row[0]: row[11] for row in leads}
+    placed: dict[str, list[str]] = {}
+    for lead_id, code, suggested, *_ in personas:
+        placed.setdefault(code, []).append(lead_id)
+        if code == "PROV" and suggested:
+            placed.setdefault("~" + suggested, []).append(lead_id)
+    for pid in PERSONAS:
+        ids = placed.get(pid, [])
+        conn.execute(
+            "insert into app.persona_stat (pid, as_of, stats) values (%s, %s, %s) on conflict do nothing",
+            [pid, today, Jsonb({"leads": len(ids), "enrolled": sum(enrolled[i] for i in ids),
+                                "provisional": len(placed.get("~" + pid, [])), "source": "synthetic"})],
+        )
+
+    cells: dict[tuple[str, str, str], list[tuple[str, str, bool]]] = {}
+    for ex in exchanges:
+        exchange_id, lead_id, _call, code, theme, *_rest = ex
+        approach = ex[9]
+        if code in PERSONAS:
+            cells.setdefault((code, theme, approach), []).append((exchange_id, lead_id, bool(ex[11])))
+    approach_rows = 0
+    for (pid, theme, approach), rows in sorted(cells.items()):
+        lead_ids = {r[1] for r in rows}
+        n = len(lead_ids)
+        e = len({r[1] for r in rows if r[2]})
+        low, high = wilson(e, n)
+        conn.execute(
+            """insert into app.approach_stat (pid, objection_theme, approach_code, as_of, leads, enrolled, rate,
+                   rate_low, rate_high, gate_passed, example_exchange_ids)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) on conflict do nothing""",
+            [pid, theme, approach, today, n, e, round(e / n, 4), round(low, 4), round(high, 4),
+             n >= 30 and e >= 10, [r[0] for r in rows[:3]]],
+        )
+        approach_rows += 1
+
+    labels = [(c, "pain", f"Synthetic pain {c[-2:]}") for c in PAINS]
+    labels += [(c, "motivation", f"Synthetic motivation {c[-2:]}") for c in MOTIVATIONS]
+    labels += [(c, "objection", f"Synthetic objection {c[-2:]}") for c in OBJECTIONS]
+    labels += [(c, "approach", f"Synthetic approach {c[-2:]}") for c in APPROACHES]
+    labels += [("QST_C01", "question", "Synthetic question type 01")]
+    for code, kind, label in labels:
+        conn.execute(
+            "insert into app.taxonomy_label (code, kind, label, taxonomy_version) values (%s, %s, %s, 'synthetic-1') "
+            "on conflict (code) do nothing", [code, kind, label])
+
+    fact_ids: dict[str, int] = {}
+    for topic, text in FACTS:
+        fact_ids[topic] = conn.execute(
+            """insert into app.program_fact (topic, text, valid_from, approved_by, approved_at, version)
+               values (%s, %s, now() - interval '7 days', 'seed', now() - interval '7 days', 1) returning fact_id""",
+            [topic, text]).fetchone()[0]
+    conn.execute("insert into app.program_fact (topic, text, version) values "
+                 "('fee_plan', 'Synthetic fact draft: a new fee plan waiting for approval.', 2)")
+
+    snippets = 0
+    for i, pid in enumerate(PERSONAS):
+        conn.execute(
+            """insert into app.playbook_snippet (pid, trigger_kind, trigger_code, text, fact_ids, approved_by,
+                   approved_at, version, active)
+               values (%s, 'objection', %s, %s, %s, 'seed', now() - interval '3 days', 1, true)""",
+            [pid, OBJECTIONS[i % len(OBJECTIONS)], f"Synthetic snippet for {pid}: walk through the payment plan.",
+             [fact_ids["fee_plan"]]])
+        snippets += 1
+    conn.execute(
+        """insert into app.playbook_snippet (pid, trigger_kind, trigger_code, text, fact_ids, version, active)
+           values ('P01', 'objection', %s, 'Synthetic snippet draft: a reply waiting for approval.', %s, 2, false),
+                  (null, 'pain', 'PAIN_C01', 'Synthetic snippet for any persona: ask what a better week looks like.',
+                   '{}', 1, false)""",
+        [OBJECTIONS[0], [fact_ids["fee_plan"]]])
+    conn.execute("update app.playbook_snippet set approved_by = 'seed', approved_at = now(), active = true "
+                 "where pid is null and text like 'Synthetic snippet for any persona%'")
+    snippets += 2
+
+    # Ops: the latest calls get finished jobs; a few wait, one is delayed, one failed.
+    recent = sorted(calls, key=lambda c: c[3], reverse=True)[:40]
+    states = ["done"] * 32 + ["queued"] * 4 + ["delayed"] * 2 + ["failed"] * 2
+    for (call_id, lead_id, _owner, started, *_rest), state in zip(recent, states, strict=False):
+        transcript_id = f"T-{call_id}"
+        seen = started + timedelta(minutes=rnd.randint(5, 40))
+        conn.execute(
+            """insert into private.transcript_seen (call_id, transcript_id, hubspot_id, first_seen_at, state)
+               values (%s, %s, %s, %s, 'job_created')""", [call_id, transcript_id, lead_id, seen])
+        finished = seen + timedelta(minutes=rnd.randint(1, 20)) if state in ("done", "failed") else None
+        conn.execute(
+            """insert into private.analysis_job (call_id, transcript_id, lead_id, priority, state, attempts,
+                   last_error, created_at, finished_at)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            [call_id, transcript_id, lead_id, rnd.randint(1, 3), state, 3 if state == "failed" else 1,
+             "Synthetic error: schema check failed" if state == "failed" else None, seen, finished])
+    conn.execute(
+        """insert into private.sync_state (lane, source, watermark, detail)
+           values ('analysis', 'codex_health', now() - interval '6 minutes', %s)
+           on conflict (lane, source) do nothing""",
+        [Jsonb({"status": "ok", "source": "probe", "synthetic": "true"})])
+    return {"approach_stats": approach_rows, "labels": len(labels), "facts": len(FACTS) + 1,
+            "snippets": snippets, "jobs": min(len(recent), len(states))}
 
 
 def copy_rows(cur: psycopg.Cursor, table: str, columns: tuple[str, ...], rows: list[tuple]) -> None:

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "pgtest"))
 
 import pgtest  # noqa: E402
-from helpers import Api, World, build_world  # noqa: E402
+from helpers import Api, World, build_world, restore_reference  # noqa: E402
 
 
 @pytest.fixture(scope="session")
@@ -58,7 +58,8 @@ def conn(db_url: str, world: World):
 
 @pytest.fixture(autouse=True)
 def _clean_counters(request):
-    """Rate counters and marks start empty in every test that uses the database."""
+    """Rate counters and marks start empty, and program facts and playbook snippets are back to
+    the fixture rows, in every test that uses the database."""
     if "world" not in request.fixturenames and "su" not in request.fixturenames:
         yield
         return
@@ -67,6 +68,7 @@ def _clean_counters(request):
     with psycopg.connect(url, autocommit=True) as c:
         c.execute("delete from private.rate_counter")
         c.execute("delete from private.promise_mark")
+        restore_reference(c)
     yield
 
 

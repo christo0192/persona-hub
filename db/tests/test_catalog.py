@@ -15,6 +15,12 @@ EXPECTED_API = {
     "call_card", "mark_promise", "data_freshness",
     "admin_list_leadership", "admin_add_leadership", "admin_remove_leadership",
     "admin_set_user_disabled", "admin_unmatched_owners", "admin_add_owner_alias", "admin_set_work_day",
+    # 20261203000700_app_support
+    "me", "lead_filter_options", "home_breakdown", "personas", "persona_page",
+    "admin_list_program_facts", "admin_save_program_fact", "admin_set_program_fact_state",
+    "admin_list_playbook_snippets", "admin_save_playbook_snippet", "admin_set_playbook_snippet_state",
+    "admin_access_log", "admin_list_users", "admin_list_people", "admin_list_work_days", "admin_ops_status",
+    "admin_resume_queue",
 }
 
 API_ROLES = ("anon", "authenticated", "service_role")
@@ -79,7 +85,8 @@ def test_api_function_rules(su, name):
 
 
 LEAD_FUNCTIONS = {"list_leads", "search_leads", "home_counts", "open_lead", "lead_activity", "recent_calls",
-                  "call_card", "mark_promise"}
+                  "call_card", "mark_promise",
+                  "me", "lead_filter_options", "home_breakdown", "personas", "persona_page"}
 
 
 @pytest.mark.parametrize("name", sorted(LEAD_FUNCTIONS))
@@ -203,7 +210,8 @@ def test_app_reference_tables(su):
             "where n.nspname = 'app' and c.relkind = 'r' order by 1"
         ).fetchall()
     ]
-    assert set(tables) == {"persona", "persona_stat", "approach_stat", "program_fact", "playbook_snippet"}
+    assert set(tables) == {"persona", "persona_stat", "approach_stat", "program_fact", "playbook_snippet",
+                           "taxonomy_label"}
     for table in tables:
         rls = su.execute(
             "select relrowsecurity from pg_class where oid = %s::regclass", [f"app.{table}"]

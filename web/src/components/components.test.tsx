@@ -1,0 +1,107 @@
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
+import { MemoryRouter } from "react-router-dom";
+import { describe, expect, it, vi } from "vitest";
+import { DataTable, type Column } from "./DataTable";
+import { CheckboxTreeFilter, treeLeaves, type TreeGroup } from "./FilterBar";
+import { PersonaChip } from "./PersonaMark";
+import { TabPanel, Tabs } from "./Tabs";
+
+interface Row {
+  id: string;
+  n: number;
+}
+const cols: Column<Row>[] = [
+  { id: "id", header: "Lead", cell: (r) => r.id },
+  { id: "n", header: "Calls", num: true, cell: (r) => r.n, sortKey: "n" },
+];
+
+describe("DataTable", () => {
+  it("renders a row header, labelled cells, sort buttons and the keyset footer", () => {
+    const onLoadMore = vi.fn();
+    const onSort = vi.fn();
+    render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <DataTable
+          caption="Leads"
+          columns={cols}
+          rows={[{ id: "SYN-1", n: 3 }, { id: "SYN-2", n: 0 }]}
+          getRowId={(r) => r.id}
+          sort={{ key: "n", dir: "desc" }}
+          onSort={onSort}
+          footer={{ shown: 2, total: 120, hasMore: true, loadingMore: false, onLoadMore, noun: "leads" }}
+        />
+      </MemoryRouter>,
+    );
+    const table = screen.getByRole("table", { name: "Leads" });
+    expect(within(table).getByRole("rowheader", { name: "SYN-1" })).toBeInTheDocument();
+    expect(within(table).getByRole("columnheader", { name: /Calls/ })).toHaveAttribute("aria-sort", "descending");
+    fireEvent.click(within(table).getByRole("button", { name: /Calls/ }));
+    expect(onSort).toHaveBeenCalledWith("n");
+    expect(screen.getByText("Showing 2 of 120 leads")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(onLoadMore).toHaveBeenCalledOnce();
+  });
+});
+
+describe("CheckboxTreeFilter", () => {
+  const groups: TreeGroup[] = [
+    { id: "dcd", label: "Discovery call done", count: 4 },
+    { id: "fu", label: "Follow up", children: [{ id: "fu:a", label: "Follow up" }, { id: "fu:b", label: "Callback" }] },
+  ];
+
+  function Harness() {
+    const [sel, setSel] = useState(new Set(treeLeaves(groups)));
+    return <CheckboxTreeFilter label="Lead status" groups={groups} selected={sel} onChange={setSel} />;
+  }
+
+  it("opens, clears, checks all and checks a parent's children", () => {
+    render(<Harness />);
+    const button = screen.getByRole("button", { name: "Lead status: All" });
+    fireEvent.click(button);
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.getByRole("button", { name: "Lead status: None" })).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("checkbox", { name: "Follow up" })[0] as HTMLElement);
+    expect(screen.getByRole("button", { name: "Lead status: 2 of 3" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Check all" }));
+    expect(screen.getByRole("button", { name: "Lead status: All" })).toBeInTheDocument();
+  });
+});
+
+describe("Tabs", () => {
+  it("moves with the arrow keys and shows one panel", () => {
+    function Harness() {
+      const [tab, setTab] = useState("a");
+      return (
+        <>
+          <Tabs label="Lead" tabs={[{ id: "a", label: "Overview" }, { id: "b", label: "Activity" }]} selected={tab} onSelect={setTab} />
+          <TabPanel id="a" selected={tab}>
+            first
+          </TabPanel>
+          <TabPanel id="b" selected={tab}>
+            second
+          </TabPanel>
+        </>
+      );
+    }
+    render(<Harness />);
+    expect(screen.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(screen.getByRole("tab", { name: "Overview" }), { key: "ArrowRight" });
+    expect(screen.getByRole("tab", { name: "Activity" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel")).toHaveTextContent("second");
+  });
+});
+
+describe("PersonaChip", () => {
+  it("shows the name from the data, coloured by code, with the low-confidence words", () => {
+    render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <PersonaChip code="P13" name="Synthetic persona 13" low="Provisional" />
+      </MemoryRouter>,
+    );
+    const chip = screen.getByText("Synthetic persona 13").closest(".pchip");
+    expect(chip).toHaveClass("h-P03", "low");
+    expect(screen.getByText("Provisional")).toBeInTheDocument();
+  });
+});

@@ -2,10 +2,14 @@
 and pay quotes. A pure function of those inputs: the order they arrive in never matters.
 
 Keys (design 5.1): summary, situation, pains, motivations, gaps, outcomes, objections, questions,
-call_summaries, pay_quotes.
+call_summaries, pay_quotes, and `story` when there is one (design 7.6).
 - `summary` is the one-line summary of the latest call (by start time) that has one.
 - `situation` came from the earlier whole-lead read; a per-call read does not produce it, so it is
   carried over from the previous card unchanged when there is one, else None.
+- `story` = {text, what_changed, as_of_call_id, as_of_call_at, calls_covered, model, stale}: the
+  story this run's read wrote, when it passed its checks; otherwise the previous card's story,
+  carried over with `stale` true (a call was analysed after it and did not replace it); absent
+  when there was never one. Display only: nothing else reads it.
 - Item lists hold the lead's own items only; lead-confirmed advisor summaries stay out (they are
   the advisor's words and only feed the persona rule under owner decision O3).
 """
@@ -68,6 +72,7 @@ def build_lead_card(
     summaries: Iterable[CallSummary],
     pay_quotes: Iterable[PayQuote],
     previous_card: Mapping[str, Any] | None = None,
+    story: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     stated = sorted((it for it in items if it.source == "stated"), key=_item_key)
     card: dict[str, Any] = {
@@ -92,4 +97,9 @@ def build_lead_card(
     card["pay_quotes"] = [
         {"call_id": p.call_id, "started_at": p.started_at.isoformat(), **dict(p.quote)} for p in pays
     ]
+    previous_story = (previous_card or {}).get("story")
+    if story is not None:
+        card["story"] = dict(story)
+    elif isinstance(previous_story, Mapping):
+        card["story"] = {**previous_story, "stale": True}
     return card

@@ -1,0 +1,251 @@
+/**
+ * The Overview tab. Top: the lead story (design 7.6), or the earlier `situation` paragraph, or
+ * the per-call one-line timeline. Below: the quoted items by kind with the call they came
+ * from, the objection exchanges ("Objections so far"), pay quotes when the card has them, and
+ * the lead's latest calls with their analysis state.
+ */
+import { useTaxonomyLabels } from "../../api/queries";
+import type { CardQuote, LeadItem, OpenLead } from "../../api/types";
+import { Icon } from "../../components/Icon";
+import { StatusDot } from "../../components/StatusDot";
+import { StoryBlock } from "../../components/StoryBlock";
+import { fmt, pl, shortDay, shortDayOf, timeIst } from "../../lib/format";
+import { ANALYSIS_STATE, duration, ITEM_KINDS, itemWhere, OUTCOME, storyView } from "./logic";
+
+export function LeadOverview({ data }: { data: OpenLead }) {
+  const { labels } = useTaxonomyLabels();
+  const label = (code: string | null | undefined) => (code ? (labels.get(code) ?? code) : "Not tagged");
+  const callNo = new Map(data.calls.map((c) => [c.call_id, c.call_no]));
+  const card = data.insight?.card ?? null;
+  const since = data.insight?.calls_since_analysis ?? 0;
+  const pay = Array.isArray(card?.pay_quotes) ? card.pay_quotes.filter((q): q is CardQuote => !!q && typeof q.quote === "string") : [];
+
+  return (
+    <div className="lov" data-testid="lead-overview">
+      <div className="sect">
+        <StoryTop data={data} />
+        {since > 0 ? (
+          <p className="lov-since sm" data-testid="calls-since">
+            <Icon name="info" size={16} />
+            <span>
+              {fmt(since)} {pl(since, "call")} since the last analysis
+            </span>
+          </p>
+        ) : null}
+      </div>
+
+      <div className="sect" data-testid="lead-items">
+        <h3>What they said</h3>
+        {data.items.length ? (
+          <div className="lq-grid">
+            {ITEM_KINDS.map((k) => {
+              const rows = data.items.filter((i) => i.kind === k.kind);
+              return (
+                <div key={k.kind} className="lq-k" data-testid={`items-${k.kind}`}>
+                  <h4>{k.title}</h4>
+                  {rows.length ? (
+                    <ul className="lq">
+                      {rows.map((i) => (
+                        <ItemRow key={i.item_id} item={i} label={label(i.category)} where={itemWhere(i, callNo)} />
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="muted sm">{k.empty}</p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="muted">{data.insight ? "No quoted items yet" : "No call has been analysed yet"}</p>
+        )}
+      </div>
+
+      <div className="sect" data-testid="lead-exchanges">
+        <h3>Objections so far</h3>
+        {data.exchanges.length ? (
+          <div className="flat tw">
+            <table className="dt lx">
+              <caption className="vh">Objections on this lead and how they were handled</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Objection</th>
+                  <th scope="col">How it was handled</th>
+                  <th scope="col">Result</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.exchanges.map((x) => {
+                  const o = x.outcome ? OUTCOME[x.outcome] : null;
+                  return (
+                    <tr key={x.exchange_id}>
+                      <th scope="row" data-l="Objection">
+                        <div className="cv">
+                          {label(x.objection_theme)}
+                          {x.lead_quote ? <span className="lq-q">&ldquo;{x.lead_quote}&rdquo;</span> : null}
+                          <span className="cs">
+                            {[x.call_no != null ? `Call ${x.call_no}` : null, x.call_started_at ? shortDayOf(x.call_started_at) : null]
+                              .filter(Boolean)
+                              .join(", ")}
+                          </span>
+                        </div>
+                      </th>
+                      <td data-l="How it was handled">
+                        <div className="cv">
+                          {x.advisor_reply_summary ?? <span className="muted">No reply recorded</span>}
+                          {x.approach_code ? <span className="cs">{label(x.approach_code)}</span> : null}
+                        </div>
+                      </td>
+                      <td data-l="Result">
+                        <div className="cv">{o ? <StatusDot label={o.label} tone={o.tone} /> : <span className="muted">Not known</span>}</div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="muted">No objection raised yet</p>
+        )}
+      </div>
+
+      {pay.length ? (
+        <div className="sect" data-testid="lead-pay">
+          <h3>Pay, in their words</h3>
+          <ul className="lq">
+            {pay.map((q, i) => (
+              <li key={i}>
+                <span className="lq-q">&ldquo;{q.quote}&rdquo;</span>
+                {q.category ? <span className="cs">{label(q.category)}</span> : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      <div className="sect" data-testid="lead-calls">
+        <h3>Calls</h3>
+        {data.calls.length ? (
+          <div className="flat tw">
+            <table className="dt lc">
+              <caption className="vh">The lead&apos;s latest calls</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Call</th>
+                  <th scope="col">When</th>
+                  <th scope="col">PA</th>
+                  <th scope="col">Analysis</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.calls.map((c) => {
+                  const s = ANALYSIS_STATE[c.analysis_state] ?? { label: c.analysis_state, tone: "neu" as const };
+                  return (
+                    <tr key={c.call_id}>
+                      <th scope="row" data-l="Call">
+                        <div className="cv">
+                          {c.call_no != null ? `Call ${c.call_no}` : "Call"}
+                          <span className="cs">{[c.connected ? "Connected" : "Not connected", duration(c.duration_ms)].filter(Boolean).join(", ")}</span>
+                        </div>
+                      </th>
+                      <td data-l="When">
+                        <div className="cv">
+                          {shortDayOf(c.started_at)}, {timeIst(c.started_at)}
+                        </div>
+                      </td>
+                      <td data-l="PA">
+                        <div className="cv">{c.pa_name ?? <span className="muted">Not known</span>}</div>
+                      </td>
+                      <td data-l="Analysis">
+                        <div className="cv">
+                          <StatusDot label={s.label} tone={s.tone} />
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {data.lead.calls > data.calls.length ? (
+              <p className="cs">The latest {fmt(data.calls.length)} of {fmt(data.lead.calls)} calls</p>
+            ) : null}
+          </div>
+        ) : (
+          <p className="muted">No call yet</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function StoryTop({ data }: { data: OpenLead }) {
+  const v = storyView(data.insight?.card, data.calls, data.insight?.analysed_through);
+  if (v.kind === "story") return <StoryBlock story={v.story} latestCallId={v.latestCallId} />;
+  if (v.kind === "situation") {
+    return (
+      <section className="story" aria-labelledby="sit-h" data-testid="situation">
+        <div className="story-hd">
+          <h3 id="sit-h">Where the lead stands</h3>
+          {v.asOf ? <p className="story-m">as of {longDate(v.asOf)}</p> : null}
+        </div>
+        <p className="story-t">{v.text}</p>
+        <p className="story-l">AI summary from an earlier reading of the calls. The quotes below are the evidence.</p>
+      </section>
+    );
+  }
+  if (v.kind === "timeline") {
+    return (
+      <section aria-labelledby="tl-h" data-testid="call-timeline">
+        <h3 id="tl-h" className="mb8">
+          Call by call
+        </h3>
+        <ol className="tl">
+          {v.rows.map((r, i) => (
+            <li key={r.call_id}>
+              <span className="tl-i">
+                <Icon name="phone" size={16} />
+              </span>
+              <div>
+                <div className="tl-h">
+                  <b>Call {i + 1}</b>
+                  <span className="tl-m">{shortDayOf(r.started_at)}</span>
+                </div>
+                <p>{r.summary}</p>
+              </div>
+            </li>
+          ))}
+        </ol>
+        <p className="story-l mt8">AI summary of each call. The quotes below are the evidence.</p>
+      </section>
+    );
+  }
+  return (
+    <p className="muted" data-testid="no-story">
+      {data.insight ? "No summary of the calls yet" : "No call has been analysed yet"}
+    </p>
+  );
+}
+
+/** "12 Aug 2026" */
+function longDate(iso: string): string {
+  return `${shortDay(iso)} ${iso.slice(0, 4)}`;
+}
+
+function ItemRow({ item, label, where }: { item: LeadItem; label: string; where: string }) {
+  const answered = item.kind === "question" && item.detail && typeof item.detail.answered === "boolean" ? item.detail.answered : null;
+  const tags = [
+    item.is_primary ? "Main one" : null,
+    item.provisional ? "Provisional" : null,
+    item.source === "confirmed_summary" ? "Advisor's summary, confirmed by the lead" : null,
+    item.source === "advisor_turn" ? "Said by the advisor" : null,
+    answered === true ? "Answered" : answered === false ? "Not answered yet" : null,
+  ].filter(Boolean);
+  return (
+    <li>
+      <span className="lq-c">{label}</span>
+      {item.quote ? <span className="lq-q">&ldquo;{item.quote}&rdquo;</span> : item.what ? <span className="lq-q">{item.what}</span> : null}
+      <span className="cs">{[where, ...tags].join(". ")}</span>
+    </li>
+  );
+}

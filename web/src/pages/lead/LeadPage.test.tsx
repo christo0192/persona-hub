@@ -1,0 +1,243 @@
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { AppError } from "../../api/errors";
+import type { LeadCard, OpenLead, PersonaPage } from "../../api/types";
+import { writeGate } from "../../state/writeGate";
+import { ME, fakeApi, renderApp } from "../../test/fakes";
+
+beforeAll(() => {
+  window.matchMedia ??= ((q: string) => ({
+    matches: false,
+    media: q,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  })) as unknown as typeof window.matchMedia;
+  window.scrollTo = () => undefined;
+});
+afterEach(() => writeGate.set(false));
+
+const call = (n: number, day: string) => ({
+  call_id: `C-SYN-9-${n}`,
+  call_id_kind: "other",
+  call_no: n,
+  started_at: `${day}T06:00:00+00:00`,
+  duration_ms: 600_000,
+  connected: true,
+  connected_3min: true,
+  pa_person_id: ME.person_id,
+  pa_name: ME.name,
+  analysis_state: "ready" as const,
+  state_changed_at: null,
+});
+
+function lead(card: LeadCard | null, over: Partial<OpenLead> = {}): OpenLead {
+  return {
+    today: "2026-12-02",
+    lead: {
+      lead_id: "SYN-000009",
+      sf_record_id: "00Q000000000000009",
+      owner_person_id: ME.person_id,
+      owner_name: ME.name,
+      owner_name_raw: ME.name,
+      manager_person_id: 1,
+      manager_name: "Synthetic Manager 01",
+      pod: "Pod Alpha",
+      lead_status: "Follow up",
+      status_bucket: "fu",
+      stage: "followup",
+      entry_date: "2026-10-01",
+      sale_date: null,
+      enrolled: false,
+      prior_customer: false,
+      l10x: false,
+      calls: 3,
+      connected_calls: 3,
+      first_call_at: "2026-11-10T06:00:00+00:00",
+      last_call_at: "2026-11-28T06:00:00+00:00",
+      last_connected_at: "2026-11-28T06:00:00+00:00",
+      followup_on: null,
+      recontact_on: null,
+      role_domain: "Synthetic domain: data",
+      experience_band: "3-5 years",
+      city: "Sample City North",
+      channel: null,
+      course: null,
+      missing_since: null,
+      synced_at: null,
+    },
+    state: { todo_state: "promise_open", todo_reason: null, promise_due: "2026-12-04" },
+    persona: {
+      persona_code: "P02",
+      persona_suggested: null,
+      placement: { anchor: "OBJ_C03" },
+      qualified_at: "2026-11-10T06:00:00+00:00",
+      method: "synthetic",
+      rules_version: null,
+      changed_at: null,
+    },
+    insight: card
+      ? {
+          card,
+          placement: null,
+          prompt_version: null,
+          taxonomy_version: null,
+          rules_version: null,
+          source_calls: null,
+          analysed_through: "2026-08-11T20:00:00+00:00",
+          analysed_at: null,
+          calls_since_analysis: 0,
+        }
+      : null,
+    items: [],
+    exchanges: [],
+    promises: [
+      {
+        promise_key: "pk-9",
+        made_by: "advisor",
+        what: "Send the synthetic brochure",
+        quote: "Synthetic quote.",
+        call_id: "C-SYN-9-3",
+        call_no: 3,
+        minute: 5,
+        made_on: "2026-11-28",
+        due: "2026-12-04",
+        due_source: "stated",
+        state: "open",
+        resolved_by_call_id: null,
+        mark: null,
+        marked_at: null,
+      },
+    ],
+    calls: [call(3, "2026-11-28"), call(2, "2026-11-20"), call(1, "2026-11-10")],
+    activity: { rows: [], next_cursor: null },
+    ...over,
+  };
+}
+
+const PAGE: PersonaPage = {
+  persona: {
+    pid: "P02",
+    name: "Synthetic persona 02",
+    one_liner: null,
+    portrait: null,
+    rule: null,
+    discovery_questions: ["Synthetic question"],
+    how_to_sell: ["Synthetic selling note"],
+    confirm_by_asking: null,
+    mix_up_with: null,
+    mix_up_with_name: null,
+    mix_up_note: null,
+    tier: null,
+  },
+  stats: null,
+  approaches_as_of: null,
+  approaches: [],
+  snippets: [],
+  facts: [],
+  in_scope: { placed: 1, provisional: 0 },
+};
+
+const STORY = {
+  text: "Synthetic story text.",
+  what_changed: "Synthetic change.",
+  as_of_call_id: "C-SYN-9-3",
+  as_of_call_at: "2026-11-28T06:00:00+00:00",
+  calls_covered: 3,
+  model: "synthetic-model",
+  stale: false,
+};
+
+function open(data: OpenLead, extra: Record<string, (a: object) => unknown> = {}) {
+  const api = fakeApi({ open_lead: () => data, persona_page: () => PAGE, ...extra });
+  renderApp("/leads/SYN-000009", { api });
+  return api;
+}
+
+describe("the lead page overview", () => {
+  it("opens with a fresh story", async () => {
+    open(lead({ story: STORY }));
+    expect(await screen.findByRole("heading", { name: "Story so far" })).toBeInTheDocument();
+    expect(screen.getByText("after call 3 on 28 Nov")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "What changed on that call" })).toBeInTheDocument();
+    expect(screen.queryByText("Not updated after the latest call")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1, name: "Lead SYN-000009" })).toBeInTheDocument();
+  });
+
+  it("marks a stale story", async () => {
+    open(lead({ story: { ...STORY, stale: true } }));
+    expect(await screen.findByText("Not updated after the latest call")).toBeInTheDocument();
+  });
+
+  it("dates what changed when the story is from an earlier call", async () => {
+    open(lead({ story: { ...STORY, as_of_call_id: "C-SYN-9-2", as_of_call_at: "2026-11-20T06:00:00+00:00", calls_covered: 2 } }));
+    expect(await screen.findByRole("heading", { name: "What changed on call 2, 20 Nov" })).toBeInTheDocument();
+    expect(screen.queryByText("What changed on that call")).not.toBeInTheDocument();
+  });
+
+  it("shows the situation with its as-of date when there is no story", async () => {
+    open(lead({ situation: "Synthetic situation." }));
+    const sit = await screen.findByTestId("situation");
+    expect(sit).toHaveTextContent("Synthetic situation.");
+    expect(sit).toHaveTextContent("as of 12 Aug 2026");
+    expect(screen.queryByTestId("story")).not.toBeInTheDocument();
+  });
+
+  it("says so when there is neither", async () => {
+    open(lead({}));
+    expect(await screen.findByTestId("no-story")).toHaveTextContent("No summary of the calls yet");
+  });
+
+  it("shows the same plain page for a lead that is missing or out of scope", async () => {
+    renderApp("/leads/SYN-999999", { api: fakeApi({ open_lead: () => Promise.reject(new AppError("not_found")) }) });
+    expect(await screen.findByTestId("lead-not-found")).toHaveTextContent("Lead not found");
+  });
+
+  it("shows the persona and its playbook", async () => {
+    open(lead({}));
+    const panel = await screen.findByTestId("persona-panel");
+    expect(await within(panel).findByText("Synthetic selling note")).toBeInTheDocument();
+    expect(within(panel).getByRole("link", { name: /Open full persona/ })).toHaveAttribute("href", "/personas/P02");
+  });
+});
+
+describe("promises on the lead page", () => {
+  it("marks a promise as sent at once", async () => {
+    let calls = 0;
+    const data = lead({});
+    open(data, {
+      mark_promise: (a) => {
+        calls += 1;
+        // The server keeps the mark, so the reload after the write shows it too.
+        data.promises = data.promises.map((p) => ({ ...p, mark: "sent", marked_at: "2026-12-02T06:00:00Z" }));
+        expect(a).toEqual({ p_lead_id: "SYN-000009", p_promise_key: "pk-9", p_mark: "sent" });
+        return { ok: true, lead_id: "SYN-000009", promise_key: "pk-9", mark: "sent" };
+      },
+    });
+    const card = await screen.findByTestId("lead-promises");
+    fireEvent.click(within(card).getByRole("button", { name: "Mark as sent" }));
+    expect(await within(card).findByText("Sent")).toBeInTheDocument();
+    expect(calls).toBe(1);
+  });
+
+  it("puts the promise back when the call fails", async () => {
+    open(lead({}), { mark_promise: () => Promise.reject(new AppError("rate_limited")) });
+    const card = await screen.findByTestId("lead-promises");
+    fireEvent.click(within(card).getByRole("button", { name: "Not needed" }));
+    expect(await within(card).findByRole("alert")).toHaveTextContent("Not saved.");
+    expect(within(card).getByRole("button", { name: "Mark as sent" })).toBeEnabled();
+    expect(within(card).getByTestId("promise-line")).toHaveTextContent("Due 4 Dec, in 2 days");
+  });
+
+  it("is read only for someone who is neither owner nor manager", async () => {
+    open(lead({}), { me: () => ({ ...ME, person_id: 99, role: "leadership", scope: "all" }) });
+    expect(await screen.findByTestId("lead-read-only")).toHaveTextContent("Read only");
+    const card = screen.getByTestId("lead-promises");
+    expect(within(card).queryByRole("button", { name: "Mark as sent" })).not.toBeInTheDocument();
+  });
+
+  it("disables marking while writes are paused", async () => {
+    open(lead({}), { me: () => ({ ...ME, maintenance: true }) });
+    const card = await screen.findByTestId("lead-promises");
+    await waitFor(() => expect(within(card).getByRole("button", { name: "Mark as sent" })).toBeDisabled());
+  });
+});
