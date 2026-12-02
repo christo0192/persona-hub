@@ -1,0 +1,33 @@
+{
+ "format": "analysis_import_expected/1",
+ "leads": 36,
+ "enrolled": 5,
+ "groups": {
+  "PROV": 6,
+  "NCP": 3,
+  "LOG": 2,
+  "NMP": 1
+ },
+ "personas": {
+  "P91": {
+   "leads": 8,
+   "enrolled": 2,
+   "provisional": 2
+  },
+  "P92": {
+   "leads": 7,
+   "enrolled": 1,
+   "provisional": 1
+  },
+  "P93": {
+   "leads": 5,
+   "enrolled": 1,
+   "provisional": 3
+  },
+  "P94": {
+   "leads": 4,
+   "enrolled": 0,
+   "provisional": 0
+  }
+ }
+}

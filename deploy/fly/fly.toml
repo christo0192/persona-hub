@@ -1,0 +1,69 @@
+# Fly app of the Persona Hub worker: one machine in Mumbai, a volume for the model CLI's login
+# and the private content, no public service. Deployed by .github/workflows/deploy-worker.yml
+# (which builds deploy/worker/Dockerfile and runs `flyctl deploy --image ...` with this file).
+# Steps for a first deployment: docs/runbooks/first-deployment.md.
+#
+# `app` is the name chosen when the app is created; the deploy workflow passes the repository
+# variable FLY_APP with --app, which wins over this line.
+app = "persona-hub-worker"
+primary_region = "bom"
+
+# A stop (deploy, restart) sends SIGTERM; the worker stops claiming, gives in-flight model calls
+# up to 75 s (HUB_DRAIN_TIMEOUT_S) and exits. 90 s leaves room before Fly kills the process.
+kill_signal = "SIGTERM"
+kill_timeout = 90
+
+[env]
+  # auto: the loops from 07:00 to 22:00 IST (the Cloudflare cron starts the machine at 07:55),
+  # the nightly housekeeping when started outside those hours (the cron starts it at 22:55).
+  HUB_RUN_MODE = "auto"
+  HUB_LOG_LEVEL = "INFO"
+  HUB_MODEL_EFFORT = "low"
+  HUB_WORK_START = "08:00"
+  HUB_WORK_STOP = "22:00"
+  # Set in the image and repeated here for clarity: the worker listens for the health check on
+  # every interface of the machine's private network; nothing is published to the internet.
+  HUB_HEALTH_HOST = "0.0.0.0"
+  HUB_HEALTH_PORT = "8080"
+  HUB_PRIVATE_DIR = "/data/private"
+
+# Secrets (names only; set with `fly secrets import` from a local file, see
+# docs/runbooks/first-deployment.md). Never put their values in this file.
+#   HUB_DATABASE_URL           pooled connection as hub_worker (transaction mode, port 6543)
+#   HUB_DATABASE_SESSION_URL   session-mode connection as hub_worker (port 5432), for the lock
+#   HUB_LOG_SALT               32 random characters
+#   HUB_BQ_PROJECT             the project that runs the transcript queries
+#   HUB_BQ_TRANSCRIPT_TABLE    project.dataset.table of the transcripts
+#   HUB_BQ_KEY_JSON_B64        the read-only service-account key file, base64 (the entrypoint
+#                              writes it to /run/hub/bq-key.json, readable by the worker only)
+
+# The volume: /data/codex (the model CLI's login, user codexrun only) and /data/private (the
+# private prompt, taxonomy, rules and word lists, user hub only). Created once with
+# `fly volumes create hub_data --region bom --size 1`; one volume, one machine.
+[mounts]
+  source = "hub_data"
+  destination = "/data"
+  initial_size = "1gb"
+
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "4gb"
+
+# Restart after a crash (non-zero exit), at most 10 times. A clean exit (end of working hours,
+# housekeeping done) leaves the machine stopped until the cron starts it again.
+[[restart]]
+  policy = "on-failure"
+  retries = 10
+
+# Machine check of /healthz over the private network (no [http_service] and no [[services]]:
+# the app has no public address). Fly reports a failing check; the in-image watchdog restarts
+# the worker when /healthz keeps failing (deploy/worker/hub_watchdog.py).
+[checks]
+  [checks.healthz]
+    type = "http"
+    port = 8080
+    path = "/healthz"
+    method = "GET"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "120s"

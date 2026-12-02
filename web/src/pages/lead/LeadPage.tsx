@@ -145,7 +145,7 @@ function LeadRecord({ data }: { data: OpenLead }) {
             </TabPanel>
           </section>
         </div>
-        <PersonaPanel persona={persona} />
+        <PersonaPanel persona={persona} calls={data.calls} />
       </div>
     </div>
   );

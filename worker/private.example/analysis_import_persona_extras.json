@@ -1,0 +1,42 @@
+{
+ "format": "persona_extras/1",
+ "_note": "Invented display fields for the example personas.",
+ "personas": {
+  "P91": {
+   "name": "Example Restarter",
+   "tier": "Pain-led",
+   "portrait": "Invented short portrait of P91",
+   "rule": "Invented plain-words rule for P91.",
+   "confirm_by_asking": "Invented confirming question for P91?",
+   "mix_up_with": "P92",
+   "mix_up_note": "Invented note on telling P91 apart."
+  },
+  "P92": {
+   "name": "Example Climber",
+   "tier": "Motivation-led",
+   "portrait": "Invented short portrait of P92",
+   "rule": "Invented plain-words rule for P92.",
+   "confirm_by_asking": "Invented confirming question for P92?",
+   "mix_up_with": "P93",
+   "mix_up_note": "Invented note on telling P92 apart."
+  },
+  "P93": {
+   "name": "Example Explorer",
+   "tier": "Pain-led",
+   "portrait": "Invented short portrait of P93",
+   "rule": "Invented plain-words rule for P93.",
+   "confirm_by_asking": "Invented confirming question for P93?",
+   "mix_up_with": "P94",
+   "mix_up_note": "Invented note on telling P93 apart."
+  },
+  "P94": {
+   "name": "Example Mover",
+   "tier": "Motivation-led",
+   "portrait": "Invented short portrait of P94",
+   "rule": "Invented plain-words rule for P94.",
+   "confirm_by_asking": "Invented confirming question for P94?",
+   "mix_up_with": "P91",
+   "mix_up_note": "Invented note on telling P94 apart."
+  }
+ }
+}

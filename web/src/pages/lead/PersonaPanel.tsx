@@ -1,6 +1,7 @@
 /**
  * The persona column: the lead's persona with its mark, how it was placed (anchor and reason
- * from `placement`), the provisional group with its suggested persona, and that persona's
+ * from `placement`: the anchor's category label from the taxonomy labels, and the call it came
+ * from when known), the provisional group with its suggested persona, and that persona's
  * playbook from api.persona_page, with a link to the full persona page. Persona names and
  * playbook text come only from the database.
  */
@@ -9,11 +10,12 @@ import { Link } from "react-router-dom";
 import type { AppError } from "../../api/errors";
 import { api } from "../../api/functions";
 import { usePersonaNames, useTaxonomyLabels } from "../../api/queries";
-import type { Json, OpenLead, PersonaPage } from "../../api/types";
+import type { Json, LeadCall, OpenLead, PersonaPage } from "../../api/types";
 import { Icon } from "../../components/Icon";
 import { GROUP_NAMES, PersonaMark, personaClass, personaLabel, personaSlot } from "../../components/PersonaMark";
 import { ErrorBlock, LoadingBlock } from "../../components/States";
 import { shortDayOf } from "../../lib/format";
+import { anchorCallWords, placementAnchor } from "./logic";
 
 /** What the group codes mean, in plain words. App terms, not persona content. */
 const GROUP_TEXT: Record<string, string> = {
@@ -24,11 +26,14 @@ const GROUP_TEXT: Record<string, string> = {
   INSUF: "Not enough has been said on the calls yet to place the lead.",
 };
 
+/** What the anchor's kind means, in plain words. */
+const ANCHOR_KIND: Record<string, string> = { pain: "a pain", motivation: "a motivation" };
+
 function text(v: Json | undefined): string | null {
   return typeof v === "string" && v.trim() ? v.trim() : null;
 }
 
-export function PersonaPanel({ persona }: { persona: OpenLead["persona"] }) {
+export function PersonaPanel({ persona, calls = [] }: { persona: OpenLead["persona"]; calls?: LeadCall[] }) {
   const { names } = usePersonaNames();
   const { labels } = useTaxonomyLabels();
   const code = persona?.persona_code ?? null;
@@ -37,8 +42,9 @@ export function PersonaPanel({ persona }: { persona: OpenLead["persona"] }) {
   const hasPlaybook = !!pid && !!personaSlot(pid);
 
   const placement = persona?.placement ?? null;
-  const anchor = text(placement?.anchor);
+  const anchor = placementAnchor(placement);
   const reason = text(placement?.reason) ?? text(placement?.why);
+  const fromCall = anchor ? anchorCallWords(anchor.callId, calls) : null;
 
   return (
     <section className={["card r-play play", hasPlaybook ? personaClass(pid) : ""].filter(Boolean).join(" ")} aria-labelledby="lead-play-h" data-testid="persona-panel">
@@ -72,7 +78,17 @@ export function PersonaPanel({ persona }: { persona: OpenLead["persona"] }) {
         {persona && (anchor || reason || persona.qualified_at) ? (
           <div className="sect" data-testid="placement">
             <h3>How it was placed</h3>
-            {anchor ? <p>Anchor: {labels.get(anchor) ?? anchor}</p> : null}
+            {anchor ? (
+              <p data-testid="placement-anchor">
+                Anchor: {labels.get(anchor.category) ?? anchor.category}
+                {anchor.kind && ANCHOR_KIND[anchor.kind] ? <span className="muted"> ({ANCHOR_KIND[anchor.kind]})</span> : null}
+              </p>
+            ) : null}
+            {fromCall ? (
+              <p className="sm muted" data-testid="placement-call">
+                {fromCall}
+              </p>
+            ) : null}
             {reason ? <p className="sm">{reason}</p> : null}
             {persona.qualified_at ? <p className="sm muted mt4">Placed on {shortDayOf(persona.qualified_at)}</p> : null}
           </div>

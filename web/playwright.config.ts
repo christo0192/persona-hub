@@ -8,6 +8,8 @@ const PORT = Number(process.env.HUB_E2E_PORT ?? 5174);
 
 export default defineConfig({
   testDir: "./e2e",
+  // csp.spec.ts runs only against the production-style build (playwright.csp.config.ts)
+  testIgnore: ["**/csp.spec.ts"],
   timeout: 60_000,
   expect: { timeout: 15_000 },
   fullyParallel: true,

@@ -1,6 +1,6 @@
 """The loop bodies of `hub_worker.service` against a real Postgres as role hub_worker: facts sync
 (configured, not configured, transient retries), staleness on start, the health record, the lease
-reclaimer and the lock watch. Every id and name is invented."""
+reclaimer, the lock watch and the monitor reading behind /healthz. Every id and name is invented."""
 
 from __future__ import annotations
 
@@ -162,3 +162,68 @@ def test_a_lost_lock_stops_the_process(su, worker_url, example_dir):
     svc.on_lock_lost = lambda: stopped.append(True)
     svc.reclaim(Ctx())
     assert stopped == [True]
+
+
+def test_the_monitor_reads_what_healthz_reports(su, worker_url, example_dir):
+    from datetime import timedelta
+
+    from psycopg.types.json import Jsonb
+
+    from hub_worker.health import evaluate
+    from hub_worker.workdays import IST
+
+    # a working window that holds the test's time (except the last minute of an IST day)
+    env = _monitor_env(worker_url, example_dir)
+    sources = Sources(InMemoryTranscriptSource(), facts_source())
+    svc = Service(load_settings(env), load_db_settings(env), sources, env=env, clock=lambda: 5000.0)
+    su.execute("insert into private.lead (lead_id, status_bucket, stage) values ('L1', 'fu', 'followup')")
+    su.execute(
+        "insert into private.call (call_id, lead_id, started_at, duration_ms)"
+        " values ('C1', 'L1', now(), 400000)"
+    )
+    su.execute(
+        "insert into private.analysis_job (call_id, transcript_id, lead_id, state, created_at)"
+        " values ('C1', 't1', 'L1', 'queued', now() - interval '40 minutes')"
+    )
+    su.execute(
+        "insert into private.sync_run (lane, started_at, finished_at, status, rows)"
+        " values ('facts', now() - interval '3 hours 5 minutes', now() - interval '3 hours', 'ok', '{}')"
+    )
+    su.execute(
+        "insert into private.sync_state (lane, source, watermark, detail)"
+        " values ('analysis', 'codex_health', null, '{\"status\": \"auth\"}')"
+    )
+    reading = svc.read_monitor()
+    assert svc.monitor is reading and reading.read_at == 5000.0
+    assert reading.in_window and reading.facts_configured and reading.waiting_jobs == 1
+    now = datetime.now(UTC)
+    day_start = datetime.combine(now.astimezone(IST).date(), svc.settings.work_start, IST)
+    since_start = (now - day_start).total_seconds()
+    assert reading.facts_age_s == pytest.approx(min(3 * 3600, since_start), abs=120)
+    assert reading.oldest_wait_s == pytest.approx(min(40 * 60, since_start), abs=120)
+    assert reading.model_health_status == "auth" and reading.model_paused is False
+    assert reading.model_health_age_s is not None and reading.model_health_age_s < 120
+
+    code, body = evaluate({"poller": 5000.0}, 5000.0, 120.0, lambda: svc.monitor, svc.monitor_limits)
+    assert code == 200 and "model_health_failing" in body["warnings"]
+    assert ("facts_stale" in body["warnings"]) == (since_start > 7200)
+    assert ("queue_waiting" in body["warnings"]) == (since_start > 1800)
+
+    su.execute(
+        "insert into private.app_flag (name, value) values ('codex_paused_until', %s)",
+        [Jsonb((now + timedelta(hours=1)).isoformat())],
+    )
+    paused = svc.read_monitor()
+    assert paused.model_paused and paused.model_paused_until is not None
+    code, body = evaluate({"poller": 5000.0}, 5000.0, 120.0, lambda: svc.monitor, svc.monitor_limits)
+    assert code == 200 and body["info"] == ["model_paused"] and "queue_waiting" not in body["warnings"]
+
+
+def _monitor_env(worker_url, example_dir) -> dict[str, str]:
+    return {
+        "HUB_PRIVATE_DIR": str(example_dir),
+        "HUB_MASK_REQUIRE_NER": "false",
+        "HUB_DATABASE_URL": worker_url,
+        "HUB_WORK_START": "00:00",
+        "HUB_WORK_STOP": "23:59",
+    }

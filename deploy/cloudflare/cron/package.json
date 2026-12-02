@@ -1,0 +1,20 @@
+{
+  "name": "persona-hub-cron",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Cloudflare cron Worker: starts the Fly worker for working hours and the nightly housekeeping, checks its health (with the worker's data-age warnings), and alerts to a webhook.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "wrangler deploy --dry-run --outdir dist",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261117.1",
+    "typescript": "5.6.3",
+    "vitest": "2.1.8",
+    "wrangler": "4.164.0"
+  }
+}

@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { LeadCall, LeadCard, LeadPromise, LeadStory } from "../../api/types";
-import { canMarkPromises, duration, isOpenPromise, itemWhere, madeByWords, promiseSource, promiseView, sortPromises, storyView } from "./logic";
+import {
+  anchorCallWords,
+  canMarkPromises,
+  duration,
+  isOpenPromise,
+  itemWhere,
+  madeByWords,
+  placementAnchor,
+  promiseSource,
+  promiseView,
+  sortPromises,
+  storyView,
+} from "./logic";
 
 const call = (n: number, day: string): LeadCall => ({
   call_id: `C-SYN-1-${n}`,
@@ -170,5 +182,47 @@ describe("small words", () => {
     const nos = new Map([["C-SYN-1-2", 2]]);
     expect(itemWhere({ call_id: "C-SYN-1-2", call_started_at: "2026-11-20T06:00:00Z", minute: 7 }, nos)).toBe("Call 2, 20 Nov, minute 7");
     expect(itemWhere({ call_id: "C-OLD", call_started_at: null, minute: null }, nos)).toBe("On a call");
+  });
+});
+
+describe("placementAnchor", () => {
+  it("reads the object the worker and the importer write", () => {
+    expect(placementAnchor({ anchor: { kind: "pain", category: "PAIN_C02", call_id: "C-SYN-1-2" } })).toEqual({
+      category: "PAIN_C02",
+      kind: "pain",
+      callId: "C-SYN-1-2",
+    });
+    expect(placementAnchor({ anchor: { kind: "motivation", category: "MOT_C04", call_id: null } })).toEqual({
+      category: "MOT_C04",
+      kind: "motivation",
+      callId: null,
+    });
+  });
+
+  it("still accepts a category given as plain text", () => {
+    expect(placementAnchor({ anchor: " PAIN_C02 " })).toEqual({ category: "PAIN_C02", kind: null, callId: null });
+  });
+
+  it("is null when there is no usable anchor", () => {
+    expect(placementAnchor(null)).toBeNull();
+    expect(placementAnchor({})).toBeNull();
+    expect(placementAnchor({ anchor: null })).toBeNull();
+    expect(placementAnchor({ anchor: "  " })).toBeNull();
+    expect(placementAnchor({ anchor: { kind: "pain", category: "", call_id: "C-SYN-1-2" } })).toBeNull();
+    expect(placementAnchor({ anchor: ["PAIN_C02"] } as never)).toBeNull();
+  });
+});
+
+describe("anchorCallWords", () => {
+  it("names the call on the page it came from", () => {
+    expect(anchorCallWords("C-SYN-1-2", CALLS)).toBe("From call 2, 20 Nov");
+  });
+
+  it("says an earlier call when the call is older than the calls listed", () => {
+    expect(anchorCallWords("C-SYN-1-99", CALLS)).toBe("From an earlier call");
+  });
+
+  it("says nothing when the anchor names no call", () => {
+    expect(anchorCallWords(null, CALLS)).toBeNull();
   });
 });

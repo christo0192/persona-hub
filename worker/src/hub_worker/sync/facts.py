@@ -76,6 +76,8 @@ class FactsReport:
     counts: Counter[str] = field(default_factory=Counter)
     unknown_statuses: list[tuple[str, int]] = field(default_factory=list)
     error: str | None = None
+    # what the source scanned in this run (queries and bytes), when the source reports it
+    bq: dict[str, Any] | None = None
 
     @property
     def rows_written(self) -> int:
@@ -604,10 +606,12 @@ def run_facts_sync(
             if activity_stamps:
                 bookkeeping.put_state(conn, LANE, "activity", watermark=max(activity_stamps), detail={})
             report.ok = True
+            report.bq = source_query_stats(source)
             bookkeeping.finish_run(conn, run_id, ok=True, rows=_run_rows(report))
     except BaseException as exc:
         report.ok = False
         report.error = bookkeeping.describe_exception(exc)
+        report.bq = source_query_stats(source) or report.bq
         try:
             with transaction(conn, DEFAULT_TIMEOUTS):
                 bookkeeping.finish_run(conn, run_id, ok=False, rows=_run_rows(report), error=report.error)
@@ -623,7 +627,23 @@ def _run_rows(report: FactsReport) -> dict[str, Any]:
     rows: dict[str, Any] = dict(sorted(report.counts.items()))
     if report.unknown_statuses:
         rows["unknown_status_values"] = [[s, n] for s, n in report.unknown_statuses]
+    if report.bq:
+        rows["bq"] = report.bq
     return rows
+
+
+def source_query_stats(source: FactsSource) -> dict[str, Any] | None:
+    """The queries and bytes the source reports for this run (design 4.2: `sync_run` records the
+    bytes scanned), or None for a source that does not report them. Never fails the run."""
+    take = getattr(source, "query_stats", None)
+    if not callable(take):
+        return None
+    try:
+        stats = take()
+    except Exception:
+        log.warning("facts source: could not read its query statistics")
+        return None
+    return stats if isinstance(stats, dict) else None
 
 
 # ---------------------------------------------------------------------------

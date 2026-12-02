@@ -315,6 +315,21 @@ export type AnalysisState =
   | "not_eligible"
   | "failed";
 
+/**
+ * What a persona was placed on: the category (a taxonomy code) of the lead's item that anchored
+ * it, that item's kind, and the call it came from (null when not known). Written as this object
+ * by the worker and the importer; older rows may hold the category code as plain text.
+ */
+export type PlacementAnchor = { kind: "pain" | "motivation" | null; category: string; call_id: string | null };
+
+/** `placement` of a lead's persona and insight. Other keys (scores, options, ...) may appear. */
+export type Placement = {
+  anchor?: PlacementAnchor | string | null;
+  how?: string | null;
+  reason?: string | null;
+  [key: string]: Json | undefined;
+};
+
 export interface LeadCall {
   call_id: string;
   call_id_kind: string | null;
@@ -378,7 +393,7 @@ export interface OpenLead {
   persona: {
     persona_code: PersonaCode | null;
     persona_suggested: PersonaCode | null;
-    placement: Record<string, Json> | null;
+    placement: Placement | null;
     qualified_at: IsoTime | null;
     method: string | null;
     rules_version: string | null;
@@ -386,7 +401,7 @@ export interface OpenLead {
   } | null;
   insight: {
     card: LeadCard;
-    placement: Record<string, Json> | null;
+    placement: Placement | null;
     prompt_version: string | null;
     taxonomy_version: string | null;
     rules_version: string | null;

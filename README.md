@@ -4,7 +4,9 @@ Backend for a role-based sales dashboard: a Postgres (Supabase) schema where
 database functions are the only door to lead data, and a worker that syncs facts
 and analyses call transcripts.
 
-Status: milestone 2 build: database, worker and web app. The web app is not deployed yet.
+Status: milestone 2 build: database, worker and web app. The web app is not deployed yet. The
+deploy kit (worker image, Fly and Cloudflare settings, database tools, manual deploy workflows,
+runbooks) is in the repository; see "Deploying and operating".
 
 ## Rules for this repository
 
@@ -29,7 +31,14 @@ Status: milestone 2 build: database, worker and web app. The web app is not depl
 | `worker/private.example/` | Invented prompt, taxonomy, persona rules, status map and masking words for tests |
 | `worker/private/` | The real private content (gitignored, never committed) |
 | `worker/.env.example` | Every worker setting, with placeholders |
-| `.github/workflows/ci.yml` | CI: `db`, `worker` and `web` jobs |
+| `deploy/worker/` | The worker's container image: Dockerfile, pinned Python lock and CLI lockfile, entrypoint, the model gate (the CLI as its own OS user), selftest |
+| `deploy/fly/fly.toml` | The worker's Fly app: one machine in Mumbai, a volume, the health check, no public service |
+| `deploy/cloudflare/cron/` | Cloudflare cron Worker: starts the worker for working hours and the nightly housekeeping, checks it, sends alerts |
+| `web/public/_headers`, `_redirects` | Cloudflare Pages security headers (strict CSP) and the app routes' fallback |
+| `tools/deploy/` | Database tools: migrate, provision, auth settings, closed-door checks, dump, rehearsal |
+| `docs/runbooks/` | Deploying and operating, step by step |
+| `.github/workflows/ci.yml` | CI: `db` (with the deploy tools), `worker`, `worker-image` (image build and selftest), `cron` and `web` (with an end-to-end run under the production CSP) jobs |
+| `.github/workflows/deploy-*.yml` | Manual deploys of the database, web app, worker and cron, each behind an approved environment |
 
 ## Running the database tests
 
@@ -134,9 +143,10 @@ What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
 |---|---|---|
 | poller | every 5 minutes | asks the transcript source for new transcripts, records every one in `transcript_seen`, and creates an analysis job for each call of a qualified lead (a call over 5 minutes) |
 | job runner | continuously, 2 slots | claims up to 3 calls of one lead, fetches their text, masks it in memory, sends the masked text to the model with a digest of what is already stored about the lead (other calls' one-line summaries, stored items, the current story; never an earlier transcript), checks the answer (verbatim quotes, schema, keys), places the lead's persona by the approved rule from what the lead said, stores the model's short story of the lead across calls on the lead card (display only), and writes the results and the job's completion in one transaction |
-| facts sync | on the hour, and at once on start when the last good run is over 60 minutes old | people, leads, calls and activity from the facts source; then re-checks transcripts waiting for their lead. No facts source is built yet: the loop says "not configured" once and stays idle |
+| facts sync | on the hour, and at once on start when the last good run is over 60 minutes old | people, leads, calls and activity from the facts source on BigQuery (below); then re-checks transcripts waiting for their lead. Without `sources.json` in the private directory the loop says "not configured" once and stays idle |
 | model health | every 15 minutes | a real job that succeeded in the last 15 minutes counts; otherwise one tiny probe when the queue is idle. Recorded in `sync_state` (`analysis` / `codex_health`) |
 | lease reclaimer | every minute, also outside working hours | jobs whose lease ran out go back to the queue (failed after 3 attempts); stops the process if its single-instance lock was lost |
+| monitor | every minute, also outside working hours | reads what `/healthz` reports as warnings: the age of the last good facts run, the oldest waiting job, the model's pause and health record (counts and times only) |
 
 Rules the job runner keeps: two slots never hold the same lead; the lease is extended every 60
 seconds while the model runs; a usage limit or login problem pauses all claiming for 30 minutes
@@ -155,10 +165,108 @@ then ends the model's processes and leaves unfinished jobs to lease expiry.
 `--housekeeping` (run once at night) sweeps 60 days of transcripts for late rows, re-checks
 waiting rows, and prunes rate counters older than 2 days, access-log rows older than 90 days
 and replaced lead cards older than 30 days. `--check` checks settings, the private files and that
-the database answers, and runs nothing.
+the database answers, prints which sources are configured (never their names), and runs nothing.
 
-Exit codes: 0 done (also when another worker already holds the lock), 2 a setting or private
-file is missing or wrong, 3 the database cannot be reached.
+Exit codes: 0 done (also when another worker already holds the lock), 1 a backfill batch
+failed, 2 a setting or private file is missing or wrong, 3 the database cannot be reached, 4 a
+backfill found another worker process holding the lock and did not run.
+
+### The facts source on BigQuery
+
+The facts sync reads people (HR), leads with every funnel cycle, every India lead id, calls and
+CRM activity from BigQuery. Source names are private: project, dataset, table and view names,
+and the few column names that would identify a vendor, live only in `sources.json` in the
+private directory (shape: `worker/private.example/sources.json`; format described in
+`worker/src/hub_worker/sources/facts_config.py`). CRM activity sources are declared mappings
+in that file (table, key, lead key, time columns, kind), none by default, so adding one is
+configuration plus a test.
+
+Every query is one read-only `SELECT` with its values as parameters, is dry-run first, carries
+`maximum_bytes_billed` (`HUB_BQ_FACTS_MAX_BYTES`, 5 GB by default) and is refused when it
+would pass the total allowance. The long-running worker has an allowance per calendar day in
+IST (`HUB_BQ_DAY_MAX_BYTES`, 110 GB by default): the count starts again at midnight IST, and a
+refusal says it is the day's cap and when it resets. The default is sized for the designed
+schedule: at most 15 facts runs a day (on the hour from 08:00 to 21:00, 14 runs, plus one
+catch-up run at start) of about 2.5 GB each is about 37.5 GB; 110 GB is about three times that,
+room for retries and a restart. One-shot commands (`hub_worker.checks`, `--backfill-facts`)
+keep a total per process (`HUB_BQ_TOTAL_MAX_BYTES`, 20 GB by default). The bytes of each query
+go to the run's `sync_run` row under `bq`, with the bytes the day has used so far
+(`day_used_bytes`, `day_cap_bytes`). BigQuery 5xx, rate-limit and network errors are retried with the facts retry
+times; a query error (a renamed column, a refused query) fails the run at once. One run scans
+the leads view once: the ids it returns restrict the calls and activity queries.
+
+Backfill (design 4.4 steps 1 to 4), with the worker stopped:
+
+```powershell
+cd worker
+.venv\Scripts\python -m hub_worker --backfill-facts --months 6 --dry-run   # bytes only, runs nothing
+.venv\Scripts\python -m hub_worker --backfill-facts --months 6 --batch-days 31
+```
+
+It takes the single-instance lock, reads people and leads once, then loads calls in batches of
+`--batch-days` (oldest first) and activity for the last `HUB_FACTS_ACTIVITY_BACKFILL_D` days,
+each batch one ordinary facts run. Progress is kept in `sync_state` (`facts` /
+`facts_backfill`): run it again after a failure and it resumes after the last batch that
+committed; a finished backfill is not repeated unless `--restart` is given. It prints counts
+only.
+
+### Data checks
+
+`python -m hub_worker.checks` runs the milestone M1 data checks (design 7.2 V1 to V7, the six
+CRM activity checks, the real lead-status list with counts, the owner-name test, and checks of
+this worker's own assumptions about the sources). `--list` names them.
+
+```powershell
+cd worker
+.venv\Scripts\python -m hub_worker.checks all --dry-run        # bytes each check would scan; runs nothing
+.venv\Scripts\python -m hub_worker.checks v1 statuses owner_match
+.venv\Scripts\python -m hub_worker.checks all --out C:\somewhere\private
+```
+
+Each query of a check goes through the same guard as the facts source (read-only, parameters,
+dry run first, both byte caps). `--dry-run` only dry-runs every query, prints the bytes per
+check and per query, and writes nothing. A real run writes `<folder>/<check>.json` (default
+`worker/private/checks/`, untracked) holding aggregates and counts only (no lead ids, no
+transcript text, no names of people; pods are numbered, not named) and prints one line per
+check. Checks need `sources.json` (with its `checks` section for the CRM checks) and, for V1 to
+V7, `HUB_BQ_TRANSCRIPT_TABLE`; a check whose settings are missing is skipped and says so.
+
+### Importing the earlier analysis
+
+`python -m hub_worker.analysis_import` (design 4.4 steps 5 and 6; not the facts backfill above)
+loads an earlier, approved whole-lead analysis from local files into the tables the app reads,
+in the same shapes the job runner writes. It has two parts, run in this order:
+
+```powershell
+cd worker
+# 1. reference content: persona definitions -> app.persona, taxonomy labels -> app.taxonomy_label
+.venv\Scripts\python -m hub_worker.analysis_import reference --dry-run --admin-url <administrator url>
+.venv\Scripts\python -m hub_worker.analysis_import reference --admin-url <administrator url>
+# 2. per-lead results, as hub_worker (HUB_DATABASE_URL)
+.venv\Scripts\python -m hub_worker.analysis_import leads --dry-run
+.venv\Scripts\python -m hub_worker.analysis_import leads [--limit 50] [--batch-size 200]
+```
+
+- `reference` is a provisioning step: the worker role cannot write those tables, so it takes an
+  administrator connection (`--admin-url` or `HUB_ADMIN_DATABASE_URL`). It upserts by key, never
+  deletes, and prints added / changed / unchanged.
+- `leads` first counts the input's totals (leads, enrolled, each persona's leads, enrolled and
+  provisional, the four groups) and compares them with the expected totals; any difference stops
+  it before anything is written, naming the measure. It then writes `lead_persona`,
+  `lead_insight` (the card with the earlier `situation` paragraph, no story), `lead_item` and
+  `objection_exchange`, stamped with the earlier run's model, method and as-of date (no promises),
+  in batches of leads, one transaction each; counts again from the database; and on a full run
+  writes `persona_stat` for the as-of day. Every text passes the masking leak scan and the live
+  length and character rules, or its row is dropped and counted by reason. Only allowlisted
+  fields are read from the files.
+- A lead must already exist (the facts sync loads it): a missing, removed or erased lead is
+  counted and skipped. A lead with results from the live job (a `call_analysis` row, or a card,
+  persona or item stamped by another model or method) is never overwritten. Running it again
+  writes nothing; after a failed batch, run it again to resume.
+- The input file paths, the stamp and the expected totals are private: `analysis_import.json`
+  and `analysis_import_expected.json` in the private directory (shapes in
+  `worker/private.example/`, which holds an invented miniature run; format in
+  `worker/src/hub_worker/analysis_import/config.py`). It prints counts and codes only.
 
 ### Running the worker tests
 
@@ -194,12 +302,17 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_DB_FACTS_STATEMENT_TIMEOUT_MS` | 300000 | statement timeout of the facts sync's writes |
 | `HUB_LOG_SALT` | required | at least 16 characters; key for the hashed ids in log lines |
 | `HUB_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
-| `HUB_PRIVATE_DIR` | `worker/private` | folder with the private prompt, taxonomy, rules, status map, masking words |
-| `HUB_BQ_PROJECT` | required | project that runs the transcript queries |
+| `HUB_PRIVATE_DIR` | `worker/private` | folder with the private prompt, taxonomy, rules, status map, masking words, and `sources.json` (the facts source names; without it the facts source is not configured) |
+| `HUB_BQ_PROJECT` | required | project that runs (and pays for) the transcript, facts and check queries |
 | `HUB_BQ_TRANSCRIPT_TABLE` | required | `project.dataset.table` of the transcripts |
-| `HUB_BQ_CREDENTIALS` | host default | path to a read-only service-account key file |
+| `HUB_BQ_CREDENTIALS` | host default | path to a service-account key file whose roles only read |
 | `HUB_BQ_LOCATION` | `US` | BigQuery location |
-| `HUB_BQ_MAX_BYTES_BILLED` | 1000000000 | byte cap of every query (dry-run first) |
+| `HUB_BQ_MAX_BYTES_BILLED` | 1000000000 | byte cap of every transcript query (dry-run first) |
+| `HUB_BQ_FACTS_MAX_BYTES` | 5000000000 | byte cap of every facts and check query (dry-run first; at most 5 GB) |
+| `HUB_BQ_DAY_MAX_BYTES` | 110000000000 | bytes the long-running worker's facts source may use in one calendar day (IST); past it no facts query runs until midnight IST |
+| `HUB_BQ_TOTAL_MAX_BYTES` | 20000000000 | bytes one data checks run or one facts backfill may use in its process; past it no query runs |
+| `HUB_FACTS_WORKING_MONTHS` | 6 | working set: leads whose latest cycle started, or that were dialled or sold, in this many months; also the first calls read |
+| `HUB_FACTS_ACTIVITY_BACKFILL_D` | 90 | days of CRM activity read when there is no watermark (and by the backfill) |
 | `HUB_CODEX_BIN` | `codex` (`codex.cmd` on Windows) | the model command |
 | `HUB_CODEX_BIN_ARGS` | empty | arguments placed before `exec` |
 | `HUB_CODEX_VERSION_PIN` | unset | the health check fails when the CLI version does not contain it |
@@ -233,22 +346,21 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_FACTS_SHRINK_RATIO` / `HUB_FACTS_SHRINK_MIN_ROWS` | 0.8 / 20 | refuse a source that shrank suddenly |
 | `HUB_WORK_START` / `HUB_WORK_STOP` | `08:00` / `22:00` | working hours (IST) of the loops |
 | `HUB_DRAIN_TIMEOUT_S` | 75 | how long a stop waits for in-flight work |
-| `HUB_HEARTBEAT_STALE_S` | 120 | `/healthz` fails when a loop is quiet this long |
-| `HUB_HEALTH_HOST` / `HUB_HEALTH_PORT` | `127.0.0.1` / 8080 | where `/healthz` listens |
+| `HUB_HEARTBEAT_STALE_S` | 120 | `/healthz` fails (503) when a loop is quiet this long; nothing else makes it fail |
+| `HUB_HEALTH_FACTS_MAX_AGE_S` | 7200 | `/healthz` warns (200, `facts_stale`) when no facts run succeeded this long in working hours |
+| `HUB_HEALTH_QUEUE_MAX_WAIT_S` | 1800 | `/healthz` warns (200, `queue_waiting`) when a job waited this long while the model is not paused |
+| `HUB_HEALTH_HOST` / `HUB_HEALTH_PORT` | `127.0.0.1` / 8080 | where `/healthz` listens (the image sets `0.0.0.0`) |
 | `HUB_PROMISE_DEFAULT_WORKDAYS` / `HUB_GOING_QUIET_DAYS` | 2 / 3 | read and checked; the to-do rules currently run in the database functions |
 
-### Operator steps (once per Supabase project)
+### Operator steps
 
-1. Apply the migrations, then set the worker role's password with direct database access:
-   `alter role hub_worker password '<secret>';` (the migration creates it without one).
-2. Give the worker its two connection strings, both as `hub_worker`: `HUB_DATABASE_URL`, the
-   pooled transaction-mode string, and `HUB_DATABASE_SESSION_URL`, the direct session-mode
-   string (the single-instance lock needs a real session).
-3. On the host, set `HUB_HEALTH_HOST=0.0.0.0` so the platform's health check can reach
-   `/healthz` (the default `127.0.0.1` is only reachable from inside the machine).
-4. Put the private files in `HUB_PRIVATE_DIR`, install the `bigquery` and `ner` extras and the
-   name model, log the model CLI in, then run `python -m hub_worker --check`.
-5. Schedule `python -m hub_worker --housekeeping` nightly, after the working hours.
+The deploy kit does the setup: follow `docs/runbooks/first-deployment.md`. Its database part
+runs `tools/deploy/provision.py`, which among other things sets the worker role's password; the
+worker's two connection strings (pooled and session) go into its Fly secrets. The image sets
+`HUB_HEALTH_HOST=0.0.0.0` so Fly's health check reaches `/healthz` on the private network, and
+the Cloudflare cron starts the machine for the working day and again at night, when it runs
+the nightly `--housekeeping` and stops. The data checks and the facts backfill run once, before
+the first scheduled run, as that runbook's worker part says.
 
 ## Synthetic seed (dev environment)
 
@@ -307,20 +419,42 @@ Errors (message, SQLSTATE): `not_authorised` 42501, `rate_limited` PT429, `not_f
 are computed at read time in IST from `private.work_calendar` (prefilled Monday to Friday
 for 2024 to 2030).
 
-### Setting up a Supabase project (operator notes)
+### Setting up a Supabase project
 
-- API settings: exposed schemas `api` and `app` only; extra search path `extensions`.
-- Auth hooks: before-user-created `private.hook_before_user_created`, custom access token
-  `private.hook_custom_access_token` (both Postgres functions, as in `config.toml`).
-- Rows to set after the first migration (with direct database access):
-  `private.app_flag` `allowed_email_domain` (every sign-in is refused while it is null),
-  the admin emails in `private.admin_email`, and optionally `require_hd_claim`.
-- The worker connects as its own role `hub_worker` (see "Operator steps" above); it is not a
-  member of `hub_api` and reaches only the views in schema `worker`.
+Done with the tools in `tools/deploy/`, in the order of `docs/runbooks/first-deployment.md`
+(Part 2): `migrate.py` applies the migrations, `provision.py` sets the allowed sign-in domain
+(every sign-in is refused while it is null), the admin emails, optionally `require_hd_claim`,
+and the worker role's password, `auth_config.py set` sets the exposed schemas (`api` and `app`
+only, extra search path `extensions`), the two sign-in hooks and the providers as in
+`config.toml`, and `verify.py` runs the closed-door checks. The worker connects as its own role
+`hub_worker`; it is not a member of `hub_api` and reaches only the views in schema `worker`.
 
 A lead the facts sync has removed (`removed_at` set, after it was missing from 3 runs and a
 direct lookup confirmed it gone) is out of scope for every role, leadership and admin
 included, so no api function returns it. Its rows are kept (nothing is hard-deleted).
+
+## Deploying and operating
+
+Nothing is deployed by a push: four workflows are started by hand and each waits for an
+approval on its GitHub environment (`deploy-db`, `deploy-web`, `deploy-worker`, `deploy-cron`).
+The steps, the accounts to create and the order are in `docs/runbooks/` (start with its
+`README.md`); the database tools are in `tools/deploy/` (inputs from an env file named on the
+command line, copied from `tools/deploy/env.example`; they never print a secret).
+
+- **Worker image** (`deploy/worker/`): the worker with its BigQuery and name-detection extras
+  and the small English name model, and the model CLI at a pinned version. The worker runs as
+  user `hub`; the CLI runs as user `codexrun` behind a small gate on a unix socket that runs
+  only the CLI's version command and the one fixed analysis command, with a clean environment
+  and a fresh folder per run, so the CLI cannot read the worker's settings, keys or private
+  content (`deploy/worker/hub_model_gate.py` explains it). The private content and the CLI's
+  login live on the Fly volume, never in the image. `selftest.sh` checks all of this in CI and
+  on the machine.
+- **Fly** (`deploy/fly/fly.toml`): one machine in Mumbai, a volume, a `/healthz` check on the
+  private network only, restart on failure, 90 s to stop.
+- **Cloudflare**: the web app on Pages with a strict Content-Security-Policy (`web/public/_headers`,
+  the Supabase origin filled in at build time; `npm run e2e:csp` runs the end-to-end tests
+  against a production-style build under that policy), and a cron Worker
+  (`deploy/cloudflare/cron/`) that starts the worker at 07:55 and 22:55 IST and checks it hourly.
 
 ## What is built and what is not
 
@@ -333,20 +467,24 @@ scheduler, health endpoint, housekeeping with the retention prune); the tests, t
 
 Must happen before production:
 
-- Run the model CLI as a separate OS user (or in its own container) that cannot read the
-  worker's key files, its environment or the private directory. The worker already gives it an
-  allowlisted environment and an empty temporary working directory, but an agentic CLI reading
-  untrusted transcript text should not share a user with the worker.
-- Check the CLI's sandbox and approval flags (`-s read-only` and the rest of the command in
-  `model_runner.py`) against the CLI's current documentation, and pin that version.
+- The model CLI as a separate OS user: built in the worker image (`deploy/worker/`, the model
+  gate) and checked by the image's selftest, which first runs in CI (`worker-image` job). Still
+  to confirm on the Fly machine itself after the first deployment: the selftest there, and that
+  the CLI's read-only sandbox works on Fly's kernel (a first real analysis run).
+- The CLI's version is pinned (`deploy/worker/codex/`, `CODEX_VERSION`; the health check fails
+  on another version), and the selftest checks that the pinned version still lists every flag
+  `model_runner.py` uses. Still to do: read the pinned version's documentation for what
+  `-s read-only` and the approval defaults allow in `exec` mode, and run the quality sample on it.
+- The data-age alerts come from the worker's `/healthz` warnings, read by the cron from Fly's
+  check output; confirm after the first deployment that Fly's output carries the `/healthz` body
+  (`docs/runbooks/alerts.md`, "Data age"). If it does not, the cron alerts on the machine and a
+  failing health check only.
 
 Not built yet:
 
-- The real facts source (BigQuery queries for people, leads, calls and activity); the facts
-  loop reports "not configured" until it exists. The transcript source on BigQuery exists but
-  has not been run against the real table.
-- Admin functions for program facts, playbook snippets and the Ops page (`api.admin_*`),
-  and a read of `access_log` for the Admin page.
+- The real facts source and the importer for the earlier analysis are built but have not been
+  run against the hosted database; the transcript source has not been run against the real
+  table. No CRM activity source is configured yet.
 - Export (`access_log` accepts the action `export`; there is no export function).
 - Nightly statistics (`persona_stat`, `approach_stat`) and exports; the housekeeping steps
   exist as placeholders.

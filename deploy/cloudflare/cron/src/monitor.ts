@@ -1,0 +1,158 @@
+/**
+ * The decisions of the cron Worker, as pure functions (tested in test/monitor.test.ts).
+ */
+
+export type Task = "start-day" | "check" | "start-housekeeping";
+
+export const CRONS: Record<string, Task> = {
+  "25 2 * * *": "start-day", // 07:55 IST
+  "35 2-15 * * *": "check", // 08:05 to 21:05 IST
+  "25 17 * * *": "start-housekeeping", // 22:55 IST
+};
+
+const IST_OFFSET_MIN = 330;
+
+/** Minutes after midnight in India for a moment. */
+export function istMinutes(at: Date): number {
+  return (at.getUTCHours() * 60 + at.getUTCMinutes() + IST_OFFSET_MIN) % 1440;
+}
+
+/** "HH:MM" -> minutes after midnight; throws on anything else. */
+export function clockMinutes(hhmm: string): number {
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(hhmm.trim());
+  if (!m) throw new Error(`not a time of day: ${hhmm}`);
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+export function inWorkingHours(at: Date, start: string, stop: string): boolean {
+  const t = istMinutes(at);
+  return t >= clockMinutes(start) && t < clockMinutes(stop);
+}
+
+/** The task for a cron run: by its expression, else by the time of day. */
+export function taskFor(cron: string, at: Date, start: string, stop: string): Task {
+  const known = CRONS[cron];
+  if (known) return known;
+  const t = istMinutes(at);
+  if (t >= clockMinutes(start) - 10 && t < clockMinutes(start)) return "start-day";
+  if (inWorkingHours(at, start, stop)) return "check";
+  return "start-housekeeping";
+}
+
+export interface MachineCheck {
+  name: string;
+  status: string; // passing | warning | critical
+  /** Fly's "output of the most recent check run"; read for the worker's /healthz body only. */
+  output?: string;
+}
+
+export interface Machine {
+  id: string;
+  state: string; // started | stopped | suspended | starting | stopping | replacing | destroyed | ...
+  checks?: MachineCheck[];
+}
+
+/** The one machine of the app (or the one named), or a problem. */
+export function pickMachine(machines: Machine[], wantedId?: string): { machine?: Machine; problem?: string } {
+  const live = machines.filter((m) => m.state !== "destroyed" && m.state !== "destroying");
+  if (wantedId) {
+    const m = live.find((x) => x.id === wantedId);
+    return m ? { machine: m } : { problem: `machine ${wantedId} was not found in the app` };
+  }
+  if (live.length === 0) return { problem: "the app has no machine" };
+  if (live.length > 1) return { problem: `the app has ${live.length} machines; it must have exactly one` };
+  return { machine: live[0] };
+}
+
+export const STOPPED_STATES = new Set(["stopped", "suspended", "created"]);
+
+/** The Fly check of the worker's /healthz (deploy/fly/fly.toml, `[checks.healthz]`). */
+export const HEALTH_CHECK = "healthz";
+
+/**
+ * Problems with a started machine's checks: each check that is not passing (name and status),
+ * then the warnings the worker's /healthz body carries, when Fly's check output holds that body.
+ * The output itself never goes into an alert: only known condition names and numbers from it.
+ */
+export function checkProblems(machine: Machine): string[] {
+  const checks = machine.checks ?? [];
+  const out = checks.filter((c) => c.status !== "passing").map((c) => `health check "${c.name}" is ${c.status}`);
+  const health = checks.find((c) => c.name === HEALTH_CHECK);
+  if (health?.output) out.push(...healthWarnings(health.output));
+  return out;
+}
+
+/**
+ * The worker's /healthz body (worker/src/hub_worker/health.py): 200 with `warnings` for the
+ * conditions the design alerts on, 503 only for a stale loop. Ages in seconds, counts, names.
+ */
+export interface HealthBody {
+  status?: string;
+  warnings?: unknown;
+  info?: unknown;
+  facts_age_s?: unknown;
+  waiting_jobs?: unknown;
+  oldest_wait_s?: unknown;
+  model_paused_until?: unknown;
+  model_health?: unknown;
+  monitor_age_s?: unknown;
+}
+
+/** The JSON object inside a check's output, or null when there is none (Fly may not pass the
+ * response body on, or may cut it short; then nothing is read from it). */
+export function healthBody(output: string): HealthBody | null {
+  const from = output.indexOf("{");
+  const to = output.lastIndexOf("}");
+  if (from < 0 || to <= from) return null;
+  const text = output.slice(from, to + 1);
+  for (const candidate of [text, text.replace(/\\"/g, '"')]) {
+    try {
+      const v = JSON.parse(candidate) as unknown;
+      if (v && typeof v === "object" && !Array.isArray(v)) return v as HealthBody;
+    } catch {
+      // try the next form
+    }
+  }
+  return null;
+}
+
+function minutes(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v / 60) : null;
+}
+
+const CODE = /^[a-z][a-z0-9_]{0,39}$/;
+const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+
+/** Alert lines for the warnings in a /healthz body (unknown names are counted, not echoed). */
+export function healthWarnings(output: string): string[] {
+  const body = healthBody(output);
+  if (!body || !Array.isArray(body.warnings)) return [];
+  const warnings = body.warnings.filter((w): w is string => typeof w === "string");
+  const info = Array.isArray(body.info) ? body.info : [];
+  const out: string[] = [];
+  let unknown = 0;
+  for (const w of warnings) {
+    if (w === "facts_stale") {
+      const m = minutes(body.facts_age_s);
+      out.push(m === null ? "no successful facts sync yet in working hours" : `no successful facts sync for ${m} minutes`);
+    } else if (w === "queue_waiting") {
+      const m = minutes(body.oldest_wait_s);
+      const n = typeof body.waiting_jobs === "number" ? ` (${body.waiting_jobs} waiting)` : "";
+      out.push(`a call has waited ${m ?? "over 30"} minutes for analysis while the model is not paused${n}`);
+    } else if (w === "model_health_failing") {
+      const s = typeof body.model_health === "string" && CODE.test(body.model_health) ? `: ${body.model_health}` : "";
+      out.push(`the model health check is failing${s}`);
+    } else if (w === "monitor_stale") {
+      const m = minutes(body.monitor_age_s);
+      out.push(m === null ? "the worker has not read its own status yet" : `the worker could not read its status for ${m} minutes (the database?)`);
+    } else {
+      unknown += 1;
+    }
+  }
+  if (unknown) out.push(`the worker reports ${unknown} other warning(s); see the Ops page`);
+  if (out.length && info.includes("model_paused")) {
+    const until = typeof body.model_paused_until === "string" && ISO.test(body.model_paused_until) ? ` until ${body.model_paused_until}` : "";
+    out.push(`(information) the model is paused${until}`);
+  }
+  return out;
+}

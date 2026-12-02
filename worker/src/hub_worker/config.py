@@ -84,6 +84,9 @@ class Settings:
     heartbeat_stale_s: float
     health_host: str
     health_port: int
+    # /healthz warnings the cron alerts on (design 4.7); they never make /healthz fail
+    health_facts_max_age_s: float = 7200.0
+    health_queue_max_wait_s: float = 1800.0
 
     @property
     def codex_command(self) -> tuple[str, ...]:
@@ -237,4 +240,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         heartbeat_stale_s=_float(env, "HUB_HEARTBEAT_STALE_S", 120.0, 5.0, 3600.0),
         health_host=health_host,
         health_port=_int(env, "HUB_HEALTH_PORT", 8080, 0, 65535),
+        # design 4.7: alert when no facts run succeeded in 2 hours, or a call waited over 30 minutes
+        health_facts_max_age_s=_float(env, "HUB_HEALTH_FACTS_MAX_AGE_S", 7200.0, 600.0, 86400.0),
+        health_queue_max_wait_s=_float(env, "HUB_HEALTH_QUEUE_MAX_WAIT_S", 1800.0, 60.0, 86400.0),
     )

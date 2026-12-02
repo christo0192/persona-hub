@@ -1,0 +1,19 @@
+# Build context of deploy/worker/Dockerfile (built from the repository root). Allow-list: only
+# what the image needs enters the context, so env files, the private content (worker/private/)
+# and everything else stay out even if they exist in the checkout.
+*
+!deploy/worker/Dockerfile
+!deploy/worker/requirements.lock
+!deploy/worker/codex/package.json
+!deploy/worker/codex/package-lock.json
+!deploy/worker/entrypoint.sh
+!deploy/worker/selftest.sh
+!deploy/worker/hub_model_gate.py
+!deploy/worker/hub_watchdog.py
+!deploy/worker/hub-model
+!deploy/worker/hub-codex-login
+!deploy/worker/hub-run
+!worker/pyproject.toml
+!worker/src/
+**/__pycache__
+**/*.pyc

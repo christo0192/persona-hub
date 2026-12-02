@@ -69,7 +69,7 @@ function lead(card: LeadCard | null, over: Partial<OpenLead> = {}): OpenLead {
     persona: {
       persona_code: "P02",
       persona_suggested: null,
-      placement: { anchor: "OBJ_C03" },
+      placement: { anchor: { kind: "pain", category: "PAIN_C02", call_id: "C-SYN-9-2" }, how: "pain_anchor" },
       qualified_at: "2026-11-10T06:00:00+00:00",
       method: "synthetic",
       rules_version: null,
@@ -197,6 +197,33 @@ describe("the lead page overview", () => {
     const panel = await screen.findByTestId("persona-panel");
     expect(await within(panel).findByText("Synthetic selling note")).toBeInTheDocument();
     expect(within(panel).getByRole("link", { name: /Open full persona/ })).toHaveAttribute("href", "/personas/P02");
+  });
+});
+
+describe("how the persona was placed", () => {
+  it("shows the anchor object: the category's label, its kind and the call it came from", async () => {
+    open(lead({}));
+    const anchor = await screen.findByTestId("placement-anchor");
+    await waitFor(() => expect(anchor).toHaveTextContent("Anchor: Synthetic pain 02 (a pain)"));
+    expect(screen.getByTestId("placement-call")).toHaveTextContent("From call 2, 20 Nov");
+  });
+
+  it("still shows an anchor given as plain text, without a call", async () => {
+    const data = lead({});
+    data.persona = { ...data.persona!, placement: { anchor: "OBJ_C03" } };
+    open(data);
+    const anchor = await screen.findByTestId("placement-anchor");
+    await waitFor(() => expect(anchor).toHaveTextContent("Anchor: Synthetic objection 03"));
+    expect(anchor).not.toHaveTextContent("(a ");
+    expect(screen.queryByTestId("placement-call")).not.toBeInTheDocument();
+  });
+
+  it("shows no anchor when the placement has none", async () => {
+    const data = lead({});
+    data.persona = { ...data.persona!, placement: { anchor: null, reason: "Synthetic reason" } };
+    open(data);
+    expect(await screen.findByTestId("placement")).toHaveTextContent("Synthetic reason");
+    expect(screen.queryByTestId("placement-anchor")).not.toBeInTheDocument();
   });
 });
 

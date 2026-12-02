@@ -1,0 +1,27 @@
+{
+ "format": "analysis_import/1",
+ "_note": "Invented stand-in for worker/private/analysis_import.json; paths are relative to it.",
+ "inputs": {
+  "app_data": "analysis_import_app_data.js",
+  "lead_profiles": "analysis_import_lead_profiles.json",
+  "persona_definitions": "analysis_import_persona_definitions.json",
+  "persona_extras": "analysis_import_persona_extras.json",
+  "taxonomy": "taxonomy.json"
+ },
+ "expected": "analysis_import_expected.json",
+ "stamp": {
+  "model": "example-model@example-run",
+  "prompt_version": "example-prompt-1",
+  "taxonomy_version": "example-taxonomy-1",
+  "rules_version": "example-rules-1",
+  "method": "example_earlier_run",
+  "as_of": "2026-09-30"
+ },
+ "call_time_utc_offset": "+05:30",
+ "group_labels": {
+  "Provisional (best fit)": "PROV",
+  "No clear persona": "NCP",
+  "Logistics only": "LOG",
+  "No matching persona": "NMP"
+ }
+}

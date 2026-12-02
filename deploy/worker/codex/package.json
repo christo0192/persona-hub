@@ -1,0 +1,9 @@
+{
+  "name": "hub-model-cli",
+  "private": true,
+  "description": "The model command line installed in the worker image, pinned with its lockfile.",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@openai/codex": "0.169.1"
+  }
+}

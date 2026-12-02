@@ -226,6 +226,12 @@ The lead page. Logged (`open_lead`), `open` limit. Returns:
 - `insight` (null if not analysed): `card` (below), `placement, prompt_version,
   taxonomy_version, rules_version, source_calls, analysed_through, analysed_at,
   calls_since_analysis`
+- `placement` (in `persona` and `insight`): an object with `how` (the rule that placed the lead),
+  `anchor` and `reason` (a code-made sentence); the persona's also carries `method`,
+  `rules_version`, `motivations` and the score table, and further keys may appear. `anchor` is
+  `{kind (pain | motivation), category (a taxonomy code; its label is in app.taxonomy_label),
+  call_id (the call it came from, or null)}`, or null when nothing anchored the placement. Rows
+  written before this shape may hold the category code as plain text; read both.
 - `items` (up to 500, oldest call first): `item_id, call_id, call_started_at, kind (pain |
   motivation | gap | outcome | objection | question), category, quote, minute, is_primary,
   method, provisional, what, source (stated | confirmed_summary | advisor_turn), detail`.

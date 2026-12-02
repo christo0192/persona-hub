@@ -1,0 +1,69 @@
+{
+  "format": "facts_sources/1",
+  "_note": "Invented names, same shape as the real file. Keys starting with _ are ignored.",
+  "datetime_zone": "Asia/Kolkata",
+  "tables": {
+    "leads": "example-project.crm_views.lead_cycles",
+    "calls": "example-project.crm_views.dial_log",
+    "people": "example-project.hr.employees",
+    "lookup": "example-project.crm_views.record_lookup"
+  },
+  "lookup_columns": {
+    "lead_key": "lead_ref",
+    "record_id": "record_ref",
+    "created_at": "record_created_at"
+  },
+  "values": {
+    "l10x": ["bulk funnel"],
+    "people_active": ["active"]
+  },
+  "activity": [],
+  "_activity_example": [
+    {
+      "name": "crm_tasks",
+      "table": "example-project.crm_raw.tasks",
+      "kind": "task",
+      "source": "salesforce",
+      "key": "task_ref",
+      "id_prefix": "task:",
+      "lead_key": "record_ref",
+      "lead_key_via_lookup": true,
+      "occurred_at": {"column": "due_at", "type": "datetime"},
+      "row_added_at": {"column": "loaded_at", "type": "timestamp"},
+      "actor_email": "owner_email",
+      "actor_name": null,
+      "title": "subject",
+      "detail": {"state": "task_state"},
+      "where_equals": {"task_type": "Follow up"}
+    }
+  ],
+  "checks": {
+    "inventory": {
+      "projects": ["example-project"],
+      "datasets": ["crm_raw", "crm_views"],
+      "dataset_pattern": "crm"
+    },
+    "change_log": {
+      "table": "example-project.crm_raw.field_changes",
+      "field_column": "field_name",
+      "object_column": "object_kind",
+      "time": {"column": "changed_at", "type": "datetime"}
+    },
+    "history": [
+      {"name": "contacts", "table": "example-project.crm_raw.contact_rows",
+       "time": {"column": "loaded_at", "type": "timestamp"}}
+    ],
+    "landing": [
+      {"name": "calls", "table": "example-project.crm_raw.call_rows",
+       "event_time": {"column": "called_at", "type": "timestamp"},
+       "landed_time": {"column": "loaded_at", "type": "timestamp"}}
+    ],
+    "owner_key": {
+      "table": "example-project.crm_raw.contact_rows",
+      "lead_key": "lead_ref",
+      "owner_email": "owner_email",
+      "owner_name": "owner_label",
+      "time": {"column": "loaded_at", "type": "timestamp"}
+    }
+  }
+}

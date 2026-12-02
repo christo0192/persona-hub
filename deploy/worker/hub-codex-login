@@ -1,0 +1,24 @@
+#!/bin/sh
+# Log the model CLI in, check its login, or log it out, as its own user (codexrun), with its
+# login kept on the volume (/data/codex). Run as root from `fly ssh console`:
+#   hub-codex-login            device-code sign-in (open the link it prints, enter the code)
+#   hub-codex-login status     is the CLI logged in?
+#   hub-codex-login logout     remove the login
+# The CLI gets a clean environment: none of the worker's settings or secrets.
+set -eu
+if [ "$(id -u)" != 0 ]; then
+  echo "hub-codex-login: run this as root (fly ssh console)" >&2
+  exit 2
+fi
+case "${1:-login}" in
+  login) set -- login --device-auth ;;
+  status) set -- login status ;;
+  logout) set -- logout ;;
+  *) echo "usage: hub-codex-login [login | status | logout]" >&2; exit 2 ;;
+esac
+install -d -o codexrun -g codexrun -m 0700 /data/codex /data/codex/.codex
+cd /data/codex
+exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/data/codex CODEX_HOME=/data/codex/.codex \
+  LANG=C.UTF-8 TZ=UTC TERM="${TERM:-xterm}" \
+  setpriv --reuid=codexrun --regid=codexrun --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- \
+  /usr/local/bin/codex "$@"

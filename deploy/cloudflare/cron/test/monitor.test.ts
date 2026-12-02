@@ -1,0 +1,251 @@
+import { describe, expect, it } from "vitest";
+import { FlyApi, alertBody, sendAlert } from "../src/clients";
+import { run, type Env } from "../src/index";
+import { CRONS, checkProblems, clockMinutes, healthBody, healthWarnings, inWorkingHours, istMinutes, pickMachine, taskFor } from "../src/monitor";
+
+const TOKEN = "FlyV1 fm2_secret-token-value";
+const WEBHOOK = "https://chat.example.test/hook?key=webhook-secret";
+
+/** A UTC time for an IST clock reading on 2 Dec 2026. */
+function ist(hhmm: string): Date {
+  const [h, m] = hhmm.split(":").map(Number) as [number, number];
+  return new Date(Date.UTC(2026, 11, 2, 0, 0) + ((h * 60 + m - 330 + 1440) % 1440) * 60000);
+}
+
+interface Call {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
+function fakeFetch(answers: Record<string, () => Response>) {
+  const calls: Call[] = [];
+  const fn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    calls.push({ url, method, headers: (init?.headers ?? {}) as Record<string, string>, body: String(init?.body ?? "") });
+    const key = Object.keys(answers).find((k) => `${method} ${url}`.startsWith(k));
+    if (!key) return new Response("no route", { status: 404 });
+    return answers[key]!();
+  }) as typeof fetch;
+  return { fn, calls };
+}
+
+const json = (body: unknown, status = 200) => () => new Response(JSON.stringify(body), { status });
+const MACHINES = "GET https://api.machines.dev/v1/apps/persona-hub-worker/machines";
+const START = "POST https://api.machines.dev/v1/apps/persona-hub-worker/machines/";
+const HOOK = "POST https://chat.example.test/hook";
+
+const ENV: Env = { FLY_APP: "persona-hub-worker", FLY_API_TOKEN: TOKEN, ALERT_WEBHOOK_URL: WEBHOOK };
+
+describe("time rules", () => {
+  it("knows India time and the working window", () => {
+    expect(istMinutes(ist("07:55"))).toBe(7 * 60 + 55);
+    expect(istMinutes(new Date(Date.UTC(2026, 0, 1, 18, 30)))).toBe(0); // 00:00 IST
+    expect(inWorkingHours(ist("08:00"), "08:00", "22:00")).toBe(true);
+    expect(inWorkingHours(ist("21:59"), "08:00", "22:00")).toBe(true);
+    expect(inWorkingHours(ist("22:00"), "08:00", "22:00")).toBe(false);
+    expect(inWorkingHours(ist("07:59"), "08:00", "22:00")).toBe(false);
+    expect(() => clockMinutes("8 am")).toThrow();
+  });
+
+  it("maps each cron expression to its task and matches wrangler.toml's times", () => {
+    expect(CRONS["25 2 * * *"]).toBe("start-day");
+    expect(CRONS["35 2-15 * * *"]).toBe("check");
+    expect(CRONS["25 17 * * *"]).toBe("start-housekeeping");
+    // 02:25 UTC is 07:55 IST; 02:35-15:35 UTC are 08:05-21:05 IST; 17:25 UTC is 22:55 IST
+    expect(istMinutes(new Date(Date.UTC(2026, 11, 2, 2, 25)))).toBe(7 * 60 + 55);
+    expect(istMinutes(new Date(Date.UTC(2026, 11, 2, 2, 35)))).toBe(8 * 60 + 5);
+    expect(istMinutes(new Date(Date.UTC(2026, 11, 2, 15, 35)))).toBe(21 * 60 + 5);
+    expect(istMinutes(new Date(Date.UTC(2026, 11, 2, 17, 25)))).toBe(22 * 60 + 55);
+    expect(taskFor("unknown", ist("07:55"), "08:00", "22:00")).toBe("start-day");
+    expect(taskFor("unknown", ist("12:05"), "08:00", "22:00")).toBe("check");
+    expect(taskFor("unknown", ist("22:55"), "08:00", "22:00")).toBe("start-housekeeping");
+  });
+
+});
+
+describe("machine rules", () => {
+  it("wants exactly one live machine", () => {
+    expect(pickMachine([]).problem).toMatch(/no machine/);
+    expect(pickMachine([{ id: "a1b2c3d4e5f607", state: "started" }, { id: "b", state: "stopped" }]).problem).toMatch(/2 machines/);
+    expect(pickMachine([{ id: "a1b2c3d4e5f607", state: "started" }, { id: "b", state: "destroyed" }]).machine?.id).toBe("a1b2c3d4e5f607");
+    expect(pickMachine([{ id: "x", state: "started" }], "y").problem).toMatch(/not found/);
+  });
+
+  it("reports failing checks by name and status only", () => {
+    expect(
+      checkProblems({
+        id: "m",
+        state: "started",
+        checks: [
+          { name: "healthz", status: "critical" },
+          { name: "other", status: "passing" },
+        ],
+      }),
+    ).toEqual(['health check "healthz" is critical']);
+  });
+});
+
+/** What the worker's /healthz answers (worker/src/hub_worker/health.py), as Fly might record it. */
+const BODY_OK = { status: "ok", warnings: [], info: [], facts_age_s: 900, waiting_jobs: 0, oldest_wait_s: null, model_paused_until: null, model_health: "ok", model_health_age_s: 300, monitor_age_s: 20 };
+const BODY_WARN = {
+  ...BODY_OK,
+  status: "warn",
+  warnings: ["facts_stale", "queue_waiting", "model_health_failing", "monitor_stale"],
+  facts_age_s: 9000,
+  waiting_jobs: 4,
+  oldest_wait_s: 2700,
+  model_health: "auth",
+  monitor_age_s: 400,
+};
+
+describe("the worker's warnings in the check output", () => {
+  it("finds the /healthz body in Fly's check output, plain or escaped, and nothing in other output", () => {
+    expect(healthBody(JSON.stringify(BODY_OK))?.status).toBe("ok");
+    expect(healthBody(`[✓] 200 OK: ${JSON.stringify(BODY_WARN)}`)?.status).toBe("warn");
+    expect(healthBody(`Output: "${JSON.stringify(BODY_WARN).replace(/"/g, '\\"')}"`)?.status).toBe("warn");
+    expect(healthBody("connect: connection refused")).toBeNull();
+    expect(healthBody('{"status": "ok", "warn')).toBeNull(); // cut short
+  });
+
+  it("turns each warning into an alert line with its age, and stays quiet without warnings", () => {
+    expect(healthWarnings(JSON.stringify(BODY_OK))).toEqual([]);
+    expect(healthWarnings(JSON.stringify(BODY_WARN))).toEqual([
+      "no successful facts sync for 150 minutes",
+      "a call has waited 45 minutes for analysis while the model is not paused (4 waiting)",
+      "the model health check is failing: auth",
+      "the worker could not read its status for 6 minutes (the database?)",
+    ]);
+  });
+
+  it("adds the pause as information, never alone, and never echoes text it does not know", () => {
+    const paused = { ...BODY_OK, info: ["model_paused"], model_paused_until: "2026-12-02T10:30:00+00:00" };
+    expect(healthWarnings(JSON.stringify(paused))).toEqual([]);
+    const both = { ...paused, status: "warn", warnings: ["model_health_failing", "a lead name"], model_health: "limited" };
+    expect(healthWarnings(JSON.stringify(both))).toEqual([
+      "the model health check is failing: limited",
+      "the worker reports 1 other warning(s); see the Ops page",
+      "(information) the model is paused until 2026-12-02T10:30:00+00:00",
+    ]);
+    const odd = { ...both, warnings: ["model_health_failing"], model_health: "Some Name", model_paused_until: "soon <b>" };
+    const lines = healthWarnings(JSON.stringify(odd));
+    expect(lines.join(" ")).not.toMatch(/Some Name|soon|<b>/);
+  });
+
+  it("reports a failing check and the warnings of its body together", () => {
+    const machine = {
+      id: "m",
+      state: "started",
+      checks: [{ name: "healthz", status: "critical", output: JSON.stringify({ ...BODY_WARN, status: "stale", stale_loops: ["poller"], warnings: ["facts_stale"] }) }],
+    };
+    expect(checkProblems(machine)).toEqual(['health check "healthz" is critical', "no successful facts sync for 150 minutes"]);
+  });
+});
+
+describe("clients", () => {
+  it("sends a FlyV1 token as it is and a plain token as a bearer token", async () => {
+    const f = fakeFetch({ [MACHINES]: json([]) });
+    await new FlyApi("persona-hub-worker", TOKEN, f.fn).machines();
+    await new FlyApi("persona-hub-worker", "plain-token", f.fn).machines();
+    expect(f.calls[0]!.headers.Authorization).toBe(TOKEN);
+    expect(f.calls[1]!.headers.Authorization).toBe("Bearer plain-token");
+    expect(() => new FlyApi("Bad App!", TOKEN, f.fn)).toThrow();
+    expect(() => new FlyApi("persona-hub-worker", "", f.fn)).toThrow(/FLY_API_TOKEN/);
+  });
+
+  it("formats alerts for a chat webhook or as JSON", () => {
+    const at = ist("12:05");
+    expect(alertBody("chat", "check", ["a", "b"], at)).toEqual({ text: `Persona Hub worker (check, ${at.toISOString()}):\n- a\n- b` });
+    expect(alertBody("json", "check", ["a"], at)).toMatchObject({ source: "persona-hub-cron", problems: ["a"] });
+  });
+
+  it("refuses a webhook that is not https", async () => {
+    const f = fakeFetch({});
+    await expect(sendAlert(f.fn, "http://chat.example.test/x", "chat", "check", ["x"], new Date())).rejects.toThrow(/https/);
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it("keeps a check's output for parsing, cut to a bounded length", async () => {
+    const long = "x".repeat(10000);
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "passing", output: long }] }]) });
+    const [m] = await new FlyApi("persona-hub-worker", TOKEN, f.fn).machines();
+    expect(m!.checks![0]!.output!.length).toBe(4000);
+  });
+});
+
+describe("a whole run", () => {
+  it("starts a stopped machine at 07:55 without an alert", async () => {
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}) });
+    const r = await run(ENV, "25 2 * * *", ist("07:55"), f.fn);
+    expect(r).toEqual({ task: "start-day", problems: [], started: true });
+    expect(f.calls.map((c) => c.method + " " + c.url)).toEqual([
+      MACHINES,
+      "POST https://api.machines.dev/v1/apps/persona-hub-worker/machines/a1b2c3d4e5f607/start",
+    ]);
+  });
+
+  it("is quiet when the worker runs and its check passes", async () => {
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "passing" }] }]) });
+    const r = await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn);
+    expect(r.problems).toEqual([]);
+    expect(f.calls.some((c) => c.url.startsWith("https://chat.example.test"))).toBe(false);
+  });
+
+  it("starts a machine that should be up, and alerts without leaking the token", async () => {
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}), [HOOK]: json({}) });
+    const r = await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn);
+    expect(r.started).toBe(true);
+    expect(r.problems).toEqual(["the worker was stopped during working hours; it has been started"]);
+    const hook = f.calls.find((c) => c.url.startsWith("https://chat.example.test"))!;
+    expect(hook.body).toContain("it has been started");
+    expect(hook.body).not.toContain("secret-token-value");
+  });
+
+  it("alerts on a failing health check", async () => {
+    const f = fakeFetch({
+      [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "critical", output: "stale_loops" }] }]),
+      [HOOK]: json({}),
+    });
+    const r = await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn);
+    expect(r.problems).toEqual(['health check "healthz" is critical']);
+  });
+
+  it("alerts when the Fly API refuses, with the status only", async () => {
+    const f = fakeFetch({ [MACHINES]: json({ error: `bad token ${TOKEN}` }, 401), [HOOK]: json({}) });
+    const r = await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn);
+    expect(r.problems).toEqual(["cannot manage the worker: the Fly API answered 401 when listing machines"]);
+    expect(f.calls.find((c) => c.url.startsWith("https://chat"))!.body).not.toContain("secret-token-value");
+  });
+
+  it("alerts on the worker's data warnings read through the passing check's output", async () => {
+    const f = fakeFetch({
+      [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "passing", output: JSON.stringify({ ...BODY_OK, status: "warn", warnings: ["facts_stale"], facts_age_s: 12000 }) }] }]),
+      [HOOK]: json({}),
+    });
+    const r = await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn);
+    expect(r.problems).toEqual(["no successful facts sync for 200 minutes"]);
+    expect(f.calls.filter((c) => c.url.includes("supabase"))).toHaveLength(0); // no database call at all
+    const hook = f.calls.find((c) => c.url.startsWith("https://chat.example.test"))!;
+    expect(hook.body).not.toContain("facts_age_s");
+  });
+
+  it("is quiet when the check output carries no body (the documented limit)", async () => {
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "passing", output: "Success" }] }]) });
+    expect((await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn)).problems).toEqual([]);
+  });
+
+  it("starts the housekeeping at 22:55, and alerts if the worker is still running then", async () => {
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}) });
+    expect((await run(ENV, "25 17 * * *", ist("22:55"), f.fn)).started).toBe(true);
+    const g = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started" }]), [HOOK]: json({}) });
+    expect((await run(ENV, "25 17 * * *", ist("22:55"), g.fn)).problems[0]).toMatch(/still running/);
+  });
+
+  it("refuses to run without a webhook", async () => {
+    await expect(run({ ...ENV, ALERT_WEBHOOK_URL: "" }, "35 2-15 * * *", ist("12:05"), fakeFetch({}).fn)).rejects.toThrow(
+      /ALERT_WEBHOOK_URL/,
+    );
+  });
+});

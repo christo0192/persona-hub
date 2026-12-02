@@ -1,0 +1,79 @@
+name: deploy-web
+
+# Builds the web app with the public Supabase URL and anon key (repository variables) and
+# deploys it to Cloudflare Pages. Manual only, from main, after a person approves the
+# `production-web` environment. The build's _headers carries the Content-Security-Policy with
+# the Supabase origin filled in; the job checks that before deploying.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-web
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: production-web
+    steps:
+      - name: Required secrets and variables
+        env:
+          REF_NAME: ${{ github.ref }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
+        run: |
+          if [ "$REF_NAME" != "refs/heads/main" ]; then
+            echo "::error::Deploys run from main only (this run is on $REF_NAME)."; exit 1
+          fi
+          missing=""
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || missing="$missing CLOUDFLARE_API_TOKEN (environment secret)"
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID (environment secret)"
+          [ -n "$PAGES_PROJECT" ] || missing="$missing CLOUDFLARE_PAGES_PROJECT (repository variable)"
+          [ -n "$SUPABASE_URL" ] || missing="$missing SUPABASE_URL (repository variable)"
+          [ -n "$SUPABASE_ANON_KEY" ] || missing="$missing SUPABASE_ANON_KEY (repository variable)"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing for the production-web deploy:$missing. See docs/runbooks/first-deployment.md."; exit 1
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Install (the app, and the pinned wrangler from the cron Worker's lockfile)
+        run: |
+          npm ci --prefix web
+          npm ci --prefix deploy/cloudflare/cron
+      - name: Build
+        working-directory: web
+        env:
+          VITE_SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
+        run: npm run build && npm run check:dist
+      - name: Check the security headers of the build
+        env:
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+        run: |
+          origin=$(node -e 'console.log(new URL(process.argv[1]).origin)' "$SUPABASE_URL")
+          case "$origin" in https://*.supabase.co) ;; *) echo "::error::SUPABASE_URL is not https://<ref>.supabase.co"; exit 1;; esac
+          grep -F "connect-src 'self' $origin;" web/dist/_headers
+          if grep -q "__SUPABASE_ORIGIN__\|unsafe-" web/dist/_headers; then
+            echo "::error::web/dist/_headers is not the strict policy"; exit 1
+          fi
+          test -f web/dist/_redirects
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          deploy/cloudflare/cron/node_modules/.bin/wrangler pages deploy web/dist \
+            --project-name "$PAGES_PROJECT" --branch main --commit-hash "$GITHUB_SHA"

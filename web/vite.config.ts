@@ -1,5 +1,8 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+import { renderHeaders, supabaseOrigin } from "./scripts/headers.mjs";
 
 /**
  * The dev sign-in lives in src/auth/dev/. A production build must never contain it: the only
@@ -19,8 +22,31 @@ function refuseDevAuthInProduction(mode: string): Plugin {
   };
 }
 
+/**
+ * Cloudflare Pages reads security headers from dist/_headers (copied from public/). Its
+ * Content-Security-Policy allows API calls to the Supabase project only; this fills in that
+ * origin from VITE_SUPABASE_URL at build time (connect-src stays 'self' when it is unset).
+ */
+function cloudflareHeaders(): Plugin {
+  let outDir = "dist";
+  let url = "";
+  return {
+    name: "persona-hub:cloudflare-headers",
+    apply: "build",
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+      url = String(config.env.VITE_SUPABASE_URL ?? "");
+    },
+    writeBundle() {
+      const file = path.join(outDir, "_headers");
+      if (!existsSync(file)) return;
+      writeFileSync(file, renderHeaders(readFileSync(file, "utf-8"), supabaseOrigin(url)));
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => ({
-  plugins: [react(), refuseDevAuthInProduction(mode)],
+  plugins: [react(), refuseDevAuthInProduction(mode), cloudflareHeaders()],
   server: { host: "127.0.0.1", port: 5173, strictPort: false },
   preview: { host: "127.0.0.1", port: 4173 },
   build: {

@@ -1,0 +1,86 @@
+name: deploy-worker
+
+# Builds the worker image (deploy/worker/Dockerfile), runs its selftest, pushes it to the Fly
+# registry and deploys it to the one Fly machine (deploy/fly/fly.toml). Manual only, from main,
+# after a person approves the `production-worker` environment. Deploy inside working hours:
+# a stop gives in-flight model calls 75 s, then their jobs come back by lease expiry.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+env:
+  # flyctl from its GitHub release, checked against this SHA-256 (update both together)
+  FLYCTL_VERSION: "0.5.12"
+  FLYCTL_SHA256: 41e3194dde966648e0943c13230c7a9c9874a7a235ac507dbf4ad4f575fa54fc
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment: production-worker
+    steps:
+      - name: Required secrets and variables
+        env:
+          REF_NAME: ${{ github.ref }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          FLY_APP: ${{ vars.FLY_APP }}
+        run: |
+          if [ "$REF_NAME" != "refs/heads/main" ]; then
+            echo "::error::Deploys run from main only (this run is on $REF_NAME)."; exit 1
+          fi
+          missing=""
+          [ -n "$FLY_API_TOKEN" ] || missing="$missing FLY_API_TOKEN (environment secret)"
+          [ -n "$FLY_APP" ] || missing="$missing FLY_APP (repository variable)"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing for the production-worker deploy:$missing. See docs/runbooks/first-deployment.md."; exit 1
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install flyctl (pinned, checksum verified)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/flyctl.tgz" \
+            "https://github.com/superfly/flyctl/releases/download/v${FLYCTL_VERSION}/flyctl_${FLYCTL_VERSION}_Linux_x86_64.tar.gz"
+          echo "${FLYCTL_SHA256}  $RUNNER_TEMP/flyctl.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/flyctl"
+          tar -xzf "$RUNNER_TEMP/flyctl.tgz" -C "$RUNNER_TEMP/flyctl"
+          "$RUNNER_TEMP/flyctl/flyctl" version
+          echo "$RUNNER_TEMP/flyctl" >> "$GITHUB_PATH"
+      - name: Build the image
+        env:
+          FLY_APP: ${{ vars.FLY_APP }}
+        run: docker build -f deploy/worker/Dockerfile -t "registry.fly.io/$FLY_APP:$GITHUB_SHA" .
+      - name: Selftest inside the image (isolation of the model CLI, pins, start-up check)
+        env:
+          FLY_APP: ${{ vars.FLY_APP }}
+        run: |
+          docker run --rm --read-only --tmpfs /tmp --tmpfs /run --tmpfs /data \
+            -v "$PWD/worker/private.example:/ci/private:ro" -e HUB_PRIVATE_DIR=/ci/private \
+            -e HUB_LOG_SALT=ci-selftest-salt-not-a-secret \
+            -e HUB_DATABASE_URL=postgresql://hub_worker:ci-not-a-secret@127.0.0.1:1/postgres \
+            -e HUB_BQ_PROJECT=ci-project -e HUB_BQ_TRANSCRIPT_TABLE=ci-project.ci.transcripts \
+            -e HUB_SELFTEST_CHECK_EXIT=3 \
+            "registry.fly.io/$FLY_APP:$GITHUB_SHA" selftest
+      - name: Push to the Fly registry and deploy
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          FLY_APP: ${{ vars.FLY_APP }}
+        run: |
+          flyctl auth docker
+          docker push "registry.fly.io/$FLY_APP:$GITHUB_SHA"
+          flyctl deploy --config deploy/fly/fly.toml --app "$FLY_APP" \
+            --image "registry.fly.io/$FLY_APP:$GITHUB_SHA" --ha=false --wait-timeout 10m
+      - name: Machine and check status
+        if: always()
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          FLY_APP: ${{ vars.FLY_APP }}
+        run: |
+          flyctl status --app "$FLY_APP" || true
+          flyctl checks list --app "$FLY_APP" || true
