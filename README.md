@@ -4,7 +4,7 @@ Backend for a role-based sales dashboard: a Postgres (Supabase) schema where
 database functions are the only door to lead data, and a worker that syncs facts
 and analyses call transcripts.
 
-Status: milestone 1 build (code only). Nothing here is deployed.
+Status: milestone 2 build: database, worker and web app. The web app is not deployed yet.
 
 ## Rules for this repository
 
@@ -275,6 +275,9 @@ a re-run replaces the previous synthetic rows. Run it with the migration role (a
   the rate limit; lead scope goes through `private.in_scope`. No dynamic SQL.
 - Schema `app`: reference tables with no lead-level text, readable through RLS by signed-in
   users who currently have a role.
+
+The full contract for the web app (every function, its result shape and errors, including
+the functions added for the app screens) is in `docs/api.md`. The table below lists the first set.
 
 | Function (RPC arguments) | Who | Logged | Limit / hour |
 |---|---|---|---|
