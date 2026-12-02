@@ -57,6 +57,6 @@ All in `tools/deploy/`, run from the repository root with the project's Python
 | `migrate.py` | `status`, `up [--dry-run] [--maintenance]`, `down --confirm <version>`; one transaction; refuses a connection string that does not name the project ref |
 | `provision.py` | allowed domain, admin emails, worker role password (generated, never printed), the worker's connection strings and log salt into a local file |
 | `auth_config.py` | `show` / `set` the API's exposed schemas and the sign-in settings through the Management API |
-| `verify.py` | the closed-door checks (anonymous callers cannot run any function, row-level security everywhere, unsigned requests refused, schema `private` not exposed) |
+| `verify.py` | the closed-door checks (anonymous callers cannot run any function, row-level security everywhere, unsigned requests refused, schema `private` not exposed); trigger functions are not counted, because they cannot be called directly |
 | `dump.py` | the dump before a production migration |
 | `rehearse.py` | CI only: up, down, up on a scratch database |

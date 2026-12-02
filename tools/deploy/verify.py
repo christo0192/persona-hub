@@ -5,6 +5,7 @@ usage:
 
 Database checks (SUPABASE_DB_URL, SUPABASE_PROJECT_REF; `--local` for a local database):
   - no function in the app's schemas (api, app, private, worker, public) is executable by `anon`
+    (trigger and event-trigger functions are not counted: they cannot be called directly)
   - every table in those schemas has row-level security on
   - every `api` function is security definer with a pinned search_path
   - `anon` and `authenticated` have no usage on schema `private`
@@ -52,14 +53,22 @@ def database_checks(conn, allow_anon: Iterable[str] = ()) -> list[Check]:
     q: Callable[..., list[tuple]] = lambda sql, params=None: conn.execute(sql, params).fetchall()  # noqa: E731
     out: list[Check] = []
 
+    # Functions returning `trigger` or `event_trigger` are left out: PostgreSQL refuses to call
+    # them directly ("trigger functions can only be called as triggers"), so EXECUTE on one gives
+    # a caller nothing. A hosted Supabase project has such an event-trigger function of its own in
+    # `public` with the default EXECUTE for anon. The two types are resolved by their
+    # schema-qualified names in pg_catalog, so an object of the same name elsewhere cannot stand in.
     rows = q(
         "select n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' "
         "from pg_proc p join pg_namespace n on n.oid = p.pronamespace "
-        "where n.nspname = any(%s) and has_function_privilege('anon', p.oid, 'execute') order by 1",
+        "where n.nspname = any(%s) and has_function_privilege('anon', p.oid, 'execute') "
+        "and p.prorettype not in ('pg_catalog.trigger'::pg_catalog.regtype, "
+        "'pg_catalog.event_trigger'::pg_catalog.regtype) order by 1",
         [list(APP_SCHEMAS)],
     )
     bad = [n for n in _names(rows) if n.split("(", 1)[0] not in allowed]
-    out.append(Check("no function executable by anon", not bad, ", ".join(bad[:20])))
+    out.append(Check("no function executable by anon", not bad,
+                     ", ".join(bad[:20]) + " (trigger functions are not counted)" if bad else ""))
 
     rows = q(
         "select n.nspname || '.' || c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace "
