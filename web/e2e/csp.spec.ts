@@ -4,6 +4,7 @@
  * screen loads without a single Content-Security-Policy violation in the console.
  */
 import { expect, test, type Page } from "@playwright/test";
+import { SELFTEST_MARK } from "./csp-teardown";
 import { signIn } from "./helpers";
 import { USERS } from "./stack";
 
@@ -74,7 +75,8 @@ test("a blocked inline script would be reported (the check can fail)", async ({ 
   await expect.poll(() => problems.length).toBeGreaterThan(0);
   expect(await page.evaluate(() => (window as unknown as { __inline_ran?: boolean }).__inline_ran)).toBeUndefined();
   // and the browser's report reached the server, which is what csp-teardown.ts relies on
+  // (the app may already have sent this signed-out page to /signin?next=..., so the marker may be URL-encoded)
   await expect
     .poll(async () => JSON.stringify(await (await page.request.get("/__csp-report")).json()))
-    .toContain("csp-selftest=1");
+    .toMatch(SELFTEST_MARK);
 });
