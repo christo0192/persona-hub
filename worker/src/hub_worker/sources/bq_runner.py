@@ -1,5 +1,5 @@
-"""One guarded way to run a BigQuery query (design 4.7), used by the facts source and the data
-checks.
+"""One guarded way to run a BigQuery query (design 4.7), used by the facts source, the
+transcript source and the data checks.
 
 Every query:
 - must be one read-only statement (`SELECT` or `WITH ... SELECT`); anything else is refused
@@ -14,7 +14,9 @@ Every query:
 
 The total allowance is either per process (one-shot commands: the data checks, the facts
 backfill) or, for the long-running worker, per calendar day in a given time zone: the count
-starts again at midnight there (`day_zone`, with an injected `clock`).
+starts again at midnight there (`day_zone`, with an injected `clock`). The long-running worker
+passes its shared day account (`account`, see `sources.bq_day`): every runner of the process
+then counts against one of that account's allowances (`kind`), which a restart keeps.
 
 Errors are sorted for the retry rule of design 4.7: `SourceTransientError` (BigQuery 5xx, rate
 limits, network and auth transport errors) may be retried by the caller's backoff;
@@ -95,7 +97,17 @@ class BytesCapExceeded(SourceQueryError):
 
 class TotalBytesCapExceeded(SourceQueryError):
     """The process (or, for the long-running worker, the day) has used, or this query would take
-    it past, its total byte allowance."""
+    it past, its total byte allowance. `resets_at`, when known, is when the allowance starts
+    again (the next midnight of the day's zone); None for a per-process total."""
+
+    def __init__(self, message: str, *, resets_at: datetime | None = None) -> None:
+        super().__init__(message)
+        self.resets_at = resets_at
+
+
+class DayAccountUnavailable(SourceQueryError):
+    """The long-running worker's day account (`sources.bq_day`) could not be read or saved, so
+    no BigQuery read runs until it can (fail closed: a read is never left uncounted)."""
 
 
 class ReadOnlyViolation(SourceQueryError):
@@ -173,10 +185,30 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+class DayAllowance(Protocol):
+    """What the runner needs from the long-running worker's shared day account
+    (`sources.bq_day.DayAccount`): one allowance per `kind`, counted across every runner that
+    shares the account and kept across a restart."""
+
+    def limit(self, kind: str) -> int: ...
+
+    def used(self, kind: str) -> int: ...
+
+    def begin(self, kind: str, name: str) -> None: ...
+
+    def admit(self, kind: str, name: str, dry_bytes: int, *, reserve: bool) -> None: ...
+
+    def settle(self, kind: str, reserved: int, used: int) -> None: ...
+
+    def release(self, kind: str, reserved: int) -> None: ...
+
+
 @dataclass
 class BigQueryRunner:
     """Runs guarded queries and keeps the byte account: of this process, or of the current day
-    in `day_zone` when that is set (the long-running worker)."""
+    in `day_zone` when that is set (the long-running worker). With `account` set, the day's
+    count is the shared day account's allowance `kind` instead of this runner's own (the
+    long-running worker: one account for every BigQuery read, kept across a restart)."""
 
     client: BigQueryClient
     location: str
@@ -189,6 +221,12 @@ class BigQueryRunner:
     # and `used_bytes` starts again when the calendar day changes in that zone.
     day_zone: tzinfo | None = None
     clock: Callable[[], datetime] = _utc_now
+    # the shared day account and the allowance of it this runner counts against (see above)
+    account: DayAllowance | None = None
+    kind: str = "facts"
+    # False: no QueryStat is kept (a runner whose statistics nobody takes, e.g. the transcript
+    # source's, would otherwise grow its list all day)
+    keep_stats: bool = True
     _day: date | None = field(default=None, init=False, repr=False)
 
     def _today(self) -> date | None:
@@ -203,15 +241,27 @@ class BigQueryRunner:
         return today
 
     def use_process_cap(self, max_bytes_total: int) -> None:
-        """From now on count per process against `max_bytes_total` (a one-shot command)."""
+        """From now on count per process against `max_bytes_total` (a one-shot command); the
+        shared day account, if any, is left alone."""
+        self.account = None
         self.day_zone = None
         self._day = None
         self.max_bytes_total = max_bytes_total
 
     def day_used_bytes(self) -> int:
         """Bytes used so far today (per-day allowance) or in this process."""
+        if self.account is not None:
+            return self.account.used(self.kind)
         self._today()
         return self.used_bytes
+
+    def cap_bytes(self) -> int:
+        """The allowance counted against: the day account's for `kind`, or `max_bytes_total`."""
+        return self.account.limit(self.kind) if self.account is not None else self.max_bytes_total
+
+    def _stat(self, stat: QueryStat) -> None:
+        if self.keep_stats:
+            self.stats.append(stat)
 
     def _cap_text(self) -> str:
         if self.day_zone is None:
@@ -225,56 +275,90 @@ class BigQueryRunner:
         zone = self.day_zone.tzname(datetime(nxt.year, nxt.month, nxt.day)) or str(self.day_zone)
         return f"it resets at 00:00 {zone} on {nxt.isoformat()}"
 
-    def _guarded_dry_run(self, name: str, sql: str, params: Sequence[Param]) -> int:
+    def _guarded_dry_run(self, name: str, sql: str, params: Sequence[Param], *, reserve: bool = False) -> int:
+        """The checks before a query runs, and its dry run. With the day account and `reserve`,
+        the dry-run bytes are held against the allowance until the query settles, so two
+        threads cannot both pass the last gap."""
         if not _STAT_NAME.fullmatch(name):
             raise ValueError(f"bad query name {name!r}")
         check_read_only(sql)
-        today = self._today()
-        if self.used_bytes >= self.max_bytes_total:
-            self.stats.append(QueryStat(name, 0, refused="total cap reached"))
-            used = "today" if today is not None else "this process"
-            raise TotalBytesCapExceeded(
-                f"{name}: {used} has used {self.used_bytes} bytes of {self._cap_text()}; "
-                f"{self._resets_text(today)}"
-            )
+        if self.account is not None:
+            try:
+                self.account.begin(self.kind, name)  # not read or saved, or spent: no dry run
+            except TotalBytesCapExceeded:
+                self._stat(QueryStat(name, 0, refused="total cap reached"))
+                raise
+            except DayAccountUnavailable:
+                self._stat(QueryStat(name, 0, refused="day account unavailable"))
+                raise
+            today = None
+        else:
+            today = self._today()
+            if self.used_bytes >= self.max_bytes_total:
+                self._stat(QueryStat(name, 0, refused="total cap reached"))
+                used = "today" if today is not None else "this process"
+                raise TotalBytesCapExceeded(
+                    f"{name}: {used} has used {self.used_bytes} bytes of {self._cap_text()}; "
+                    f"{self._resets_text(today)}",
+                    resets_at=self._resets_at(today),
+                )
         try:
             dry = int(self.client.dry_run(sql, list(params), location=self.location) or 0)
         except Exception as exc:
             raise self._wrap(name, exc) from exc
         if dry > self.max_bytes_per_query:
-            self.stats.append(QueryStat(name, dry, refused="over the per-query cap"))
+            self._stat(QueryStat(name, dry, refused="over the per-query cap"))
             raise BytesCapExceeded(
                 f"{name}: the dry run says {dry} bytes, over the per-query cap of {self.max_bytes_per_query}"
             )
+        if self.account is not None:
+            try:
+                self.account.admit(self.kind, name, dry, reserve=reserve)
+            except TotalBytesCapExceeded:
+                self._stat(QueryStat(name, dry, refused="would pass the total cap"))
+                raise
+            return dry
         if self.used_bytes + dry > self.max_bytes_total:
-            self.stats.append(QueryStat(name, dry, refused="would pass the total cap"))
+            self._stat(QueryStat(name, dry, refused="would pass the total cap"))
             used = "today" if today is not None else "already"
             raise TotalBytesCapExceeded(
                 f"{name}: the dry run says {dry} bytes; with {self.used_bytes} used {used} that passes "
-                f"{self._cap_text()}; {self._resets_text(today)}"
+                f"{self._cap_text()}; {self._resets_text(today)}",
+                resets_at=self._resets_at(today),
             )
         return dry
+
+    def _resets_at(self, today: date | None) -> datetime | None:
+        if today is None or self.day_zone is None:
+            return None
+        nxt = today + timedelta(days=1)
+        return datetime(nxt.year, nxt.month, nxt.day, tzinfo=self.day_zone)
 
     def dry_run(self, name: str, sql: str, params: Sequence[Param] = ()) -> int:
         """Dry run only: the bytes the query would scan. Nothing runs and nothing is billed."""
         dry = self._guarded_dry_run(name, sql, params)
-        self.stats.append(QueryStat(name, dry))
+        self._stat(QueryStat(name, dry))
         return dry
 
     def query(self, name: str, sql: str, params: Sequence[Param] = ()) -> list[dict[str, Any]]:
-        dry = self._guarded_dry_run(name, sql, params)
+        dry = self._guarded_dry_run(name, sql, params, reserve=True)
         try:
             rows, processed, billed = self.client.run(
                 sql, list(params), location=self.location, maximum_bytes_billed=self.max_bytes_per_query
             )
         except Exception as exc:
-            self.stats.append(QueryStat(name, dry, refused="failed"))
+            if self.account is not None:
+                self.account.release(self.kind, dry)
+            self._stat(QueryStat(name, dry, refused="failed"))
             raise self._wrap(name, exc) from exc
-        self._today()  # a query that ran across midnight counts for the new day
-        self.used_bytes += max(int(processed or 0), int(billed or 0))
-        self.stats.append(
-            QueryStat(name, dry, int(processed or 0), int(billed or 0), ran=True, rows=len(rows))
-        )
+        used = max(int(processed or 0), int(billed or 0))
+        if self.account is not None:
+            # counted and saved; a save that fails stops the next read (fail closed), not this one
+            self.account.settle(self.kind, dry, used)
+        else:
+            self._today()  # a query that ran across midnight counts for the new day
+            self.used_bytes += used
+        self._stat(QueryStat(name, dry, int(processed or 0), int(billed or 0), ran=True, rows=len(rows)))
         return rows
 
     @staticmethod
@@ -308,9 +392,9 @@ def stats_summary(stats: Sequence[QueryStat], runner: BigQueryRunner | None = No
         "per_query": per_query,
     }
     if runner is not None:
-        scope = "process" if runner.day_zone is None else "day"
+        scope = "process" if runner.day_zone is None and runner.account is None else "day"
         out[f"{scope}_used_bytes"] = runner.day_used_bytes()
-        out[f"{scope}_cap_bytes"] = runner.max_bytes_total
+        out[f"{scope}_cap_bytes"] = runner.cap_bytes()
     return out
 
 

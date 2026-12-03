@@ -5,6 +5,7 @@ reclaimer, the lock watch and the monitor reading behind /healthz. Every id and 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -17,6 +18,8 @@ from hub_worker.service import Service, Sources
 from hub_worker.sources import InMemoryFactsSource, InMemoryTranscriptSource, LeadRow, PersonRow
 
 NOW = datetime(2026, 11, 4, 4, 30, tzinfo=UTC)
+REPO = Path(__file__).resolve().parents[3]
+MIGRATION = "20261209001600_freshness_follows_schedule.sql"
 
 
 class Ctx:
@@ -264,6 +267,65 @@ def test_the_size_a_facts_run_measured_reaches_healthz(su, worker_url, example_d
     else:
         assert reading.db_size_bytes and body["db_size_mb"] > 0 and body["db_size_pct"] is not None
         assert reading.db_size_age_s is not None and reading.db_size_age_s < 120
+
+
+FIVE_TIMES = ["08:00", "11:00", "14:00", "17:00", "20:00"]
+_SCHEDULE_ROW = (
+    "select watermark, detail, updated_at from private.sync_state"
+    " where lane = 'facts' and source = 'schedule'"
+)
+
+
+def _schedule_service(worker_url, example_dir, **extra: str) -> Service:
+    env = {**_monitor_env(worker_url, example_dir), "HUB_WORK_START": "08:00", "HUB_WORK_STOP": "22:00"}
+    env.update(extra)
+    sources = Sources(InMemoryTranscriptSource(), None)
+    return Service(load_settings(env), load_db_settings(env), sources, env=env)
+
+
+def test_the_monitor_records_the_facts_schedule_for_the_app(su, worker_url, example_dir):
+    """At start-up (the monitor's first tick) the worker, as hub_worker, writes its facts_stale
+    limit and facts times where api.data_freshness reads them; later ticks write only when the
+    stored copy differs."""
+    from hub_worker.service import SCHEDULE_LANE, SCHEDULE_SOURCE
+
+    svc = _schedule_service(worker_url, example_dir, HUB_FACTS_AT=",".join(FIVE_TIMES))
+    assert su.execute(_SCHEDULE_ROW).fetchone() is None
+    svc.read_monitor()
+    watermark, detail, _ = su.execute(_SCHEDULE_ROW).fetchone()
+    # five times 3 hours apart: the longest gap (3 hours) plus one hour, as /healthz uses
+    assert watermark is None and detail == {"facts_max_age_s": 14400, "times": FIVE_TIMES}
+    assert svc.monitor_limits.facts_max_age_s == 14400
+
+    # the same schedule: the next tick writes nothing
+    su.execute(
+        "update private.sync_state set updated_at = now() - interval '1 hour' where source = 'schedule'"
+    )
+    _, _, before = su.execute(_SCHEDULE_ROW).fetchone()
+    svc.read_monitor()
+    assert su.execute(_SCHEDULE_ROW).fetchone()[2] == before
+
+    # a stored copy that differs (edited or removed by hand) is written again at the next tick
+    su.execute("update private.sync_state set detail = '\"junk\"' where source = 'schedule'")
+    svc.read_monitor()
+    assert su.execute(_SCHEDULE_ROW).fetchone()[1] == {"facts_max_age_s": 14400, "times": FIVE_TIMES}
+    su.execute("delete from private.sync_state where source = 'schedule'")
+    svc.read_monitor()
+    assert su.execute(_SCHEDULE_ROW).fetchone()[1]["facts_max_age_s"] == 14400
+
+    # a restart with another schedule replaces it: hourly, and an override of the limit
+    hourly = _schedule_service(worker_url, example_dir)
+    hourly.read_monitor()
+    times = [f"{h:02d}:00" for h in range(8, 22)]
+    assert su.execute(_SCHEDULE_ROW).fetchone()[1] == {"facts_max_age_s": 7200, "times": times}
+    custom = _schedule_service(worker_url, example_dir, HUB_HEALTH_FACTS_MAX_AGE_S="9000")
+    assert custom.record_facts_schedule() is True and custom.record_facts_schedule() is False
+    assert su.execute(_SCHEDULE_ROW).fetchone()[1] == {"facts_max_age_s": 9000, "times": times}
+
+    # the names the database function reads are the ones written here
+    migration = (REPO / "supabase" / "migrations" / MIGRATION).read_text(encoding="utf-8")
+    assert f"s.lane = '{SCHEDULE_LANE}' and s.source = '{SCHEDULE_SOURCE}'" in migration
+    assert "s.detail -> 'facts_max_age_s'" in migration
 
 
 def _monitor_env(worker_url, example_dir) -> dict[str, str]:

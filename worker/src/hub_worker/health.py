@@ -25,7 +25,8 @@ the last facts run measured at or over `HUB_DB_SIZE_WARN_PCT` of `HUB_DB_SIZE_LI
 first); no measurement, or a limit of 0, warns nothing (`hub_worker.db_size`). A paused model
   is information (`info`: `model_paused`, with `model_paused_until`), not a failure. A stale facts
   lane or a locked model subscription must never get the worker killed in a loop, which a 503
-  would do.
+  would do. The BigQuery day account (sources.bq_day) adds `bq_day_high`, `bq_day_spent` and
+  `bq_day_unsaved` with its figures (`bq_day_conditions`), also never a 503.
 
 The body holds names of loops and conditions, ages in seconds, counts, rates and the pause time
 only, never lead data and never who. Any other path is 404. Requests are not logged.
@@ -42,14 +43,39 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from hub_worker.db_size import MB, DbSizeSettings, size_level, size_pct
+from hub_worker.sources.bq_day import GB as BQ_GB
+from hub_worker.sources.bq_day import HIGH_SHARE as BQ_HIGH_SHARE
+from hub_worker.sources.bq_day import KINDS as BQ_KINDS
+from hub_worker.sources.bq_day import DaySnapshot
 
 HEALTH_PATH = "/healthz"
 WARNINGS = (
     "facts_stale", "queue_waiting", "model_health_failing", "monitor_stale", "quote_pass_low",
     "lead_open_burst", "access_check_failed", "quality_persona_low", "quality_objection_recall_low",
-    "db_size_high", "db_size_critical",
+    "db_size_high", "db_size_critical", "bq_day_high", "bq_day_spent", "bq_day_unsaved",
 )  # fmt: skip
 INFO = ("model_paused",)
+
+
+def bq_day_conditions(snap: DaySnapshot) -> tuple[list[str], dict[str, Any]]:
+    """The BigQuery day account's warnings and figures (sources.bq_day), read from the account
+    itself at request time, so they show even while the monitor cannot read the database:
+    `bq_day_high` when either allowance is at or over 80% used, `bq_day_spent` when one is used
+    up (a read of it was refused today, or its bytes reached the limit; a spent kind does not
+    also count as high), `bq_day_unsaved` when the day could not be read or saved (BigQuery
+    reads stopped). Figures in GB (10^9 bytes), three decimals."""
+    warnings: list[str] = []
+    if any(snap.spent[k] for k in BQ_KINDS):
+        warnings.append("bq_day_spent")
+    if any(not snap.spent[k] and snap.share(k) >= BQ_HIGH_SHARE for k in BQ_KINDS):
+        warnings.append("bq_day_high")
+    if snap.stopped:
+        warnings.append("bq_day_unsaved")
+    body: dict[str, Any] = {"bq_day": snap.day.isoformat()}
+    for k in BQ_KINDS:
+        body[f"bq_{k}_used_gb"] = round(snap.used[k] / BQ_GB, 3)
+        body[f"bq_{k}_limit_gb"] = round(snap.limits[k] / BQ_GB, 3)
+    return warnings, body
 
 
 @dataclass(frozen=True)
@@ -174,9 +200,15 @@ def evaluate(
     max_age_s: float,
     reading: Callable[[], MonitorReading | None] | None = None,
     limits: MonitorLimits | None = None,
+    bq_day: Callable[[], DaySnapshot | None] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """(status code, body). Without `reading` the body is the loop result alone."""
+    """(status code, body). Without `reading` (and `bq_day`) the body is the loop result alone."""
     extra = conditions(reading(), now, limits or MonitorLimits()) if reading is not None else None
+    snap = bq_day() if bq_day is not None else None
+    if snap is not None:
+        bq_warnings, bq_body = bq_day_conditions(snap)
+        extra = extra if extra is not None else {"warnings": [], "info": []}
+        extra = {**extra, **bq_body, "warnings": [*extra["warnings"], *bq_warnings]}
     if not heartbeats:
         return 503, {"status": "no_loops", "stale_loops": [], **(extra or {})}
     stale = sorted(name for name, beat in heartbeats.items() if now - beat >= max_age_s)
@@ -198,8 +230,10 @@ class HealthServer:
         max_age_s: float = 120.0,
         reading: Callable[[], MonitorReading | None] | None = None,
         limits: MonitorLimits | None = None,
+        bq_day: Callable[[], DaySnapshot | None] | None = None,
     ) -> None:
         self.host = host
+        self._bq_day = bq_day
         self.port = port
         self._heartbeats = heartbeats
         self._clock = clock
@@ -221,7 +255,12 @@ class HealthServer:
                     code, body = 404, {"status": "not_found"}
                 else:
                     code, body = evaluate(
-                        outer._heartbeats(), outer._clock(), outer.max_age_s, outer._reading, outer._limits
+                        outer._heartbeats(),
+                        outer._clock(),
+                        outer.max_age_s,
+                        outer._reading,
+                        outer._limits,
+                        outer._bq_day,
                     )
                 data = json.dumps(body).encode("utf-8")
                 self.send_response(code)

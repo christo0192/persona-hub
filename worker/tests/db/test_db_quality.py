@@ -33,6 +33,7 @@ from hub_worker.quality.settings import NightWindow
 from hub_worker.quality.shadow import RecordingMasker
 from hub_worker.service import Service, Sources
 from hub_worker.sources import InMemoryTranscriptSource, TranscriptRow
+from hub_worker.sources.bq_runner import DayAccountUnavailable, TotalBytesCapExceeded
 from hub_worker.workdays import IST
 
 METHOD = "example_earlier_run"  # the method stamp of worker/private.example/analysis_import.json
@@ -490,6 +491,32 @@ def test_weekly_audit_pauses_the_queue_on_a_usage_limit(su, wconn, worker_url, e
     assert flag is not None and datetime.fromisoformat(flag[0]) > datetime.now(UTC)
     # while paused the step does not run at all
     assert svc.quality_audit()["stop"] == "model_paused" and len(runner.prompts) == 1
+
+
+@pytest.mark.parametrize(
+    ("refusal", "stop"),
+    [
+        (
+            lambda: TotalBytesCapExceeded("spent", resets_at=datetime.now(IST) + timedelta(hours=1)),
+            "bq_day_spent",
+        ),
+        (lambda: DayAccountUnavailable("cannot be saved"), "bq_day_unsaved"),
+    ],
+)
+def test_weekly_audit_stops_and_says_so_when_the_bigquery_day_refuses(
+    su, wconn, worker_url, example_dir, refusal, stop
+):
+    analysed_lead(su, wconn, example_dir, "W6")
+
+    class Refused(InMemoryTranscriptSource):
+        def fetch_text(self, keys, *, call_window_start):
+            raise refusal()
+
+    runner = StubRunner()
+    svc = audit_service(worker_url, example_dir, Refused(), runner, **AUDIT_ON)
+    out = svc.quality_audit()
+    assert out["stop"] == stop and out["audited"] == 0 and runner.prompts == []
+    assert su.execute("select count(*) from private.quality_audit").fetchone()[0] == 0
 
 
 def test_weekly_audit_waits_for_the_queue_and_working_hours(su, wconn, worker_url, example_dir):

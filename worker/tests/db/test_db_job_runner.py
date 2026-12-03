@@ -251,6 +251,46 @@ def test_an_unreachable_source_delays_without_counting_an_attempt(wconn, su, wor
     assert model.prompts == []
 
 
+def test_a_fetch_the_bigquery_day_refuses_waits_without_counting_an_attempt(
+    wconn, su, worker_url, example_dir
+):
+    from datetime import timedelta
+
+    from hub_worker.sources.bq_runner import DayAccountUnavailable, TotalBytesCapExceeded
+
+    setup_lead(su, ["callA", "callB"])
+    resets = datetime.now(UTC) + timedelta(hours=3)  # the next 00:00 IST, as the account says
+
+    class Spent(InMemoryTranscriptSource):
+        def fetch_text(self, keys, *, call_window_start):
+            raise TotalBytesCapExceeded("transcript_text: spent", resets_at=resets)
+
+    model = StubRunner()
+    runner_for(worker_url, example_dir, Spent(), model, slots=1).tick()
+    for job in job_rows(su).values():
+        assert (job["state"], job["attempts"], job["last_error"]) == ("delayed", 0, "bq_day_spent")
+    wait = su.execute(
+        "select min(extract(epoch from next_attempt_at - now())) from private.analysis_job"
+    ).fetchone()
+    assert 3 * 3600 - 120 < float(wait[0]) <= 3 * 3600  # waits for the allowance to reset
+    assert model.prompts == []
+
+    su.execute("update private.analysis_job set state = 'queued', next_attempt_at = now()")
+
+    class Unsaved(InMemoryTranscriptSource):
+        def fetch_text(self, keys, *, call_window_start):
+            raise DayAccountUnavailable("cannot be saved")
+
+    runner_for(worker_url, example_dir, Unsaved(), model, slots=1).tick()
+    for job in job_rows(su).values():
+        assert (job["state"], job["attempts"], job["last_error"]) == ("delayed", 0, "bq_day_unsaved")
+    wait = su.execute(
+        "select min(extract(epoch from next_attempt_at - now())) from private.analysis_job"
+    ).fetchone()
+    assert 100 < float(wait[0]) <= 120
+    assert model.prompts == []
+
+
 def test_superseded_and_removed_are_skipped_without_the_model(wconn, su, worker_url, example_dir):
     setup_lead(su, ["callA", "callB"])
     su.execute("update private.call set transcript_id = 't-newer' where call_id = 'callA'")

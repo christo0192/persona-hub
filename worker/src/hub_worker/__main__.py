@@ -5,8 +5,13 @@ Modes:
                    scheduler with the design 7.12 loops and serve /healthz
   --housekeeping   take the lock, run the nightly list once and exit
   --check          check settings, private content and that the database answers, say which
-                   sources are configured (never their names) and when the facts sync runs,
-                   then exit; runs nothing, takes no lock, calls no model and no BigQuery
+                   sources are configured (never their names), when the facts sync runs, and the
+                   BigQuery day account (both allowances and today's bytes, read from
+                   sync_state), then exit; runs nothing, writes nothing, takes no lock, calls no
+                   model and no BigQuery
+  --poll-dry-run   print what one transcript detect poll and the nightly sweep would scan, from
+                   BigQuery dry runs only (no data read, nothing billed or counted), and the
+                   day's polls at that size; needs only the BigQuery and working-hours settings
   --backfill-facts take the lock and load people, leads, calls and activity for the last
                    --months (default 6) through the facts sync, in batches of --batch-days
                    (default 31), resuming an unfinished backfill; --restart starts it again;
@@ -88,10 +93,26 @@ def startup_check(settings: Settings, *, spacy_loader: Callable[[str], tuple[Any
         raise ConfigError("; ".join(problems))
 
 
-def build_facts_source(settings: Settings, env: Mapping[str, str] | None) -> Any | None:
+def build_day_account(env: Mapping[str, str] | None) -> Any:
+    """The long-running worker's BigQuery day account (sources.bq_day): the facts and the
+    transcript allowances of one IST day, saved in sync_state after every query that used bytes
+    and read back at start. Nothing connects until it is first read or saved."""
+    from hub_worker.db import connect_from, load_db_settings
+    from hub_worker.sources.bq_day import DayAccount, SyncStateStore
+    from hub_worker.sources.settings import load_day_limits
+    from hub_worker.workdays import IST
+
+    db = load_db_settings(env)
+    return DayAccount(load_day_limits(env), SyncStateStore(lambda: connect_from(db)), zone=IST)
+
+
+def build_facts_source(
+    settings: Settings, env: Mapping[str, str] | None, account: Any | None = None
+) -> Any | None:
     """The real facts source on BigQuery when the private directory holds `sources.json`, else
     None. Its runner keeps the byte account: the per-query cap, and the long-running worker's
-    per-day allowance (`HUB_BQ_DAY_MAX_BYTES`, counted from midnight IST). A one-shot command
+    per-day allowance (`HUB_BQ_DAY_MAX_BYTES`, counted from midnight IST): with `account`, the
+    `facts` allowance of the shared day account, which a restart keeps. A one-shot command
     switches it to a per-process total (`use_process_cap`). The BigQuery library is imported
     only when the first query runs."""
     from hub_worker.sources.bigquery_facts import BigQueryFactsSource
@@ -107,9 +128,29 @@ def build_facts_source(settings: Settings, env: Mapping[str, str] | None) -> Any
     limits = load_facts_query_settings(env)
     client = LazyGoogleClient(conn.project, conn.credentials_path, conn.location)
     runner = BigQueryRunner(
-        client, conn.location, limits.max_bytes_per_query, limits.max_bytes_day, day_zone=IST
-    )
+        client, conn.location, limits.max_bytes_per_query, limits.max_bytes_day, day_zone=IST,
+        account=account, kind="facts",
+    )  # fmt: skip
     return BigQueryFactsSource(config, runner, limits)
+
+
+def build_transcript_source(env: Mapping[str, str] | None, account: Any | None = None) -> Any:
+    """The real transcript source on BigQuery. With `account` its runner counts every read
+    against the day account's `transcripts` allowance (HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES);
+    without it, per process (HUB_BQ_TOTAL_MAX_BYTES)."""
+    from hub_worker.sources.bigquery import BigQueryTranscriptSource
+    from hub_worker.sources.bq_runner import BigQueryRunner, LazyGoogleClient
+    from hub_worker.sources.settings import load_bigquery_settings
+    from hub_worker.workdays import IST
+
+    s = load_bigquery_settings(env)
+    if account is None:
+        return BigQueryTranscriptSource(s)
+    runner = BigQueryRunner(
+        LazyGoogleClient(s.project, s.credentials_path, s.location), s.location, s.max_bytes_billed,
+        s.max_bytes_day, day_zone=IST, account=account, kind="transcripts", keep_stats=False,
+    )  # fmt: skip
+    return BigQueryTranscriptSource(s, runner=runner)
 
 
 def use_process_cap(source: Any, max_bytes_total: int) -> None:
@@ -122,16 +163,17 @@ def use_process_cap(source: Any, max_bytes_total: int) -> None:
 
 def default_sources(settings: Settings, env: Mapping[str, str] | None) -> Sources:
     """The real transcript source on BigQuery and, when `sources.json` is present, the real facts
-    source (libraries imported only when first queried). Without `sources.json` the facts loop
-    reports itself as not configured."""
+    source (libraries imported only when first queried), both counting against one day account
+    (`build_day_account`). Without `sources.json` the facts loop reports itself as not
+    configured."""
     from hub_worker.app_export import build_export
-    from hub_worker.sources.bigquery import BigQueryTranscriptSource
-    from hub_worker.sources.settings import load_bigquery_settings
 
+    account = build_day_account(env)
     return Sources(
-        transcripts=BigQueryTranscriptSource(load_bigquery_settings(env)),
-        facts=build_facts_source(settings, env),
+        transcripts=build_transcript_source(env, account),
+        facts=build_facts_source(settings, env, account),
         exports=build_export(settings.private_dir, env),
+        bq_day=account,
     )
 
 
@@ -200,6 +242,11 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--backfill-facts", action="store_true", help="load the facts for the last --months, in batches"
     )
+    mode.add_argument(
+        "--poll-dry-run",
+        action="store_true",
+        help="print the bytes one transcript detect poll (and the nightly sweep) would scan; dry runs only",
+    )
     p.add_argument("--months", type=int, default=6, help="backfill window in months (default 6)")
     p.add_argument("--batch-days", type=int, default=31, help="days of calls per backfill batch (default 31)")
     p.add_argument("--restart", action="store_true", help="start the backfill again from a new window")
@@ -207,6 +254,72 @@ def _parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="backfill: print the bytes it would scan, run nothing"
     )
     return p
+
+
+def describe_bq_day(sources: Sources) -> tuple[str, bool]:
+    """`--check`: the day account's two allowances and today's bytes, read from sync_state
+    (read only: nothing is saved, no BigQuery). (line, True when it could be read)."""
+    from hub_worker.sources.bq_day import describe
+
+    account = sources.bq_day
+    if account is None:
+        return "BigQuery day account: not configured", True
+    if not account.load():
+        return "BigQuery day account: could not be read from the database (sync_state facts / bq_day)", False
+    return describe(account.snapshot()), True
+
+
+def poll_dry_run(
+    env: Mapping[str, str] | None,
+    now: datetime | None = None,
+    out: Callable[[str], None] = print,
+    source: Any | None = None,
+) -> int:
+    """`--poll-dry-run`: what one detect poll and the nightly sweep WOULD scan, from BigQuery dry
+    runs (nothing is read or billed, nothing counts against the day account), and what the
+    polls of a working day would add up to. Uses its own per-process runner (`source`: tests
+    pass one on a fake client). Needs only the BigQuery and working-hours settings."""
+    from hub_worker.scheduler import POLLER_EVERY_S, WorkWindow
+    from hub_worker.sources.settings import load_bigquery_settings
+    from hub_worker.sync.settings import load_poller_settings
+
+    try:
+        settings = load_settings(env)
+        poller = load_poller_settings(env)
+        bq = load_bigquery_settings(env)
+        source = source if source is not None else build_transcript_source(env)
+    except ConfigError as e:
+        return _refuse(str(e), EXIT_CONFIG)
+    now = now or datetime.now(UTC)
+    window = WorkWindow(settings.work_start, settings.work_stop)
+    seconds = (window.stop.hour * 3600 + window.stop.minute * 60) - (
+        window.start.hour * 3600 + window.start.minute * 60
+    )
+    polls = int(seconds // POLLER_EVERY_S)
+    try:
+        poll = source.detect_dry_run(call_window_start=now - poller.window, processed_after=None)
+        sweep = source.detect_dry_run(call_window_start=now - poller.sweep_window, processed_after=None)
+    except Exception as e:
+        out(f"poll dry run FAILED: {e}")
+        return 1
+    day = poll * polls
+    hours = poller.window.total_seconds() / 3600
+    start, stop = window.start.strftime("%H:%M"), window.stop.strftime("%H:%M")
+    out(
+        f"poll dry run: one detect poll ({hours:.0f} hours of partitions) would scan {poll:,} bytes "
+        f"({poll / 1e9:.3f} GB); per-query cap {bq.max_bytes_billed:,}"
+    )
+    out(
+        f"poll dry run: the nightly sweep ({poller.sweep_window.days} days) would scan {sweep:,} bytes "
+        f"({sweep / 1e9:.3f} GB)"
+    )
+    out(
+        f"poll dry run: {polls} polls a day ({start} to {stop} IST, every {POLLER_EVERY_S / 60:.0f} "
+        f"minutes) would scan {day:,} bytes ({day / 1e9:.3f} GB); the transcript day allowance is "
+        f"{bq.max_bytes_day:,} (HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES), which also covers the job runner's "
+        "text fetches, the sweep and the audit"
+    )
+    return 0
 
 
 def _refuse(message: str, code: int) -> int:
@@ -315,6 +428,8 @@ def main(
     sources_factory: SourcesFactory = default_sources,
 ) -> int:
     args = _parser().parse_args(argv)
+    if args.poll_dry_run:
+        return poll_dry_run(env)
     try:
         settings = load_settings(env)
         startup_check(settings, spacy_loader=spacy_loader)
@@ -334,7 +449,9 @@ def main(
         log.info("settings, private content and the database are fine")
         print(describe_sources(sources))
         print(describe_facts_schedule(settings))
-        return 0
+        line, readable = describe_bq_day(sources)
+        print(line)
+        return 0 if readable else _refuse("the BigQuery day account cannot be read", EXIT_UNREACHABLE)
 
     if args.backfill_facts:
         return backfill_facts(args, settings, db, sources, env)
@@ -351,6 +468,12 @@ def main(
         closed = service.close_interrupted_runs()
         if closed:
             log.warning("closed %d runs a stopped process left open", closed)
+        if sources.bq_day is not None and sources.bq_day.load():
+            # the day so far, saved by an earlier process (a failed read is logged; reads then
+            # stay stopped until it can be read, and /healthz warns bq_day_unsaved)
+            from hub_worker.sources.bq_day import describe
+
+            log.info("%s", describe(sources.bq_day.snapshot()))
         if args.housekeeping:
             return run_housekeeping(service.record_housekeeping(service.housekeeping()))
 
@@ -371,6 +494,7 @@ def main(
             max_age_s=settings.heartbeat_stale_s,
             reading=lambda: service.monitor,
             limits=service.monitor_limits,
+            bq_day=sources.bq_day.snapshot if sources.bq_day is not None else None,
         )
         try:
             health.start()

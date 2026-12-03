@@ -12,8 +12,8 @@ so a failure leaves nothing half done.
 
 1. The change is merged to `main` and CI is green (its `db` job ran every migration up, down
    and up, and the closed-door checks).
-2. Choose a quiet time inside working hours (someone must be around to check), not during the
-   hourly facts sync at :00.
+2. Choose a quiet time inside working hours (someone must be around to check), not during a
+   facts sync (at the `HUB_FACTS_AT` times in `deploy/fly/fly.toml`; unset: every full hour).
 3. Dump first, on your computer (needs the PostgreSQL 17 client tools):
    `.venv\Scripts\python tools/deploy/dump.py --env-file .env.deploy --out-dir <private folder>`
    It writes the schema and the tables that cannot be rebuilt from the sources. Check that both

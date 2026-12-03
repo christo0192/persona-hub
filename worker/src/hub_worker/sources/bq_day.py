@@ -1,0 +1,366 @@
+"""The long-running worker's BigQuery day account: one count, per calendar day in IST, of every
+BigQuery read the worker makes, kept across a restart.
+
+The key that reads BigQuery is shared with other tools, so a runaway day must be impossible. Two
+allowances live inside the one account, so one kind of read cannot starve the other:
+
+- `facts`: the facts sync's queries (`HUB_BQ_DAY_MAX_BYTES`);
+- `transcripts`: every transcript read: the 5-minute detect poll, the job runner's text
+  fetches, the nightly late-transcript sweep and the weekly quality audit's fetches
+  (`HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES`).
+
+Rules:
+- Every query is dry-run first; a query that would take its allowance past the limit, or any
+  query once the allowance is used up, is refused (`TotalBytesCapExceeded`, with `resets_at`,
+  the next 00:00 IST). Once a read of one kind has been refused for the day's allowance, that
+  kind is spent until midnight IST: every later read of it is refused without a dry run.
+- While a query runs, its dry-run bytes are held against the allowance, so two threads cannot
+  both take the last gap. When it ends, what BigQuery billed (or processed, if larger) counts.
+- The count survives a restart: after every query that used bytes (and after a refusal) the day
+  is saved to `sync_state` (lane `facts`, source `bq_day`), and a process reads it at start. A
+  stored count of an earlier day is ignored (a new day starts at zero).
+- Fail closed: until the day has been read, or after a save failed, no BigQuery read runs
+  (`DayAccountUnavailable`); each later read tries again first. `/healthz` warns
+  `bq_day_unsaved` meanwhile.
+
+One-shot commands (`--backfill-facts`, the data checks, `analysis_import pull-leads`, the
+quality gate) do not use the account: they keep their own total per process.
+
+Only one worker process holds the single-instance lock at a time (the daytime loops or the
+nightly housekeeping), so one process writes the row at a time; within the process every read
+goes through one `DayAccount`, which is thread-safe.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta, tzinfo
+from typing import Any, Protocol
+
+import psycopg
+
+from hub_worker.db import bookkeeping
+from hub_worker.db.connection import transaction
+from hub_worker.logs import get_logger
+from hub_worker.sources.bq_runner import DayAccountUnavailable, TotalBytesCapExceeded
+from hub_worker.workdays import IST
+
+log = get_logger(__name__)
+
+FACTS = "facts"
+TRANSCRIPTS = "transcripts"
+KINDS = (FACTS, TRANSCRIPTS)
+SETTING = {FACTS: "HUB_BQ_DAY_MAX_BYTES", TRANSCRIPTS: "HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES"}
+# where the day is kept: an existing row type the worker may insert and update (worker.sync_state)
+STATE_LANE = "facts"
+STATE_SOURCE = "bq_day"
+# /healthz warns bq_day_high at this share of either allowance
+HIGH_SHARE = 0.8
+GB = 1_000_000_000
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class StoredDay:
+    """What the store holds: the day and, per kind, the bytes used and whether it was spent."""
+
+    day: date
+    used: Mapping[str, int]
+    spent: Mapping[str, bool]
+
+
+@dataclass(frozen=True)
+class DaySnapshot:
+    """The account as it stands: the day (IST), per kind the bytes used, the limit and whether
+    it is spent (used up, or a read of it was refused today); `loaded`: the day was read from the
+    store; `unsaved`: the last save failed. Either problem stops BigQuery reads."""
+
+    day: date
+    used: Mapping[str, int]
+    limits: Mapping[str, int]
+    spent: Mapping[str, bool]
+    loaded: bool = True
+    unsaved: bool = False
+
+    def share(self, kind: str) -> float:
+        limit = self.limits[kind]
+        return self.used[kind] / limit if limit > 0 else 1.0
+
+    @property
+    def stopped(self) -> bool:
+        """No BigQuery read runs: the day could not be read or saved."""
+        return self.unsaved or not self.loaded
+
+    def detail(self) -> dict[str, Any]:
+        """The stored form (the sync_state row's detail): numbers and the day only."""
+        return {
+            "day": self.day.isoformat(),
+            "zone": "IST",
+            **{
+                k: {
+                    "used_bytes": int(self.used[k]),
+                    "limit_bytes": int(self.limits[k]),
+                    "spent": bool(self.spent[k]),
+                }
+                for k in KINDS
+            },
+        }
+
+
+def parse_detail(detail: Mapping[str, Any]) -> StoredDay | None:
+    """The stored day, or None when nothing was stored yet. A row that is there but cannot be
+    read raises ValueError: the account then stays unread and reads stay stopped (never a
+    silent restart of the count at zero)."""
+    if not detail:
+        return None
+    try:
+        day = date.fromisoformat(str(detail["day"]))
+        used: dict[str, int] = {}
+        spent: dict[str, bool] = {}
+        for k in KINDS:
+            part = detail.get(k) or {}
+            value = part.get("used_bytes", 0)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"bad used_bytes for {k}")
+            used[k] = value
+            spent[k] = bool(part.get("spent", False))
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise ValueError(f"the stored BigQuery day cannot be read ({type(e).__name__})") from e
+    return StoredDay(day, used, spent)
+
+
+class AccountStore(Protocol):
+    def load(self) -> StoredDay | None: ...
+
+    def save(self, snapshot: DaySnapshot) -> None: ...
+
+
+class SyncStateStore:
+    """The day in `worker.sync_state` (lane `facts`, source `bq_day`): a table the worker role may
+    already insert into and update, one row per lane and source, shown on the Ops page with the
+    other rows; no new table or migration. The watermark stays null (the day is in the detail)."""
+
+    def __init__(self, connect: Callable[[], psycopg.Connection]) -> None:
+        self._connect = connect
+
+    def load(self) -> StoredDay | None:
+        with self._connect() as conn, transaction(conn):
+            state = bookkeeping.get_state(conn, STATE_LANE, STATE_SOURCE)
+        return parse_detail(state.detail)
+
+    def save(self, snapshot: DaySnapshot) -> None:
+        with self._connect() as conn, transaction(conn):
+            bookkeeping.put_state(conn, STATE_LANE, STATE_SOURCE, watermark=None, detail=snapshot.detail())
+
+
+class DayAccount:
+    """The day account (see the module text). Thread-safe; `clock` is injected for tests."""
+
+    def __init__(
+        self,
+        limits: Mapping[str, int],
+        store: AccountStore | None = None,
+        *,
+        zone: tzinfo = IST,
+        clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
+        if set(limits) != set(KINDS) or any(int(v) <= 0 for v in limits.values()):
+            raise ValueError(f"a day account needs a positive limit for each of {', '.join(KINDS)}")
+        self._limits = {k: int(limits[k]) for k in KINDS}
+        self.store = store
+        self.zone = zone
+        self._clock = clock
+        self._lock = threading.Lock()  # the figures
+        self._save_lock = threading.Lock()  # one save at a time, always of the latest figures
+        self._day = self._now_day()
+        self._used = dict.fromkeys(KINDS, 0)
+        self._reserved = dict.fromkeys(KINDS, 0)
+        self._spent = dict.fromkeys(KINDS, False)
+        self._loaded = store is None
+        self._unsaved = False
+
+    # ------------------------------------------------------------ the day
+    def _now_day(self) -> date:
+        return self._clock().astimezone(self.zone).date()
+
+    def _roll(self) -> date:
+        """The current day; a new day starts every count again. Call with `_lock` held."""
+        today = self._now_day()
+        if today != self._day:
+            self._day = today
+            self._used = dict.fromkeys(KINDS, 0)
+            self._spent = dict.fromkeys(KINDS, False)
+            # holds of queries still running are kept: they end with release or settle
+        return today
+
+    def resets_at(self, day: date) -> datetime:
+        nxt = day + timedelta(days=1)
+        return datetime(nxt.year, nxt.month, nxt.day, tzinfo=self.zone)
+
+    def _zone_name(self, day: date) -> str:
+        return self.zone.tzname(datetime(day.year, day.month, day.day)) or str(self.zone)
+
+    # ------------------------------------------------------------ figures
+    def limit(self, kind: str) -> int:
+        return self._limits[kind]
+
+    def used(self, kind: str) -> int:
+        with self._lock:
+            self._roll()
+            return self._used[kind]
+
+    def snapshot(self) -> DaySnapshot:
+        with self._lock:
+            day = self._roll()
+            return DaySnapshot(
+                day=day,
+                used=dict(self._used),
+                limits=dict(self._limits),
+                spent={k: self._spent[k] or self._used[k] >= self._limits[k] for k in KINDS},
+                loaded=self._loaded,
+                unsaved=self._unsaved,
+            )
+
+    # ------------------------------------------------------------ the store
+    def load(self) -> bool:
+        """Read today's figures from the store (at start, and before a read while unread). True
+        when read (or there is no store). Never lowers what this process already counted."""
+        if self.store is None:
+            with self._lock:
+                self._loaded = True
+            return True
+        try:
+            stored = self.store.load()
+        except Exception as exc:
+            log.error(
+                "BigQuery day account: could not be read (%s); no BigQuery read runs until it can",
+                type(exc).__name__,
+            )
+            return False
+        with self._lock:
+            today = self._roll()
+            if stored is not None and stored.day == today:
+                for k in KINDS:
+                    self._used[k] = max(self._used[k], int(stored.used.get(k, 0)))
+                    self._spent[k] = self._spent[k] or bool(stored.spent.get(k, False))
+            self._loaded = True
+        return True
+
+    def _save(self) -> bool:
+        """Save the latest figures. On failure the account is unsaved and reads stop until a
+        later save succeeds. Never saves before the day was read (that would overwrite a
+        stored count with a smaller one)."""
+        if self.store is None:
+            return True
+        with self._save_lock:
+            snap = self.snapshot()
+            if not snap.loaded:
+                return False
+            try:
+                self.store.save(snap)
+            except Exception as exc:
+                with self._lock:
+                    first = not self._unsaved
+                    self._unsaved = True
+                if first:
+                    log.error(
+                        "BigQuery day account: could not be saved (%s); no BigQuery read runs until it is",
+                        type(exc).__name__,
+                    )
+                return False
+            with self._lock:
+                was = self._unsaved
+                self._unsaved = False
+            if was:
+                log.warning("BigQuery day account: saved again; BigQuery reads resume")
+            return True
+
+    def _ready(self) -> None:
+        """Fail closed: the day must have been read and the last figures saved."""
+        with self._lock:
+            loaded, unsaved = self._loaded, self._unsaved
+        if not loaded and not self.load():
+            raise DayAccountUnavailable(
+                "the BigQuery day account could not be read; no BigQuery read runs until it can"
+            )
+        if unsaved and not self._save():
+            raise DayAccountUnavailable(
+                "the BigQuery day account could not be saved; no BigQuery read runs until it can"
+            )
+
+    # ------------------------------------------------------------ what the runner calls
+    def _refusal(self, kind: str, day: date, text: str) -> TotalBytesCapExceeded:
+        nxt = day + timedelta(days=1)
+        return TotalBytesCapExceeded(
+            f"{text} the day's {kind} allowance of {self._limits[kind]} ({SETTING[kind]}); {kind} reads "
+            f"stop until 00:00 {self._zone_name(nxt)} on {nxt.isoformat()}",
+            resets_at=self.resets_at(day),
+        )
+
+    def begin(self, kind: str, name: str) -> None:
+        """Before the dry run: refuse when the account is unread or unsaved, or the kind is
+        spent today (then no dry run is made)."""
+        self._ready()
+        with self._lock:
+            day = self._roll()
+            used = self._used[kind]
+            if not (self._spent[kind] or used >= self._limits[kind]):
+                return
+            newly = not self._spent[kind]
+            self._spent[kind] = True
+            exc = self._refusal(kind, day, f"{name}: today has used {used} bytes of")
+        if newly:
+            self._save()
+        raise exc
+
+    def admit(self, kind: str, name: str, dry_bytes: int, *, reserve: bool) -> None:
+        """After the dry run: refuse when the query would take the allowance past its limit
+        (counting the holds of queries still running); else, with `reserve`, hold its bytes."""
+        with self._lock:
+            day = self._roll()
+            used, held = self._used[kind], self._reserved[kind]
+            if used + held + dry_bytes <= self._limits[kind]:
+                if reserve:
+                    self._reserved[kind] = held + dry_bytes
+                return
+            newly = not self._spent[kind]
+            self._spent[kind] = True
+            exc = self._refusal(
+                kind, day, f"{name}: the dry run says {dry_bytes} bytes; with {used} used today and "
+                f"{held} held by running queries that passes"
+            )  # fmt: skip
+        if newly:
+            self._save()
+        raise exc
+
+    def settle(self, kind: str, reserved: int, used: int) -> None:
+        """A query ended: drop its hold, count what it used, and save."""
+        with self._lock:
+            self._roll()
+            self._reserved[kind] = max(0, self._reserved[kind] - reserved)
+            self._used[kind] += max(0, used)
+        self._save()
+
+    def release(self, kind: str, reserved: int) -> None:
+        """A query failed before it was billed: drop its hold."""
+        with self._lock:
+            self._reserved[kind] = max(0, self._reserved[kind] - reserved)
+
+
+def gb(n: int) -> str:
+    return f"{n / GB:.3f} GB"
+
+
+def describe(snap: DaySnapshot) -> str:
+    """One line for `--check` and the log: the day, each allowance and today's bytes."""
+    parts = [
+        f"{k} {gb(snap.used[k])} of {gb(snap.limits[k])} ({SETTING[k]})" + (" SPENT" if snap.spent[k] else "")
+        for k in KINDS
+    ]
+    state = "" if not snap.stopped else "; reads STOPPED (the day could not be read or saved)"
+    return f"BigQuery day {snap.day.isoformat()} (IST): " + "; ".join(parts) + state

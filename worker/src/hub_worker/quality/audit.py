@@ -24,7 +24,9 @@ re-read calls. The daily quote pass rate has its own warning already (`quote_pas
 Capacity rules: the step runs only outside working hours, never while the model is paused, never
 while the job queue has work that is due or running, and starts no new call after its time
 budget. A usage limit, lock or login problem pauses the queue exactly as the job runner does
-(`codex_paused_until`, queued jobs delayed) and stops the step.
+(`codex_paused_until`, queued jobs delayed) and stops the step. A fetch the BigQuery day account
+refuses (the day's transcript allowance used up, or the account not readable or savable) stops
+the step too and says so (`stop`: `bq_day_spent` or `bq_day_unsaved`).
 """
 
 from __future__ import annotations
@@ -51,6 +53,7 @@ from hub_worker.quality.sample import rank
 from hub_worker.quality.settings import AuditSettings
 from hub_worker.quality.shadow import TOKEN_KEYS
 from hub_worker.scheduler import WorkWindow
+from hub_worker.sources.bq_runner import DayAccountUnavailable, TotalBytesCapExceeded
 from hub_worker.sources.transcripts import TranscriptKey, TranscriptSource
 from hub_worker.workdays import ist_date
 
@@ -358,6 +361,12 @@ def run_weekly_audit(
                 got = source.fetch_text(
                     [c.key], call_window_start=(c.key.source_call_at or c.started_at) - FETCH_MARGIN
                 )
+            except TotalBytesCapExceeded:
+                log.warning("quality audit: the day's BigQuery transcript allowance is used up; stopping")
+                return close("bq_day_spent", audited)
+            except DayAccountUnavailable:
+                log.warning("quality audit: the BigQuery day account cannot be read or saved; stopping")
+                return close("bq_day_unsaved", audited)
             except Exception:
                 log.error("quality audit: the transcript source failed; stopping", exc_info=True)
                 return close("transcript_source_unavailable", audited)

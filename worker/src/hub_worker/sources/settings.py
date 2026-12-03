@@ -27,6 +27,11 @@ class BigQuerySettings:
     location: str
     # every query carries this cap and is refused by the dry run when it would scan more (4.7)
     max_bytes_billed: int
+    # the long-running worker: every transcript read of one IST day (the `transcripts` allowance
+    # of the day account, sources.bq_day; see TRANSCRIPT_DAY_MAX_BYTES_DEFAULT)
+    max_bytes_day: int = 40_000_000_000
+    # a one-shot command that reads transcripts (the quality gate): the total of one process
+    max_bytes_total: int = 20_000_000_000
 
 
 def checked_table(name: str, variable: str = "table") -> str:
@@ -56,6 +61,8 @@ def load_bigquery_settings(env: Mapping[str, str] | None = None) -> BigQuerySett
         credentials_path=creds,
         location=location,
         max_bytes_billed=_int(env, "HUB_BQ_MAX_BYTES_BILLED", 1_000_000_000, 10_000_000, 20_000_000_000),
+        max_bytes_day=transcript_day_max_bytes(env),
+        max_bytes_total=_int(env, "HUB_BQ_TOTAL_MAX_BYTES", 20_000_000_000, 10_000_000, 500_000_000_000),
     )
 
 
@@ -87,15 +94,46 @@ def load_bq_connection(env: Mapping[str, str] | None = None) -> BigQueryConnecti
 
 # The long-running worker's facts source has a per-day allowance instead of a per-process total:
 # the process runs all day, so a per-process total would stop the scheduled sync after a handful
-# of runs. Only the facts source counts against it (the transcript source has its own per-query
-# cap, HUB_BQ_MAX_BYTES_BILLED, and no daily allowance). The count lives in the process, so a
-# restart starts it again at zero. Sizing of this default, for the default schedule (HUB_FACTS_AT
+# of runs. It is the `facts` allowance of the worker's day account (sources.bq_day), which also
+# holds the `transcripts` allowance below and is saved in sync_state, so a restart continues the
+# day's count. Sizing of this default, for the default schedule (HUB_FACTS_AT
 # unset): at most 15 facts runs a day (on the hour from 08:00 to 21:00 IST, 14 runs, plus one
 # catch-up run at start), and a facts run scans about 2.5 GB, so a day's designed scan is about
 # 15 x 2.5 = 37.5 GB. Three times that, rounded down to 110 GB, leaves room for retries and a
 # restart while still stopping a view that suddenly scans far more on the same day. A schedule
 # with fewer HUB_FACTS_AT times should lower it the same way: (times + 1) x 2.5 GB x 3.
 DAY_MAX_BYTES_DEFAULT = 110_000_000_000
+
+# Every transcript read of one IST day: the detect poll, the job runner's text fetches, the
+# nightly sweep and the quality audit's fetches. Sized from the code's own numbers, as the bytes
+# of one poll on the real source are not known yet (measure them with `--poll-dry-run`):
+# - the poller runs every 5 minutes from 08:00 to 22:00 IST: 168 polls a day, each reading 48
+#   hours of partitions (HUB_POLL_WINDOW_H) of six small columns, never the text. Allowing each a
+#   tenth of its 1 GB per-query cap (HUB_BQ_MAX_BYTES_BILLED), 100 MB, is 16.8 GB;
+# - the same again for the text fetches (one per batch of up to 3 calls of one lead, pruned to
+#   that lead's blocks): 16.8 GB is 1,680 fetches at BigQuery's 10 MB minimum bill;
+# - the nightly sweep (one query over 60 days) and the audit's few fetches: a few GB at most;
+# about 36 GB in all, rounded up to 40 GB. Uncapped, the per-query cap alone allows 168 GB a day
+# for the polls, and with two job slots fetching up to 1 GB each a minute well over 1.5 TB: 40 GB
+# stays far under that. Production sets its own value (deploy/fly/fly.toml).
+TRANSCRIPT_DAY_MAX_BYTES_DEFAULT = 40_000_000_000
+
+
+def transcript_day_max_bytes(env: Mapping[str, str] | None = None) -> int:
+    env = os.environ if env is None else env
+    return _int(
+        env, "HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES", TRANSCRIPT_DAY_MAX_BYTES_DEFAULT, 10_000_000, 500_000_000_000
+    )
+
+
+def load_day_limits(env: Mapping[str, str] | None = None) -> dict[str, int]:
+    """The two allowances of the long-running worker's day account (sources.bq_day), read on
+    their own so a process without a facts source needs no other facts setting."""
+    env = os.environ if env is None else env
+    return {
+        "facts": _int(env, "HUB_BQ_DAY_MAX_BYTES", DAY_MAX_BYTES_DEFAULT, 10_000_000, 500_000_000_000),
+        "transcripts": transcript_day_max_bytes(env),
+    }
 
 
 @dataclass(frozen=True)

@@ -42,8 +42,13 @@ export function minutes(ms: number | null): string {
   return m < 1 ? "Under 1 min" : `${m} min`;
 }
 
+/** What happens to a failed call (worker job_runner and db/queue): any retries happen within
+ * minutes, before the call is marked failed; after that nothing retries it, not the data refresh
+ * either. Only a new transcript of the call starts a new analysis. */
+export const FAILED_DETAIL = "It will not be retried automatically. A new transcript of this call would be analysed.";
+
 /** The states that do not change again by themselves, so the list stops re-reading. A failed call
- * is retried at the next hourly sync, not within seconds, so it counts as settled here. */
+ * stays failed unless a new transcript arrives, so it counts as settled here. */
 export function isSettled(c: Pick<CallStateInput, "analysis_state">): boolean {
   return ["ready", "no_transcript", "not_eligible", "failed"].includes(c.analysis_state);
 }
@@ -74,7 +79,7 @@ export function callStateText(c: CallStateInput): CallStateText {
     case "no_transcript":
       return { label: "No transcript for this call", tone: "neu", detail: null };
     case "failed":
-      return { label: "Could not analyse this call", tone: "bad", detail: "Retrying at the next hourly sync." };
+      return { label: "Could not analyse this call", tone: "bad", detail: FAILED_DETAIL };
     case "not_eligible":
       return { label: "Not analysed", tone: "neu", detail: "This call does not qualify for analysis." };
   }

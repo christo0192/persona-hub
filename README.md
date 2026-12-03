@@ -162,8 +162,11 @@ match (below). Production runs five a day, `08:00,11:00,14:00,17:00,20:00`
 in working hours when the last good run (counted from the day's start at the earliest) is older
 than the longest gap between facts times, the window's start and stop counting as ends, plus one
 hour. That is 2 hours hourly, as before, and 4 hours for the production times, where one failed
-run is reported about an hour after its time. A restart shortly after a run waits for the next
-time; a restart after a missed time runs at once. Transcripts waiting for their lead or call
+run is reported about an hour after its time. The app's data-age line follows the same limit:
+the monitor records it with the times in `sync_state` (`facts` / `schedule`) at start-up and
+whenever the stored copy differs, and `api.data_freshness` turns amber past it and red past twice
+it or 6 hours, whichever is longer (`docs/api.md`). A restart shortly after a run waits for the
+next time; a restart after a missed time runs at once. Transcripts waiting for their lead or call
 row wait up to one gap for the next run. `--check` prints the times and the limit.
 
 Rules the job runner keeps: two slots never hold the same lead; the lease is extended every 60
@@ -235,16 +238,67 @@ IST (`HUB_BQ_DAY_MAX_BYTES`, 110 GB by default): the count starts again at midni
 refusal says it is the day's cap and when it resets. The default is sized for the hourly
 schedule (`HUB_FACTS_AT` unset): at most 15 facts runs a day (on the hour from 08:00 to 21:00,
 14 runs, plus one catch-up run at start) of about 2.5 GB each is about 37.5 GB; 110 GB is about
-three times that, room for retries and a restart. Fewer times need less, by the same rule
-(times plus one, times 2.5 GB, times three): production's five times use 45 GB
-(`deploy/fly/fly.toml`). Only facts queries count against it; the transcript poller's and job
-runner's reads have their per-query cap (`HUB_BQ_MAX_BYTES_BILLED`) and no daily allowance. The
-count is kept in the process, so a restart starts it again at zero. One-shot commands (`hub_worker.checks`, `--backfill-facts`,
+three times that, room for retries and a restart. Fewer times need less: production's five times
+(about 15 GB with the catch-up run) are given 25 GB (`deploy/fly/fly.toml`), tighter than three
+times because the day's count now survives a restart. It is the facts allowance of the worker's BigQuery day account
+("The BigQuery day account" below), which a restart keeps. One-shot commands (`hub_worker.checks`, `--backfill-facts`,
 `analysis_import pull-leads`) keep a total per process (`HUB_BQ_TOTAL_MAX_BYTES`, 20 GB by default). The bytes of each query
 go to the run's `sync_run` row under `bq`, with the bytes the day has used so far
 (`day_used_bytes`, `day_cap_bytes`). BigQuery 5xx, rate-limit and network errors are retried with the facts retry
 times; a query error (a renamed column, a refused query) fails the run at once. One run scans
 the leads view once: the ids it returns restrict the calls and activity queries.
+
+### The BigQuery day account
+
+The key that reads BigQuery is shared with other tools, so the long-running worker (the daytime
+loops and the nightly `--housekeeping`) counts every BigQuery read in one account per IST day,
+with two allowances so one kind of read cannot starve the other: facts queries
+(`HUB_BQ_DAY_MAX_BYTES`, above) and every transcript read, that is the detect poll, the job
+runner's text fetches, the nightly sweep and the quality audit's fetches
+(`HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES`, 40 GB by default). Transcript reads go through the same guarded
+runner as facts queries: one read-only `SELECT`, dry-run first, capped per query by
+`HUB_BQ_MAX_BYTES_BILLED`. A query that would take its allowance past the limit is refused, and
+from then on that kind is spent until 00:00 IST: every later read of it is refused without a dry
+run. While a query runs its dry-run bytes are held, so two threads cannot both take the last gap.
+
+The default of 40 GB comes from the code's own numbers, as the bytes of one poll on the real
+source are not measured yet: 168 polls a day (every 5 minutes from 08:00 to 22:00), each reading
+48 hours of partitions of six small columns, at a tenth of the 1 GB per-query cap is 16.8 GB;
+the same again for text fetches (1,680 at BigQuery's 10 MB minimum bill); a few GB for the sweep
+and the audit. Uncapped, the per-query cap alone allows 168 GB a day for the polls and over
+1.5 TB with two job slots fetching at the cap. Production sets the value explicitly
+(`deploy/fly/fly.toml`); measure one poll and adjust it:
+
+```powershell
+cd worker
+.venv\Scripts\python -m hub_worker --poll-dry-run   # dry runs only: no data read, nothing billed
+```
+
+It prints the bytes one detect poll and the nightly sweep would scan, and the polls of a working
+day at that size. A sensible allowance is about twice the day's polls plus a few GB.
+
+The day is saved in `sync_state` (lane `facts`, source `bq_day`: an existing row type the worker
+may write; the day, and per kind the bytes used, the limit and whether it is spent) after every
+query that used bytes and after a refusal, and read at start: a restart the same day continues
+the count, a new day starts at zero. Fail closed: until the day has been read, or after a save
+failed, no BigQuery read runs; each later read tries again first.
+
+When an allowance is used up (or the account cannot be read or saved):
+
+| Caller | What it does |
+|---|---|
+| facts sync | the run fails at once, as before (a refused query is not retried) |
+| detect poll | skips until 00:00 IST, saying so once; not a failed tick (while the account cannot be saved, each poll skips and tries again) |
+| job runner | a refused text fetch is treated like "source cannot be reached": no attempt counted, the calls wait until 00:00 IST (`last_error` `bq_day_spent`), or 2 minutes while the account cannot be saved (`bq_day_unsaved`) |
+| nightly sweep | skips: `{"skipped": "bq_day_spent"}` (or `bq_day_unsaved`) in the night's run row |
+| quality audit | stops: `stop` `bq_day_spent` (or `bq_day_unsaved`) |
+
+`/healthz` warns (200, never a 503) `bq_day_high` at 80% of either allowance, `bq_day_spent` when
+one is used up (a spent kind does not also count as high), and `bq_day_unsaved` while the day
+cannot be read or saved; the body carries `bq_day` and `bq_facts_used_gb`, `bq_facts_limit_gb`,
+`bq_transcripts_used_gb`, `bq_transcripts_limit_gb` (GB of 10^9 bytes). These are read from the
+account itself, so they show even while the monitor cannot read the database. `--check` prints
+both allowances and today's bytes (read only).
 
 Backfill (design 4.4 steps 1 to 4), with the worker stopped:
 
@@ -510,8 +564,9 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_BQ_LOCATION` | `US` | BigQuery location |
 | `HUB_BQ_MAX_BYTES_BILLED` | 1000000000 | byte cap of every transcript query (dry-run first) |
 | `HUB_BQ_FACTS_MAX_BYTES` | 5000000000 | byte cap of every facts and check query (dry-run first; at most 5 GB) |
-| `HUB_BQ_DAY_MAX_BYTES` | 110000000000 | bytes the long-running worker's facts source may use in one calendar day (IST); past it no facts query runs until midnight IST. Sized for hourly runs; production sets 45000000000 for its five (transcript reads do not count; a restart starts the count at zero) |
-| `HUB_BQ_TOTAL_MAX_BYTES` | 20000000000 | bytes one data checks run or one facts backfill may use in its process; past it no query runs |
+| `HUB_BQ_DAY_MAX_BYTES` | 110000000000 | bytes the long-running worker's facts source may use in one calendar day (IST); past it no facts query runs until midnight IST. Sized for hourly runs; production sets 45000000000 for its five. The facts allowance of the day account, which a restart keeps ("The BigQuery day account") |
+| `HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES` | 40000000000 | bytes every transcript read of the long-running worker (detect poll, text fetches, nightly sweep, quality audit) may use in one calendar day (IST); past it no transcript read runs until midnight IST. From the code's numbers; production sets its own, to be adjusted once one poll is measured (`--poll-dry-run`) |
+| `HUB_BQ_TOTAL_MAX_BYTES` | 20000000000 | bytes one one-shot command (a data checks run, a facts backfill, `pull-leads`, the quality gate's transcript reads) may use in its process; past it no query runs |
 | `HUB_FACTS_WORKING_MONTHS` | 6 | working set: leads whose latest cycle started, or that were dialled or sold, in this many months; also the first calls read |
 | `HUB_FACTS_ACTIVITY_BACKFILL_D` | 90 | days of CRM activity read when there is no watermark (and by the backfill) |
 | `HUB_FACTS_CALLS_KEEP` | `talked` | which calls get a row: `talked` (connected, connected for 3 minutes, or at least `HUB_FACTS_CALL_KEEP_MIN_MS` long; unanswered dials stay in BigQuery) or `all` (every dial). Changing it deletes nothing |

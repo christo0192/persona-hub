@@ -6,8 +6,9 @@ Use for every deploy of any part. Tick each line.
 
 1. The change is merged to `main`; the CI run on `main` is green (all jobs, including
    `worker-image` and the web job's CSP run).
-2. It is inside working hours (08:00 to 22:00 IST), not within 10 minutes of a full hour (the
-   facts sync), and someone can watch for an hour after.
+2. It is inside working hours (08:00 to 22:00 IST), not within 10 minutes of a facts sync time
+   (`HUB_FACTS_AT` in `deploy/fly/fly.toml`; unset: every full hour), and someone can watch for an
+   hour after.
 3. Database change? Follow [production-migration.md](production-migration.md) first (dump, then
    deploy-db), before the app or worker that needs it.
 4. Model CLI version change (`deploy/worker/codex/` and `CODEX_VERSION` in the Dockerfile)?

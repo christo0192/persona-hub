@@ -123,7 +123,7 @@ the conditions (counts and times only) and its `/healthz` answers:
 
 | Warning (alert message) | Means | Do |
 |---|---|---|
-| `facts_stale`: no successful facts sync for N minutes | In working hours, with a facts source configured, no facts run succeeded within `HUB_HEALTH_FACTS_MAX_AGE_S` (2 hours; counted from the day's start, so the night does not count). | Ops page, the facts runs: the error of the last failed run. A query error (a renamed column, a refused query, the day's BigQuery cap) needs a fix or waits for the next day; a network error usually clears by itself. |
+| `facts_stale`: no successful facts sync for N minutes | In working hours, with a facts source configured, no facts run succeeded within `HUB_HEALTH_FACTS_MAX_AGE_S` (unset: the longest gap between `HUB_FACTS_AT` times plus one hour: 2 hours when hourly, 4 hours in production; counted from the day's start, so the night does not count). The app's data-age line turns amber past the same limit. | Ops page, the facts runs: the error of the last failed run. A query error (a renamed column, a refused query, the day's BigQuery cap) needs a fix or waits for the next day; a network error usually clears by itself. |
 | `queue_waiting`: a call has waited N minutes for analysis while the model is not paused | The oldest waiting job is older than `HUB_HEALTH_QUEUE_MAX_WAIT_S` (30 minutes) and claiming is not paused. | Ops page: failed and delayed jobs; `fly logs` for the job runner. |
 | `model_health_failing`: the model health check is failing: <status> | The last model health record is not `ok` (`auth`: log the CLI in again, [model-cli-login.md](model-cli-login.md); `limited`: [model-subscription-locked.md](model-subscription-locked.md)). | As the status says. |
 | `monitor_stale`: the worker could not read its status for N minutes | The minute's reading failed (usually the database). | `fly logs`; Supabase status. |
@@ -155,9 +155,10 @@ then visible on `/healthz` inside the machine (`fly ssh console`, then
 
 The production database starts on the hosted **free plan**: a 500 MB database limit, past which
 the project turns read-only and the app stops (see the table above). The worker measures
-`pg_database_size` at the end of every facts run (the hourly sync and every batch of the facts
-backfill, the two writers that make it grow fast) with the five largest tables, stores it in
-`sync_state` (`facts` / `db_size`) and the run's `sync_run` row, and `/healthz` warns
+`pg_database_size` at the end of every facts run (the sync at the `HUB_FACTS_AT` times and every
+batch of the facts backfill, the two writers that make it grow fast) with the five largest
+tables, stores it in `sync_state` (`facts` / `db_size`) and the run's `sync_run` row, and
+`/healthz` warns
 `db_size_high` at 70% and `db_size_critical` at 85% (never a 503: a restart cannot shrink a
 database). The Ops page shows it in the "Database size" card. A megabyte here is 1,048,576
 bytes, as Postgres prints it; if the plan counts 1,000,000-byte megabytes its limit is about 5%

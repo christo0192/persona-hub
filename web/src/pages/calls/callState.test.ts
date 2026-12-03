@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { callStateText, isSettled, minutes, type CallStateInput } from "./callState";
+import { callStateText, FAILED_DETAIL, isSettled, minutes, type CallStateInput } from "./callState";
 
 // 07:10 UTC is 12:40 IST.
 const base: CallStateInput = { analysis_state: "logged", delayed: false, started_at: "2026-12-02T07:10:00Z", duration_ms: 15 * 60_000 };
@@ -39,8 +39,10 @@ describe("call state wording (design 11.5)", () => {
     expect(callStateText({ ...base, analysis_state: "failed" })).toEqual({
       label: "Could not analyse this call",
       tone: "bad",
-      detail: "Retrying at the next hourly sync.",
+      detail: "It will not be retried automatically. A new transcript of this call would be analysed.",
     });
+    // no promise of a retry at the next refresh: nothing retries a failed call, whatever the schedule
+    expect(FAILED_DETAIL).not.toMatch(/hour|sync|refresh|retrying/i);
     expect(callStateText({ ...base, analysis_state: "not_eligible" }).label).toBe("Not analysed");
   });
 
