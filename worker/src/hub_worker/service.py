@@ -16,7 +16,10 @@ Loops (the table of design 7.12):
 - monitor, every minute, also outside working hours: reads the conditions /healthz reports as
   warnings (facts age, the oldest waiting job, the model's pause and health record, today's quote
   pass rate, a burst of lead opens, the last access check, the database size the last facts run
-  measured; see health and db_size).
+  measured; see health and db_size). Its first tick (at start-up) and any later tick that finds
+  the stored copy different also record the facts schedule in sync_state (lane facts, source
+  schedule: the facts_stale limit /healthz uses and the facts times), which api.data_freshness
+  reads for the app's data-age line (`facts_schedule`).
 
 Housekeeping (`--housekeeping`), in order, each step on its own (a failure is logged and the next
 step runs): the late transcript sweep (60 days), a re-check of open seen rows, `approach_stat`
@@ -38,7 +41,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
@@ -65,7 +68,12 @@ from hub_worker.scheduler import (
     default_loops,
     slot_passed_since,
 )
-from hub_worker.sources.bq_runner import is_transient_source_error
+from hub_worker.sources.bq_day import DayAccount
+from hub_worker.sources.bq_runner import (
+    DayAccountUnavailable,
+    TotalBytesCapExceeded,
+    is_transient_source_error,
+)
 from hub_worker.sources.facts import FactsSource
 from hub_worker.sources.transcripts import TranscriptSource
 from hub_worker.stats import write_approach_stats, write_persona_stats
@@ -78,6 +86,11 @@ from hub_worker.workdays import IST
 log = get_logger(__name__)
 
 LANES = ("facts", "analysis", "housekeeping")
+
+# The sync_state row api.data_freshness reads (20261209001600_freshness_follows_schedule): the
+# facts lane's limit and times. The database takes the limit only from 1800 to 43200 seconds.
+SCHEDULE_LANE = "facts"
+SCHEDULE_SOURCE = "schedule"
 
 
 # What the monitor loop reads, through the worker's views: counts and times only.
@@ -127,6 +140,9 @@ class Sources:
     # the nightly export's destination (not a source; configured in the same private file).
     # None: not configured, the export step says so and does nothing
     exports: AppTableExport | None = None
+    # the BigQuery day account both real sources count against (sources.bq_day); None with
+    # sources that read no BigQuery (tests, the in-memory sources)
+    bq_day: DayAccount | None = None
 
 
 class MaskerCache:
@@ -209,6 +225,8 @@ class Service:
         self._wait = wait
         self._facts_reported = False
         self.last_health: Any = None
+        # the detect poll skips until this time: the day's transcript allowance is used up
+        self._poll_paused_until: datetime | None = None
         self.monitor: MonitorReading | None = None  # read by /healthz, set by the monitor loop
         self.monitor_limits = MonitorLimits(
             settings.health_facts_max_age_s,
@@ -258,8 +276,28 @@ class Service:
 
     # ------------------------------------------------------------ loop bodies
     def poll(self, ctx: LoopContext) -> None:
-        with self.connect() as conn:
-            poller.poll(conn, self.sources.transcripts, self.poller_settings)
+        """One detect poll. When the day's transcript allowance is used up the poll skips until it
+        resets (00:00 IST), saying so once, and never counts as a failed tick; while the day
+        account cannot be read or saved, each poll skips (no BigQuery read runs then)."""
+        now = datetime.fromtimestamp(self._clock(), UTC)
+        if self._poll_paused_until is not None:
+            if now < self._poll_paused_until:
+                return
+            self._poll_paused_until = None
+            log.info("transcript poll: the day's transcript allowance has reset; polling again")
+        try:
+            with self.connect() as conn:
+                poller.poll(conn, self.sources.transcripts, self.poller_settings)
+        except TotalBytesCapExceeded as exc:
+            if exc.resets_at is None:
+                raise
+            self._poll_paused_until = exc.resets_at
+            log.warning(
+                "transcript poll: the day's BigQuery transcript allowance is used up; polls skip until %s",
+                exc.resets_at.isoformat(),
+            )
+        except DayAccountUnavailable:
+            log.warning("transcript poll: skipped, the BigQuery day account cannot be read or saved")
 
     def run_jobs(self, ctx: LoopContext) -> None:
         self.runner.tick(ctx.stopping, ctx.beat)
@@ -331,7 +369,8 @@ class Service:
     def read_monitor(self, ctx: LoopContext | None = None) -> MonitorReading:
         """Read the conditions /healthz reports (design 4.7 alerts) and keep them for it. Ages
         count from today's working-hours start at the earliest, so the night does not count as
-        a stale facts lane or a long wait. Counts and times only."""
+        a stale facts lane or a long wait. Counts and times only. Also records the facts schedule
+        when the stored copy differs (`record_facts_schedule`), after the reading is kept."""
         with self.connect() as conn, transaction(conn):
             row = conn.execute(_MONITOR_SQL).fetchone()
             paused, until = queue.paused_until(conn)
@@ -339,6 +378,10 @@ class Service:
             burst = conn.execute(
                 "select worker.lead_open_burst(%s)", [self.settings.health_lead_opens_max]
             ).fetchone()[0]  # type: ignore[index]
+            stored = conn.execute(
+                "select detail from worker.sync_state where lane = %s and source = %s",
+                [SCHEDULE_LANE, SCHEDULE_SOURCE],
+            ).fetchone()
         assert row is not None and quotes is not None
         now, facts_ok, waiting, oldest, health_status, health_at, access_status, access_diffs = row[:8]
         quality_persona_low, quality_recall_low, size_bytes, size_at = row[8:]
@@ -376,7 +419,32 @@ class Service:
             db_size_age_s=age(size_at, from_start=False),
         )
         self.monitor = reading
+        if stored is None or stored[0] != self.facts_schedule():
+            self.record_facts_schedule()
         return reading
+
+    def facts_schedule(self) -> dict[str, Any]:
+        """The facts schedule as api.data_freshness reads it: `facts_max_age_s`, the facts_stale
+        limit /healthz uses (Settings.health_facts_max_age_s, in whole seconds), and `times`, the
+        facts times (IST, HH:MM). Nothing secret."""
+        return {
+            "facts_max_age_s": round(self.settings.health_facts_max_age_s),
+            "times": [t.strftime("%H:%M") for t in facts_times(self.settings)],
+        }
+
+    def record_facts_schedule(self) -> bool:
+        """Write `facts_schedule()` to sync_state (lane facts, source schedule; no watermark).
+        Returns True when the stored row changed. The monitor calls it at start-up and whenever
+        the stored copy differs (a new HUB_FACTS_AT or limit, a row removed by hand)."""
+        schedule = self.facts_schedule()
+        with self.connect() as conn, transaction(conn):
+            changed = bookkeeping.put_state(
+                conn, SCHEDULE_LANE, SCHEDULE_SOURCE, watermark=None, detail=schedule
+            )
+        if changed:
+            log.info("facts schedule recorded: %s, facts_stale after %d s", ",".join(schedule["times"]),
+                     schedule["facts_max_age_s"])  # fmt: skip
+        return changed
 
     def reclaim(self, ctx: LoopContext) -> None:
         # design 7.12: the lock belongs to a session; if that session died another process may
@@ -405,9 +473,18 @@ class Service:
 
     # ------------------------------------------------------------ housekeeping
     # Each step returns a small dict of counts, written to the night's sync_run row.
-    def sweep(self) -> dict[str, int]:
-        with self.connect() as conn:
-            r = poller.poll(conn, self.sources.transcripts, self.poller_settings, sweep=True)
+    def sweep(self) -> dict[str, Any]:
+        """The late-transcript sweep. When the day's transcript allowance is used up, or the day
+        account cannot be read or saved, it skips and says so (not a failed step)."""
+        try:
+            with self.connect() as conn:
+                r = poller.poll(conn, self.sources.transcripts, self.poller_settings, sweep=True)
+        except TotalBytesCapExceeded:
+            log.warning("late transcript sweep: skipped, the day's BigQuery transcript allowance is used up")
+            return {"skipped": "bq_day_spent"}
+        except DayAccountUnavailable:
+            log.warning("late transcript sweep: skipped, the BigQuery day account cannot be read or saved")
+            return {"skipped": "bq_day_unsaved"}
         return {"detected": r.detected, "new_rows": r.new_rows, "jobs_created": r.jobs_created,
                 "still_open": r.still_open, "waiting_for_call": r.waiting_for_call,
                 "closed_call_not_loaded": r.closed_call_not_loaded}  # fmt: skip

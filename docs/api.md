@@ -108,8 +108,14 @@ null for a leadership or admin account with no HR row. `reports` counts active d
 
 For the header line (design 4.8). Not logged.
 `{server_time, today, facts_as_of, facts_age_minutes, facts_level, facts_last_run_status,
-analysed_through, analysis_waiting, analysis_delayed, maintenance}`. `facts_level` is `fresh`,
-`amber` (over 2 hours) or `red` (over 6 hours, or never).
+analysed_through, analysis_waiting, analysis_delayed, maintenance}`. `facts_level` follows the
+worker's facts schedule (`HUB_FACTS_AT`): `amber` when the last good facts run is older than the
+`facts_stale` limit the worker records in `sync_state` (`facts` / `schedule`: `{facts_max_age_s,
+times}`; the longest gap between the facts times plus one hour: 2 hours when hourly, 4 hours in
+production), `red` when older than twice that limit or 6 hours, whichever is longer, or never
+loaded; otherwise `fresh`. Ages compare in whole minutes (`facts_age_minutes`). With no recorded
+limit, or one that is not a number from 1800 to 43200 seconds (30 minutes to 12 hours), the
+limits are 2 and 6 hours.
 
 ### `home_counts()`
 
@@ -626,6 +632,9 @@ name, app_role, action, lead_id, filters, rows_returned`. Reading the log is its
   measured_at}`, or `{error}` when the measurement failed. No row when the watch is off
   (`HUB_DB_SIZE_LIMIT_MB=0`) or nothing was measured yet. The Ops page shows it in its own
   "Database size" card. A megabyte here is 1,048,576 bytes.
+  The row `facts` / `schedule` (no watermark) is the worker's facts schedule, written at start-up
+  and whenever the stored copy differs: `detail` = `{facts_max_age_s, times}` (the `facts_stale`
+  limit in seconds and the IST times `HH:MM`); `data_freshness` reads its limit.
 - `model`: `paused`, `paused_until` (null when not paused or paused with no end),
   `health` (`{last_ok_at, updated_at, detail}` of the model health check, or null)
 - `queue`: `by_state` (queued, running, delayed, done, failed, skipped),

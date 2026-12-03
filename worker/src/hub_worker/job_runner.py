@@ -13,6 +13,9 @@ Per batch:
   removed (skipped), or the call belongs to another lead now (failed).
 - The text is fetched through the transcript source, bounded by the source's partition column.
   When the source cannot be reached, the jobs are delayed a little without counting an attempt.
+  A fetch the BigQuery day account refuses is treated the same way: with the day's transcript
+  allowance used up the jobs wait until it resets (00:00 IST, reason `bq_day_spent`); while the
+  account cannot be read or saved, a little (`bq_day_unsaved`).
   A transcript the source no longer returns is retried with the queue's backoff (then failed),
   never taken for "no transcript".
 - While the model runs, a heartbeat on its own connection extends the leases every 60 seconds.
@@ -50,6 +53,7 @@ from hub_worker.db import queue, results
 from hub_worker.db.queue import DEFAULT_RETRY_DELAYS_S, Batch, Job
 from hub_worker.db.results import LeaseLost, QueuePolicy
 from hub_worker.logs import get_logger, ref
+from hub_worker.sources.bq_runner import DayAccountUnavailable, TotalBytesCapExceeded
 from hub_worker.sources.transcripts import TranscriptSource, fetch_window_start
 from hub_worker.sync.poller import transcript_keys
 
@@ -355,10 +359,23 @@ class JobRunner:
             try:
                 wanted = [keys[j.call_id] for j in fetchable]
                 texts = self._source.fetch_text(wanted, call_window_start=fetch_window_start(wanted))
-            except Exception:
-                log.error("transcript source failed; the batch's calls wait a little", exc_info=True)
+            except Exception as exc:
                 until = self._clock() + timedelta(seconds=self.settings.fetch_retry_s)
-                results.delay_batch(conn, batch, fetchable, until, "transcript_source_unavailable")
+                reason = "transcript_source_unavailable"
+                if isinstance(exc, TotalBytesCapExceeded):
+                    # the day's transcript allowance is used up: wait for it to reset, no attempt
+                    reason = "bq_day_spent"
+                    if exc.resets_at is not None:
+                        until = max(until, exc.resets_at)
+                    log.warning("transcript fetch refused: the day's BigQuery transcript allowance is used "
+                                "up; the batch's calls wait until %s", until.isoformat())  # fmt: skip
+                elif isinstance(exc, DayAccountUnavailable):
+                    reason = "bq_day_unsaved"
+                    log.warning("transcript fetch refused: the BigQuery day account cannot be read or saved; "
+                                "the batch's calls wait a little")  # fmt: skip
+                else:
+                    log.error("transcript source failed; the batch's calls wait a little", exc_info=True)
+                results.delay_batch(conn, batch, fetchable, until, reason)
                 actions = self._settle(conn, batch, settled, lead_id)
                 actions["source_delayed"] += len(fetchable)
                 return actions

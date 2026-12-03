@@ -1,5 +1,11 @@
 """The real transcript source on BigQuery (design 7.3). Thin on purpose: two parameterised
-queries, each dry-run first and capped by `maximum_bytes_billed`.
+queries, run through the guarded runner (`bq_runner.BigQueryRunner`): one read-only SELECT each,
+dry-run first, capped by `maximum_bytes_billed` (HUB_BQ_MAX_BYTES_BILLED) and counted.
+
+In the long-running worker the runner counts against the `transcripts` allowance of the day
+account (`sources.bq_day`, HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES), shared by the detect poll, the job
+runner's text fetches, the nightly sweep and the quality audit. Built without a runner (the
+quality gate, a one-shot command) it counts per process against HUB_BQ_TOTAL_MAX_BYTES.
 
 The BigQuery library is imported only when a client is first needed, so nothing else in the
 worker, its tests or CI needs it (install the `bigquery` extra on the worker machine).
@@ -15,8 +21,14 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
+from hub_worker.sources.bq_runner import BigQueryRunner, BytesCapExceeded, LazyGoogleClient, Param
 from hub_worker.sources.settings import BigQuerySettings, checked_table
 from hub_worker.sources.transcripts import TranscriptKey, TranscriptRow, TranscriptText
+
+__all__ = ["BigQueryTranscriptSource", "BytesCapExceeded"]
+
+DETECT = "transcript_detect"
+FETCH = "transcript_text"
 
 # Detect: small columns only, never the text. Partition filter on the source call time with a
 # lower bound and no upper bound (B1); the watermark filter with its overlap is applied by the
@@ -41,66 +53,38 @@ WHERE hubspot_call_datetime >= @call_window_start
 """
 
 
-class BytesCapExceeded(RuntimeError):
-    """The dry run says the query would scan more than the configured cap."""
+def _detect_params(call_window_start: datetime, processed_after: datetime | None) -> list[Param]:
+    return [
+        Param("call_window_start", "TIMESTAMP", call_window_start),
+        Param("processed_after", "TIMESTAMP", processed_after),
+    ]
 
 
 class BigQueryTranscriptSource:
-    def __init__(self, settings: BigQuerySettings, client: Any | None = None) -> None:
+    """`TranscriptSource` over BigQuery. `runner`: the guarded runner to use (the long-running
+    worker passes one on its day account); without it one is built that counts per process.
+    `client`: a `bq_runner.BigQueryClient` for that built runner (tests pass a fake)."""
+
+    def __init__(
+        self, settings: BigQuerySettings, client: Any | None = None, *, runner: BigQueryRunner | None = None
+    ) -> None:
         self._settings = settings
         self._table = checked_table(settings.transcript_table)
-        self._client = client
-
-    def _bq(self) -> Any:
-        if self._client is None:
-            from google.cloud import bigquery  # lazy: an optional dependency
-
-            credentials = None
-            if self._settings.credentials_path is not None:
-                from google.oauth2 import service_account
-
-                # a query is a job, and inserting a job (even a dry run) needs the bigquery scope;
-                # the read-only scope is refused with 403. Read-only use is enforced by the key's
-                # roles and by the fixed SELECT text here.
-                credentials = service_account.Credentials.from_service_account_file(
-                    str(self._settings.credentials_path),
-                    scopes=["https://www.googleapis.com/auth/bigquery"],
-                )
-            self._client = bigquery.Client(
-                project=self._settings.project, credentials=credentials, location=self._settings.location
+        if runner is None:
+            if client is None:
+                client = LazyGoogleClient(settings.project, settings.credentials_path, settings.location)
+            runner = BigQueryRunner(
+                client,
+                settings.location,
+                settings.max_bytes_billed,
+                settings.max_bytes_total,
+                keep_stats=False,
             )
-        return self._client
-
-    def _run(self, sql: str, params: list[Any]) -> list[Any]:
-        from google.cloud import bigquery
-
-        client = self._bq()
-        dry = client.query(
-            sql,
-            job_config=bigquery.QueryJobConfig(query_parameters=params, dry_run=True, use_query_cache=False),
-        )
-        if (dry.total_bytes_processed or 0) > self._settings.max_bytes_billed:
-            raise BytesCapExceeded(
-                f"query would scan {dry.total_bytes_processed} bytes, over the cap of "
-                f"{self._settings.max_bytes_billed}"
-            )
-        job = client.query(
-            sql,
-            job_config=bigquery.QueryJobConfig(
-                query_parameters=params, maximum_bytes_billed=self._settings.max_bytes_billed
-            ),
-        )
-        return list(job.result())
+        self.runner = runner
 
     def detect(self, *, call_window_start: datetime, processed_after: datetime | None) -> list[TranscriptRow]:
-        from google.cloud import bigquery
-
-        rows = self._run(
-            _DETECT_SQL.format(table=self._table),
-            [
-                bigquery.ScalarQueryParameter("call_window_start", "TIMESTAMP", call_window_start),
-                bigquery.ScalarQueryParameter("processed_after", "TIMESTAMP", processed_after),
-            ],
+        rows = self.runner.query(
+            DETECT, _DETECT_SQL.format(table=self._table), _detect_params(call_window_start, processed_after)
         )
         return [
             TranscriptRow(
@@ -115,23 +99,27 @@ class BigQueryTranscriptSource:
             if r["call_id"] is not None and r["transcript_id"] is not None
         ]
 
+    def detect_dry_run(self, *, call_window_start: datetime, processed_after: datetime | None) -> int:
+        """The bytes one detect query would scan, from a dry run: nothing is read or billed. The
+        partition bound decides the bytes; `processed_after` prunes nothing."""
+        return self.runner.dry_run(
+            DETECT, _DETECT_SQL.format(table=self._table), _detect_params(call_window_start, processed_after)
+        )
+
     def fetch_text(
         self, keys: Sequence[TranscriptKey], *, call_window_start: datetime
     ) -> dict[tuple[str, str], TranscriptText]:
-        from google.cloud import bigquery
-
         if not keys:
             return {}
         wanted = {(k.call_id, k.transcript_id): k for k in keys}
-        rows = self._run(
+        rows = self.runner.query(
+            FETCH,
             _FETCH_SQL.format(table=self._table),
             [
-                bigquery.ScalarQueryParameter("call_window_start", "TIMESTAMP", call_window_start),
-                bigquery.ArrayQueryParameter("hubspot_ids", "STRING", sorted({k.hubspot_id for k in keys})),
-                bigquery.ArrayQueryParameter("call_ids", "STRING", sorted({k.call_id for k in keys})),
-                bigquery.ArrayQueryParameter(
-                    "transcript_ids", "STRING", sorted({k.transcript_id for k in keys})
-                ),
+                Param("call_window_start", "TIMESTAMP", call_window_start),
+                Param("hubspot_ids", "STRING", sorted({k.hubspot_id for k in keys}), array=True),
+                Param("call_ids", "STRING", sorted({k.call_id for k in keys}), array=True),
+                Param("transcript_ids", "STRING", sorted({k.transcript_id for k in keys}), array=True),
             ],
         )
         out: dict[tuple[str, str], TranscriptText] = {}

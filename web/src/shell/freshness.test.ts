@@ -34,16 +34,30 @@ describe("freshnessLine (design 4.8)", () => {
     expect(freshnessLine({ ...base, analysis_waiting: 0, analysis_delayed: 3 }).analysis).toBe("Calls analysed up to 14:35, 3 delayed");
   });
 
-  it("turns amber over 2 hours", () => {
-    const f = freshnessLine({ ...base, facts_level: "amber", facts_age_minutes: 150 });
+  it("takes the level from the server, whatever the age", () => {
+    // the server's limits follow the worker's schedule: 150 minutes is fresh with refreshes 3 hours
+    // apart (limit 4 hours) and amber when hourly (limit 2 hours)
+    expect(freshnessLine({ ...base, facts_level: "fresh", facts_age_minutes: 150 }).level).toBe("fresh");
+    expect(freshnessLine({ ...base, facts_level: "amber", facts_age_minutes: 150 }).level).toBe("amber");
+  });
+
+  it("is amber past the schedule's limit, without a warning", () => {
+    const f = freshnessLine({ ...base, facts_level: "amber", facts_age_minutes: 250 });
     expect(f.level).toBe("amber");
     expect(f.warning).toBeNull();
   });
 
-  it("turns red over 6 hours and says the data may be out of date", () => {
-    const f = freshnessLine({ ...base, facts_level: "red", facts_age_minutes: 400 });
+  it("is red past twice the limit or 6 hours and says the data may be out of date", () => {
+    const f = freshnessLine({ ...base, facts_level: "red", facts_age_minutes: 500 });
     expect(f.level).toBe("red");
     expect(f.warning).toBe("Data may be out of date");
+  });
+
+  it("never names how often the data is refreshed", () => {
+    for (const facts_level of ["fresh", "amber", "red"] as const) {
+      const f = freshnessLine({ ...base, facts_level });
+      expect([f.facts, f.analysis, f.warning].join(" ")).not.toMatch(/hour|daily|every|times a day/i);
+    }
   });
 
   it("is red when the facts were never loaded", () => {

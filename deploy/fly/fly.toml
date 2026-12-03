@@ -25,11 +25,18 @@ kill_timeout = 90
   # each run scans the same large amount of the source whatever changed, so production runs five
   # a day. /healthz warns facts_stale after the longest gap (3 hours) plus one hour: 4 hours.
   HUB_FACTS_AT = "08:00,11:00,14:00,17:00,20:00"
-  # The facts source's BigQuery allowance per IST day, sized for this schedule as the default is
-  # for the hourly one: 5 runs plus one catch-up run at start, about 2.5 GB each, is about 15 GB;
-  # three times that leaves room for retries and a restart and stops a runaway day. Transcript
-  # reads do not count against it (they have only their per-query cap, HUB_BQ_MAX_BYTES_BILLED).
-  HUB_BQ_DAY_MAX_BYTES = "45000000000"
+  # The facts source's BigQuery allowance per IST day: 5 runs plus one catch-up run at start,
+  # about 2.5 GB each, is about 15 GB; 25 GB leaves room for a few repeats and stops a runaway
+  # day. It is one of the two allowances of the worker's BigQuery day account, saved in
+  # sync_state (facts / bq_day) so a restart continues the day's count.
+  HUB_BQ_DAY_MAX_BYTES = "25000000000"
+  # Every transcript read of one IST day: the detect poll, the job runner's text fetches, the
+  # nightly sweep and the quality audit. Set after measuring the source with
+  # `python -m hub_worker --poll-dry-run`: the 168 polls of a day together scan well under 1 GB
+  # and the sweep far less; text fetches are billed at least 10 MB each, so a few hundred a day
+  # are a few GB. 5 GB is roughly twice a busy day and far under what the 1 GB per-query cap
+  # alone would allow. Measure again and raise it if `bq_day_high` shows on ordinary days.
+  HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES = "5000000000"
   # Set in the image and repeated here for clarity: the worker listens for the health check on
   # every interface of the machine's private network; nothing is published to the internet.
   HUB_HEALTH_HOST = "0.0.0.0"

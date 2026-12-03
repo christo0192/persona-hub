@@ -1,9 +1,12 @@
 /**
  * The data-age line in the page header (design 4.8):
  *   "Status and calls as of 14:00"   "Calls analysed up to 14:35, 2 waiting"
- * Amber when the facts lane is over 2 hours old, red over 6 hours with "Data may be out of date".
- * The level comes from the server (data_freshness().facts_level); times are shown in IST, with the
- * date when it is not today.
+ * The words name the time of the last refresh, never how often the data is refreshed: the worker's
+ * schedule is a setting (HUB_FACTS_AT; hourly by default, five times a day in production). The
+ * level comes from the server (data_freshness().facts_level), which follows that schedule: amber
+ * once the facts are older than the worker's facts_stale limit (the longest gap between refreshes
+ * plus one hour), red past twice that or 6 hours, whichever is longer, with "Data may be out of
+ * date". Times are shown in IST, with the date when it is not today.
  */
 import type { DataFreshness } from "../api/types";
 import { fmt, istDate, shortDayOf, timeIst } from "../lib/format";
