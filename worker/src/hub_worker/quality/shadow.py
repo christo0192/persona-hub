@@ -14,8 +14,9 @@ stops the lead at once: nothing of it is kept, and the caller stops the run.
 
 What is kept per call: the outcome; the masked text (only text the masking gate would release:
 none of the original) and the masking counts per tag; the call's analysis card and checks; its
-items, promises and promise resolutions; the persona after the call; the story when that call
-wrote it. Per model run: status, seconds and tokens.
+items, advisor factors, promises and promise resolutions; the persona after the call; the story
+and the note on why the lead has not enrolled when that call wrote them. Per model run: status,
+seconds and tokens.
 """
 
 from __future__ import annotations
@@ -36,6 +37,8 @@ from hub_worker.quality.folder import LEAD_FORMAT
 from hub_worker.quality.replay import LeadReplay
 
 TOKEN_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
+# what a record keeps of the note on why the lead has not enrolled
+NOTE_KEYS = ("side", "lead_reason", "advisor_reason", "reasoning", "confidence", "as_of_call_id", "stale")
 
 
 def utc_now() -> datetime:
@@ -107,20 +110,25 @@ def _masked(masker: RecordingMasker, raw: str | None) -> dict[str, Any]:
 
 def _ready_record(c: PlannedCall, ws: WriteSet) -> dict[str, Any]:
     ca = next(r for r in ws.call_analysis if r.call_id == c.call_id)
-    story = None
+    story = note = None
     if ws.lead_insight is not None:
         s = ws.lead_insight.card.get("story")
         if isinstance(s, Mapping) and s.get("as_of_call_id") == c.call_id:
             story = {"text": s.get("text"), "what_changed": s.get("what_changed")}
+        n = ws.lead_insight.not_enrolled
+        if isinstance(n, Mapping) and n.get("as_of_call_id") == c.call_id and not n.get("stale"):
+            note = {k: n.get(k) for k in NOTE_KEYS}
     return {
         "persona_before": ca.persona_before,
         "persona_after": ca.persona_after,
         "card": ca.card,
         "checks": ca.checks,
         "items": [it.columns() for it in ws.lead_items if it.call_id == c.call_id],
+        "advisor_factors": [f.columns() for f in ws.advisor_factors if f.call_id == c.call_id],
         "promises": [p.columns() for p in ws.promises if p.call_id == c.call_id],
         "resolutions": [r.columns() for r in ws.promise_resolutions if r.resolved_by_call_id == c.call_id],
         "story": story,
+        "not_enrolled": note,
     }
 
 
@@ -244,6 +252,9 @@ def read_lead(
             "as_of_call_id": s.get("as_of_call_id"),
             "stale": s.get("stale"),
         }
+    note = None
+    if isinstance(replay.not_enrolled, Mapping):
+        note = {k: replay.not_enrolled.get(k) for k in NOTE_KEYS}
     read = LeadRead(complete=True, runs=runs)
     tokens = read.tokens
     read.record = {
@@ -258,6 +269,7 @@ def read_lead(
         "runs": runs,
         "final": final,
         "story": story,
+        "not_enrolled": note,
         "ready_calls": sum(1 for r in records.values() if r["outcome"] == "ready"),
         "tokens": {k: tokens.get(k, 0) for k in TOKEN_KEYS},
     }

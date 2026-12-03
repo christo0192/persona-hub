@@ -1,27 +1,36 @@
 /**
  * The Overview tab. Top: the lead story (design 7.6), or the earlier `situation` paragraph, or
- * the per-call one-line timeline. Below: the quoted items by kind with the call they came
- * from, the skill gaps (the lead's side set against the advisor's), the objection exchanges
- * ("Objections so far"), pay quotes when the card has them, and the lead's latest calls with
- * their analysis state.
+ * the per-call one-line timeline; then, for a lead that has not enrolled, the AI's assessment of
+ * why ("Why this lead was lost" or "What is holding this lead back") with its evidence. Below:
+ * the quoted items by kind with the call they came from, what the advisor said or did not do on
+ * each call (kept apart from what the lead said), the skill gaps (the lead's side set against the
+ * advisor's), the objection exchanges ("Objections so far"), pay quotes when the card has them,
+ * and the lead's latest calls with their analysis state.
  */
+import { Link } from "react-router-dom";
 import { useTaxonomyLabels } from "../../api/queries";
-import type { CardQuote, LeadItem, OpenLead } from "../../api/types";
+import type { CardQuote, LeadItem, NotEnrolledEvidence, OpenLead } from "../../api/types";
 import { Icon } from "../../components/Icon";
 import { StatusDot } from "../../components/StatusDot";
 import { StoryBlock } from "../../components/StoryBlock";
 import { fmt, pl, shortDay, shortDayOf, timeIst } from "../../lib/format";
+import { callHref } from "../calls/callState";
 import {
   AI_ASSESSED_NOTE,
   ANALYSIS_STATE,
   CALL_LIST_LIMIT,
   callsNote,
   duration,
+  evidenceWhere,
+  factorsByCall,
   GAP_SOURCE,
   ITEM_KINDS,
   itemWhere,
+  NOT_ENROLLED_EMPTY,
+  notEnrolledView,
   OUTCOME,
   skillGapsView,
+  speakerWords,
   storyView,
 } from "./logic";
 
@@ -49,6 +58,8 @@ export function LeadOverview({ data }: { data: OpenLead }) {
         ) : null}
       </div>
 
+      <NotEnrolledSection data={data} />
+
       <div className="sect" data-testid="lead-items">
         <h3>What they said</h3>
         {said.length ? (
@@ -75,6 +86,8 @@ export function LeadOverview({ data }: { data: OpenLead }) {
           <p className="muted">{data.insight ? "No quoted items yet" : "No call has been analysed yet"}</p>
         )}
       </div>
+
+      <AdvisorSideSection data={data} label={label} />
 
       <SkillGapsSection data={data} label={label} callNo={callNo} />
 
@@ -294,6 +307,134 @@ function SkillGapsSection({
       ) : (
         <p className="muted" data-testid="gaps-empty">
           {data.insight ? "No skill gap found on the calls yet" : "No call has been analysed yet"}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Why the lead has not enrolled: the AI's assessment (whose side in words beside a dot, the
+ * reasons, the reasoning, the confidence and when it was written) and the quotes behind it, each
+ * with whose words they are and a link to the call. Nothing at all for an enrolled lead.
+ */
+function NotEnrolledSection({ data }: { data: OpenLead }) {
+  const v = notEnrolledView(data.not_enrolled, data.lead);
+  if (!v) return null;
+  const a = v.assessment;
+  return (
+    <section className="sect" aria-labelledby="ne-h" data-testid="not-enrolled">
+      <h3 id="ne-h">{v.heading}</h3>
+      {a ? (
+        <>
+          <div className="gp-state" data-testid="ne-side">
+            <StatusDot label={a.side.label} tone={a.side.tone} />
+            <p className="sm">{a.side.line}</p>
+          </div>
+          <dl className="ne-r" data-testid="ne-reasons">
+            <div>
+              <dt>On the lead&apos;s side</dt>
+              <dd>{a.leadReason}</dd>
+            </div>
+            <div>
+              <dt>On the advisor&apos;s side</dt>
+              <dd>{a.advisorReason}</dd>
+            </div>
+          </dl>
+          <p className="story-t" data-testid="ne-reasoning">
+            {a.reasoning}
+          </p>
+          {a.stale ? (
+            <p className="story-stale" data-testid="ne-stale">
+              <Icon name="info" size={16} />
+              <span>Not updated after the latest call. This assessment is from an earlier read.</span>
+            </p>
+          ) : null}
+          <p className="story-l" data-testid="ne-ai">
+            {a.note} The quotes below are the evidence.
+          </p>
+          <EvidenceList title="Evidence on the lead's side" rows={a.leadEvidence} advisorSide={false} testId="ne-ev-lead" />
+          <EvidenceList title="Evidence on the advisor's side" rows={a.advisorEvidence} advisorSide testId="ne-ev-advisor" />
+        </>
+      ) : (
+        <p className="muted" data-testid="ne-empty">
+          {NOT_ENROLLED_EMPTY}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function EvidenceList({ title, rows, advisorSide, testId }: { title: string; rows: NotEnrolledEvidence[]; advisorSide: boolean; testId: string }) {
+  if (!rows.length) return null;
+  return (
+    <div className="ne-ev" data-testid={testId}>
+      <h4>{title}</h4>
+      <ul className="lq">
+        {rows.map((e, i) => {
+          const o = e.outcome ? OUTCOME[e.outcome] : null;
+          return (
+            <li key={e.item_id ?? e.factor_id ?? i} data-testid="ne-quote">
+              <span className="gp-t">{speakerWords(e.speaker, advisorSide)}</span>
+              {e.quote ? <span className="lq-q">&ldquo;{e.quote}&rdquo;</span> : e.what ? <span className="lq-q">{e.what}</span> : null}
+              <span className="cs">
+                <CallLink callId={e.call_id} callNo={e.call_no} text={evidenceWhere(e)} />
+                {o ? `. Advisor's reply: ${o.label}` : null}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+/** The call's place as a link to the call when it is one of the lead's stored calls. */
+function CallLink({ callId, callNo, text }: { callId: string | null; callNo: number | null; text: string }) {
+  if (!callId || callNo == null) return <>{text}</>;
+  return (
+    <Link className="lk" to={callHref(callId)}>
+      {text}
+    </Link>
+  );
+}
+
+/**
+ * What the advisor said or did not do on each call that made enrolling less likely, call by call,
+ * under its own heading: never part of what the lead said. Shown wherever the assessment is (a
+ * lead that has not enrolled).
+ */
+function AdvisorSideSection({ data, label }: { data: OpenLead; label: (code: string | null | undefined) => string }) {
+  if (!notEnrolledView(data.not_enrolled, data.lead)) return null;
+  const calls = factorsByCall(data.not_enrolled?.advisor_factors);
+  return (
+    <section className="sect" aria-labelledby="adv-h" data-testid="advisor-side">
+      <h3 id="adv-h">What the advisor said or did not do, by call</h3>
+      {calls.length ? (
+        <>
+          {calls.map((c) => (
+            <div key={c.call_id} className="lq-k ne-call" data-testid="advisor-call">
+              <h4>{c.title}</h4>
+              <ul className="lq">
+                {c.rows.map((f) => (
+                  <li key={f.factor_id} data-testid="advisor-factor">
+                    <span className="lq-c">{f.label ?? label(f.category)}</span>
+                    <span className="lq-q">{f.what}</span>
+                    <span className="gp-t">{speakerWords(f.quote_speaker, true)}</span>
+                    <span className="lq-q">&ldquo;{f.quote}&rdquo;</span>
+                    <span className="cs">
+                      {[f.minute != null ? `Minute ${f.minute}` : null, f.is_primary ? "Main one" : null].filter(Boolean).join(". ")}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+          <p className="story-l">AI assessment of each call, not something the lead said.</p>
+        </>
+      ) : (
+        <p className="muted" data-testid="advisor-side-empty">
+          {data.insight ? "Nothing found on the advisor's side on the calls so far" : "No call has been analysed yet"}
         </p>
       )}
     </section>

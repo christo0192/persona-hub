@@ -9,8 +9,9 @@ reads back, and `LeadReplay.state()` returns the `LeadState` that `load_lead_sta
 after those writes (same ordering, JSON values as they come back from jsonb). A database test
 proves the two agree.
 
-What is kept: the lead's items, its promises with their state, the latest analysis card of each
-call, the persona row and the lead card. Objection exchanges, activity events, the card history
+What is kept: the lead's items, its advisor factors, its promises with their state, the latest
+analysis card of each call, the persona row, the lead card and the note on why the lead has not
+enrolled. Objection exchanges, activity events, the card history
 and call states are written by production but never read back into a lead's state, so they are
 not kept.
 """
@@ -23,7 +24,14 @@ from dataclasses import replace
 from datetime import date, datetime
 from typing import Any
 
-from hub_worker.analysis.rows import CallAnalysisRow, LeadItemRow, LeadPersonaRow, PromiseRow, WriteSet
+from hub_worker.analysis.rows import (
+    AdvisorFactorRow,
+    CallAnalysisRow,
+    LeadItemRow,
+    LeadPersonaRow,
+    PromiseRow,
+    WriteSet,
+)
 from hub_worker.analysis.types import LeadState, PriorCall, StoredPromise
 
 
@@ -54,10 +62,12 @@ class LeadReplay:
         self._qualified_at = qualified_at
         self._sale_date = sale_date
         self.items: dict[str, LeadItemRow] = {}
+        self.factors: dict[str, AdvisorFactorRow] = {}
         self.promises: dict[str, PromiseRow] = {}
         self.analyses: dict[str, CallAnalysisRow] = {}  # the latest version of each call
         self.persona: LeadPersonaRow | None = None
         self.card: dict[str, Any] | None = None
+        self.not_enrolled: dict[str, Any] | None = None
 
     def apply(self, ws: WriteSet) -> None:
         if ws.lead_id != self.lead_id:
@@ -67,6 +77,7 @@ class LeadReplay:
         replaced = set(ws.replace_call_ids)
         if replaced:
             self.items = {k: v for k, v in self.items.items() if v.call_id not in replaced}
+            self.factors = {k: v for k, v in self.factors.items() if v.call_id not in replaced}
             self.promises = {
                 k: v for k, v in self.promises.items() if not (v.call_id in replaced and k not in keep)
             }
@@ -79,6 +90,8 @@ class LeadReplay:
                 )
         for it in ws.lead_items:
             self.items[it.item_id] = replace(it, detail=_json_value(it.detail))
+        for f in ws.advisor_factors:
+            self.factors[f.factor_id] = f
         # 3: promises: content only on conflict, never state or resolved_by_call_id
         for p in ws.promises:
             old_p = self.promises.get(p.promise_key)
@@ -100,6 +113,8 @@ class LeadReplay:
             self.persona = replace(ws.lead_persona, placement=_json_value(ws.lead_persona.placement))
         if ws.lead_insight is not None:
             self.card = _json_value(ws.lead_insight.card)
+            ne = ws.lead_insight.not_enrolled
+            self.not_enrolled = None if ne is None else _json_value(ne)
 
     def _start(self, call_id: str, fallback: datetime | None) -> datetime | None:
         return self._starts.get(call_id, fallback)
@@ -151,4 +166,9 @@ class LeadReplay:
             qualified_at=self._qualified_at,
             sale_date=self._sale_date,
             previous_card=self.card,
+            advisor_factors=tuple(
+                replace(f, call_started_at=self._start(f.call_id, f.call_started_at) or f.call_started_at)
+                for _, f in sorted(self.factors.items())
+            ),
+            previous_not_enrolled=self.not_enrolled,
         )

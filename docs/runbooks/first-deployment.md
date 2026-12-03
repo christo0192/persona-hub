@@ -84,7 +84,7 @@ Parts that are already done are marked; check them, do not redo them.
 
 1. Create the app and its volume (from any folder):
    `fly apps create <FLY_APP>` and
-   `fly volumes create hub_data --app <FLY_APP> --region bom --size 1`
+   `fly volumes create hub_data --app <FLY_APP> --region sin --size 1`
    (answer yes to the single-volume warning: there is exactly one machine.)
 2. Add the BigQuery key and source names to `.env.worker`, without showing the key. In
    PowerShell, from the repository root:

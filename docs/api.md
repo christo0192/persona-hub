@@ -243,6 +243,8 @@ The lead page. Logged (`open_lead`), `open` limit. Returns:
   should be ignored. `ai_assessed` (skill gaps only) is the AI's judgement from one line of the
   lead's, never what the lead said: it is never counted as stated. Show gaps from `skill_gaps`.
 - `skill_gaps` (skill gaps, below): `{agreement, lead_gaps, advisor_gaps, gaps}`
+- `not_enrolled` (why the lead has not enrolled, below): null for an enrolled lead, else
+  `{state, assessment, advisor_factors}`
 - `exchanges` (up to 200, oldest call first; the "Objections so far" table):
   `exchange_id, call_id, call_no, call_started_at, persona_code, objection_theme, lead_quote,
   advisor_reply_summary, advisor_turn, outcome (advanced | pushback | neutral | unanswered),
@@ -339,6 +341,78 @@ the lead did not say it outright. On a mismatch both sides are listed. Gaps are 
 "What they said". No list, filter or statistic counts skill gaps today (leadership lists and
 filters use objections only), so nothing else changes.
 
+#### Why not enrolled (`not_enrolled`)
+
+Owner decision of 3 December 2026 (migration `20261207001300_not_enrolled`, prompt v6.2). The
+model reads every call with the lead's earlier analyses and says why the lead has not enrolled so
+far, from the lead's side and from the advisor's side, with its reasoning. It is an AI assessment,
+grounded by code, never a fact. Every analysed lead that has not enrolled gets one, refreshed
+after each analysed call. It is shown to exactly the people who can open the lead (the advisor on
+their own leads, the manager on the team's, leadership on all): it is part of `open_lead` and of
+nothing else.
+
+`not_enrolled` is **null for an enrolled lead** (`lead.enrolled`, or stage `enrolled`): nothing is
+shown about why a buyer "has not enrolled". Otherwise:
+
+- `state`: `lost` when the lead's bucket is Not interested (`status_bucket` `ni`), else `open`.
+  Heading on screen: "Why this lead was lost" or "What is holding this lead back".
+- `assessment`: null until a read has written one (show "No assessment yet. It is written when the
+  next call is analysed."), else:
+
+| field | type | notes |
+|---|---|---|
+| `side` | `lead` \| `advisor` \| `both` \| `unclear` | set by code from the reasons: both present `both`, one present that side, none `unclear` (the model named no reason: the calls do not show why) |
+| `lead_reason` | `{code, label}` or null | an objection category of the existing taxonomy that most stands between the lead and enrolling; `code` `none` (label null) is a reason that fits no category |
+| `advisor_reason` | `{code, label}` or null | an advisor-factor category (ADV code), or `none` |
+| `reasoning` | string | 2 to 4 sentences, at most 500 characters, plain text |
+| `confidence` | `high` \| `medium` \| `low` | |
+| `stale` | boolean | true when later calls were analysed without a new assessment (none was returned, or it failed the checks) |
+| `call_id`, `call_no`, `call_started_at` | | the call whose read wrote it (not always the latest call) |
+| `written_at` | timestamp | when that read ran |
+| `model` | string | |
+| `evidence` | `{lead, advisor}` | assembled by the database from stored rows when the lead is opened, newest call first, at most 5 each |
+
+  `evidence.lead`: the lead's own objection items (source `stated`) in the `lead_reason` category
+  (`none`: the uncoded ones): `{item_id, call_id, call_no, call_started_at, minute, speaker
+  ("lead"), what, quote, outcome}`; `outcome` is the stored result of the advisor's reply
+  (`advanced`, `neutral`, `pushback`, `unanswered`) or null. `evidence.advisor`: the lead's advisor
+  factors in the `advisor_reason` category: `{factor_id, call_id, call_no, call_started_at, minute,
+  speaker, what, quote}`.
+- `advisor_factors` (up to 60, newest call first): every advisor factor of the lead, the things
+  the advisor said or failed to do on a call that made enrolling less likely: `{factor_id,
+  call_id, call_no, call_started_at, minute, category (ADV code or null), label, what, quote,
+  quote_speaker, is_primary}`. `quote_speaker` `advisor`: the quote is the advisor's own line;
+  `lead`: the quote is the lead's line that got no answer (something the advisor did not do).
+
+How it is decided (worker, prompt v6.2):
+
+- **Grounded by code, no reasoning without its evidence.** The model's lead reason stands only
+  when the lead has at least one stated objection item of that category (`none`: an uncoded one);
+  its advisor reason only when the lead has at least one advisor factor of that category,
+  counting stored rows of other calls and this read's. When a reason the model named is unknown
+  or does not ground, the whole note of that read is refused (its reasoning was written for that
+  reason), and the previous note is kept as below. A note in which the model named no reason is
+  kept, with side `unclear`. `side` is set from the reasons; every refusal and correction is
+  counted in the call's `checks`.
+- **Checked like the story.** The reasoning is dropped (with the note) when it is too long, fails
+  masking, or names a number, date, amount word or program that is not in the calls or the
+  digest that was sent.
+- **The newest read wins**, as for the story: a later read of an earlier call replaces the note;
+  a read that produces none (or one that is refused) keeps the previous one, marked `stale` and
+  grounded again against the rows as they are now; when a re-read call took away the rows behind
+  one of its reasons, the previous note is removed (no assessment is shown until a new one).
+- **Advisor factors are never lead items.** They live in their own table (`private.advisor_factor`)
+  and are not in `items`, the card, `call_card`, `search_leads`, `list_leads`, `persona_page`,
+  `home_breakdown`, the persona rule, `persona_stat`, `approach_stat` or any export. A re-read of
+  a call replaces that call's factors, as it replaces its items. The note is stored in
+  `lead_insight.not_enrolled`, outside the card, so it is never searched.
+
+On screen: the section names whose side in words beside a dot ("From the lead's side", "From
+the advisor's side", "Both", "Not clear from the calls"), the reason labels, the reasoning, "AI
+assessment" with the confidence in words and when it was written, then the evidence with whose
+words each quote is and a link to the call. The advisor factors are listed call by call under
+their own heading, "What the advisor said or did not do, by call", never under "What they said".
+
 ### `lead_activity(p_lead_id text, p_cursor text default null)`
 
 The Activity tab after the first page. Logged, `open` limit. `{rows, next_cursor}`, 50 a page,
@@ -373,11 +447,25 @@ The lead's owner or the owner's manager marks an open promise `sent` or `not_nee
 ### `personas()`
 
 The personas page. Not logged.
-`{today, personas: [{pid, name, one_liner, portrait, tier, stats: {as_of, stats} | null,
-in_scope: {placed, provisional}}], groups: [{code, leads}]}`. `stats` is the latest
-`app.persona_stat` row (a free-form object from the nightly job, or for the earlier analysis's
-as-of day from its importer); `in_scope` counts the caller's leads placed on the persona and
-provisional leads suggested for it.
+`{today, personas: [{pid, name, one_liner, portrait, tier, stats: {kind, as_of, stats, approved}
+| null, in_scope: {placed, provisional}}], groups: [{code, leads}]}`. `stats` is the persona's
+figures from `app.persona_stat` (free-form objects from the nightly job, or for the earlier
+analysis's as-of day from its importer), named by the database (migration
+`20261207001400_persona_figures`, `private.persona_figures`) so no reader guesses from `source`:
+
+| `kind` | when | `as_of`, `stats` | `approved` |
+|---|---|---|---|
+| `"approved"` | no nightly row yet | the newest approved row | null |
+| `"live"` | a nightly row exists | the newest nightly row | the newest approved row, or null on a database that never had the import |
+
+A nightly row is one the nightly job wrote (`source: "nightly"`); every other row is the approved
+analysis. `stats` is null when the persona has no row. Before that migration `stats` was
+`{as_of, stats}` of the newest row whoever wrote it. On screen (owner decision): the live figure
+is the main number, labelled with its date ("Live count of every lead, as of 2 December"), with one
+quiet line under it, "Approved analysis, 6 October 2026: 1,200 leads"; while `kind` is
+`"approved"` the approved figure is the main number with its date and nothing is shown under it.
+The line about leads missing from the lead list (below) always goes with the approved row.
+`in_scope` counts the caller's leads placed on the persona and provisional leads suggested for it.
 
 The nightly job's `stats` object: `{leads, enrolled, provisional, source: "nightly",
 by_method: {<method>: {leads, enrolled, provisional}}, new_method, new_method_leads}`, counted
@@ -403,7 +491,8 @@ One persona. Not logged. `p_pid` must look like `P01` (`invalid_argument`) and e
   "persona": {"pid": "P01", "name": "...", "one_liner": "...", "portrait": "...", "rule": "...",
               "discovery_questions": ["..."], "how_to_sell": ["..."], "confirm_by_asking": "...",
               "mix_up_with": "P02", "mix_up_with_name": "...", "mix_up_note": "...", "tier": "core"},
-  "stats": {"as_of": "2026-12-01", "stats": {}},
+  "stats": {"kind": "live", "as_of": "2026-12-02", "stats": {},
+            "approved": {"as_of": "2026-10-06", "stats": {}}},
   "approaches_as_of": "2026-12-01",
   "approaches": [{"objection_theme": "OBJ_C01", "approach_code": "APP_C01", "leads": 40,
                   "enrolled": 10, "rate": 0.25, "rate_low": 0.12, "rate_high": 0.38,
@@ -438,7 +527,7 @@ Readable by any signed-in user with a role (a user without one sees no rows):
 | `app.approach_stat` | `pid, objection_theme, approach_code, as_of, leads, enrolled, rate, rate_low, rate_high, gate_passed, example_exchange_ids` |
 | `app.program_fact` | approved and currently valid rows only: `fact_id, topic, text, value, valid_from, valid_to, approved_by, approved_at, version` |
 | `app.playbook_snippet` | active rows only (see `persona_page` for the shape) |
-| `app.taxonomy_label` | `code, kind (pain, motivation, gap, outcome, objection, question, approach, other), label, description, taxonomy_version` |
+| `app.taxonomy_label` | `code, kind (pain, motivation, gap, outcome, objection, question, approach, other, advisor_factor), label, description, taxonomy_version` |
 
 Persona names, definitions, labels and playbook text are private content loaded by an operator;
 they reach the app only from these tables at run time.

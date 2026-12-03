@@ -38,6 +38,18 @@ export function longDay(isoDate: string): string {
   return `${p.weekday} ${p.day} ${p.month}`;
 }
 
+/** "2 December" for a server date string. */
+export function dayMonth(isoDate: string): string {
+  const p = parts(dateOnly(isoDate), { day: "numeric", month: "long", timeZone: "UTC" });
+  return `${p.day} ${p.month}`;
+}
+
+/** "6 October 2026" for a server date string. */
+export function dayMonthYear(isoDate: string): string {
+  const p = parts(dateOnly(isoDate), { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+  return `${p.day} ${p.month} ${p.year}`;
+}
+
 /** "2 Dec" for a server date string. */
 export function shortDay(isoDate: string): string {
   const p = parts(dateOnly(isoDate), { day: "numeric", month: "short", timeZone: "UTC" });

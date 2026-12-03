@@ -208,7 +208,9 @@ def test_personas_list(as_user, key):
     pids = [p["pid"] for p in result["personas"]]
     assert pids[:3] == ["P01", "P02", "P03"]
     p01 = result["personas"][0]
-    assert p01["stats"] == {"as_of": "2026-12-01", "stats": {"leads": 2, "marker": "latest"}}
+    # rows without a nightly source are the approved analysis (20261207001400, test_persona_figures.py)
+    assert p01["stats"] == {"kind": "approved", "as_of": "2026-12-01", "stats": {"leads": 2, "marker": "latest"},
+                            "approved": None}  # fmt: skip
     assert p01["portrait"] == "Fixture portrait 1"
     for persona in result["personas"]:
         assert persona["in_scope"]["placed"] == total(api, {"personas": [persona["pid"]]})

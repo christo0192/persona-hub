@@ -22,7 +22,7 @@ or a commit: secrets go from a local file straight into the place that keeps the
 |---|---|---|
 | Database (schema, functions, sign-in hooks) | Supabase project, Mumbai, free plan (500 MB database limit) | `.github/workflows/deploy-db.yml` (`tools/deploy/migrate.py`) |
 | Web app (static files) | Cloudflare Pages | `.github/workflows/deploy-web.yml` |
-| Worker (sync and analysis, one long-running process) | One Fly machine, region `bom`, with a volume | `.github/workflows/deploy-worker.yml` (`deploy/worker/Dockerfile`, `deploy/fly/fly.toml`) |
+| Worker (sync and analysis, one long-running process) | One Fly machine, region `sin`, with a volume | `.github/workflows/deploy-worker.yml` (`deploy/worker/Dockerfile`, `deploy/fly/fly.toml`) |
 | Cron (starts the worker, checks it, sends alerts) | Cloudflare Worker with cron triggers | `.github/workflows/deploy-cron.yml` (`deploy/cloudflare/cron/`) |
 
 All four workflows are started by hand (Actions tab, the workflow, "Run workflow" on `main`) and

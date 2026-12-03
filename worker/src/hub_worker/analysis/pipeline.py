@@ -34,6 +34,19 @@ Steps, per call and then for the batch:
     new one when the asked section returned one that passed every check (the validator's, then
     the masking check here: masking the story again must change nothing), else the previous one
     marked stale. The story is display only: nothing in steps 5 and 6 reads it.
+ 8. advisor factors and why the lead has not enrolled (prompt v6.2, owner decision of 3 December
+    2026). Each accepted call's advisor factors become `advisor_factor` rows (a re-read call's old
+    ones are replaced, as its items are); they are never items of the lead and never reach steps
+    5 to 7. The note (`lead_insight.not_enrolled`) is grounded by code, never by trust: its lead
+    reason must be the category of at least one of the lead's stated objection items, its advisor
+    reason the category of at least one of the lead's advisor factors (stored ones of other calls
+    and this run's; "none" is grounded by an uncoded one). No reasoning without its evidence: a
+    note with a given reason that does not ground is refused whole and counted; a note whose
+    reasons are both null is kept as "unclear". `side` is set from the reasons (lead, advisor,
+    both, unclear), each correction counted. Like the story, the stored note is the one from the
+    newest read that produced one that passed; a read that produces none (or a refused one) keeps
+    the previous note, marked stale and grounded again against the rows as they now are, and
+    removes it when one of its reasons no longer grounds.
 
 Raw transcript text stays inside step 1: only masked text goes to the model, and only quotes and
 cut advisor turns (masked) reach the rows. Logs carry keyed references and counts only.
@@ -57,6 +70,7 @@ from hub_worker.analysis.rows import (
     EVENT_SOURCE,
     TRANSCRIPT_SOURCE,
     ActivityEventRow,
+    AdvisorFactorRow,
     CallAnalysisRow,
     CallStateRow,
     LeadInsightRow,
@@ -82,6 +96,7 @@ from hub_worker.extraction.prompt import (
     DIGEST_KINDS,
     CallInput,
     DigestCall,
+    DigestFactor,
     DigestItem,
     LeadContext,
     LeadDigest,
@@ -93,7 +108,14 @@ from hub_worker.extraction.prompt import MARKER as PROMPT_MARKER
 from hub_worker.extraction.schema import CATEGORY_RE, MAX_STORY
 from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
 from hub_worker.extraction.transcript import norm
-from hub_worker.extraction.validate import CallAnalysis, ExtractedItem, LeadStory, validate_answer
+from hub_worker.extraction.validate import (
+    AdvisorFactor,
+    CallAnalysis,
+    ExtractedItem,
+    LeadStory,
+    NotEnrolled,
+    validate_answer,
+)
 from hub_worker.logs import get_logger, ref
 from hub_worker.masking import MaskedTranscript, MaskingGateError, MaskResult, check_sendable, leak_scan
 from hub_worker.model_runner import RunResult, RunStatus
@@ -121,7 +143,10 @@ PERSONA_RULE_METHOD = "r_call"
 # the lead digest (design 7.6)
 DIGEST_CALLS = 8  # other calls' summaries in full; older ones are counted
 DIGEST_ITEMS = 30  # stored items, newest first
+DIGEST_FACTORS = 10  # stored advisor factors, newest first
 STORY_PREFIX = 2  # story lines are sent as "| <line>"
+# why the lead has not enrolled: the side follows from which grounded reasons are present
+SIDE_OF = {(True, True): "both", (True, False): "lead", (False, True): "advisor", (False, False): "unclear"}
 
 
 class Masking(Protocol):
@@ -201,6 +226,8 @@ class _Accepted:
     pay_quotes: tuple[dict[str, Any], ...]
     counts: Counter[str]
     story: LeadStory | None = None  # the lead story, after every check (display only)
+    factors: tuple[AdvisorFactorRow, ...] = ()  # advisor factors (never items of the lead)
+    note: NotEnrolled | None = None  # why the lead has not enrolled, before grounding
 
 
 def _hash(*parts: str, n: int) -> str:
@@ -271,6 +298,8 @@ def _numbering(lead: LeadState, prompt_calls: Sequence[CallToAnalyse]) -> dict[s
     starts: dict[str, datetime] = {c.call_id: c.started_at for c in lead.prior_calls}
     for it in lead.items:
         starts.setdefault(it.call_id, it.call_started_at)
+    for f in lead.advisor_factors:
+        starts.setdefault(f.call_id, f.call_started_at)
     for c in prompt_calls:
         starts[c.call_id] = c.started_at
     order = sorted(starts, key=lambda cid: (starts[cid], cid))
@@ -334,6 +363,22 @@ def _digest(
                 continue
             items.append(DigestItem(kind, code, rank[it.call_id], label))
 
+    # the advisor's side so far: stored advisor factors of the other calls, newest first, with codes
+    theirs = sorted(
+        (f for f in lead.advisor_factors if f.call_id not in in_prompt),
+        key=lambda f: (f.call_started_at, f.minute if f.minute is not None else -1.0, f.factor_id),
+        reverse=True,
+    )
+    factors: list[DigestFactor] = []
+    for f in theirs[:DIGEST_FACTORS]:
+        code = f.category if f.category and _CODE.fullmatch(f.category) else None
+        prefix = f"- advisor · {code or 'no code'} · call {rank[f.call_id]}: "
+        label = _safe_text(f.what, MAX_CONTEXT_TEXT - len(prefix))
+        if label is None:
+            dropped += 1
+            continue
+        factors.append(DigestFactor(code, rank[f.call_id], label))
+
     card = lead.previous_card or {}
     story, situation = card.get("story"), card.get("situation")
     story_lines: tuple[str, ...] = ()
@@ -363,6 +408,8 @@ def _digest(
         story_source=source,
         story_as_of_call_no=as_of,
         first_call=len(prompt_calls) == 1 and not (set(rank) - in_prompt),
+        advisor_factors=tuple(factors),
+        older_advisor_factors=max(len(theirs) - DIGEST_FACTORS, 0),
     )
     return digest, dropped
 
@@ -409,6 +456,35 @@ def _item_row(lead_id: str, call: CallToAnalyse, x: ExtractedItem, method: str) 
         detail=detail,
     )
     return item_id, row
+
+
+def _factor_rows(
+    lead_id: str, call: CallToAnalyse, factors: Sequence[AdvisorFactor], counts: Counter[str]
+) -> tuple[AdvisorFactorRow, ...]:
+    """The call's advisor factors as rows. Stable ids: the same answer always gives the same ids;
+    the same factor given twice is kept once (with the primary flag either copy had)."""
+    rows: dict[str, AdvisorFactorRow] = {}
+    for f in factors:
+        h = _hash("advisor_factor", f.category or "", f.quote_speaker, norm(f.quote), n=12)
+        factor_id = f"{call.call_id}:adv:{h}"
+        if factor_id in rows:
+            counts["duplicate_advisor_factors_dropped"] += 1
+            if f.is_primary:
+                rows[factor_id] = replace(rows[factor_id], is_primary=True)
+            continue
+        rows[factor_id] = AdvisorFactorRow(
+            factor_id=factor_id,
+            lead_id=lead_id,
+            call_id=call.call_id,
+            call_started_at=call.started_at,
+            category=f.category,
+            what=f.what,
+            quote=f.quote,
+            quote_speaker=f.quote_speaker,
+            minute=_minute(f.minute),
+            is_primary=f.is_primary,
+        )
+    return tuple(rows.values())
 
 
 def _pay_quotes(a: CallAnalysis) -> list[dict[str, Any]]:
@@ -522,6 +598,14 @@ def _accept(p: _Prepared, a: CallAnalysis, lead: LeadState, deps: Deps) -> _Acce
             story = None
         else:
             counts["story_accepted"] += 1
+    note = a.not_enrolled
+    if note is not None:
+        why = _text_refused((note.reasoning,), deps)
+        if why is not None:
+            counts[f"not_enrolled_dropped_{why}"] += 1
+            note = None
+        else:
+            counts["not_enrolled_accepted"] += 1
     return _Accepted(
         call=call,
         analysis=a,
@@ -532,6 +616,8 @@ def _accept(p: _Prepared, a: CallAnalysis, lead: LeadState, deps: Deps) -> _Acce
         pay_quotes=tuple(_pay_quotes(a)),
         counts=counts,
         story=story,
+        factors=_factor_rows(lead.lead_id, call, a.advisor_factors, counts),
+        note=note,
     )
 
 
@@ -539,7 +625,12 @@ def _story_refused(story: LeadStory, deps: Deps) -> str | None:
     """Why the story may not be stored, or None. Masking it again must change nothing and find no
     personal data left (what the masking gate would refuse), and it must be text a later prompt's
     digest accepts (no template token, no block marker)."""
-    for text in (story.text, story.what_changed):
+    return _text_refused((story.text, story.what_changed), deps)
+
+
+def _text_refused(texts: Iterable[str | None], deps: Deps) -> str | None:
+    """Why model-written text (the story, the note's reasoning) may not be stored, or None."""
+    for text in texts:
         if text is None:
             continue
         masked = deps.masker.mask(text).masked
@@ -578,6 +669,111 @@ def _call_card(acc: _Accepted) -> dict[str, Any]:
         },
         "pay_quotes": [dict(q) for q in acc.pay_quotes],
     }
+
+
+# ------------------------------------------------------------------ step 8: why not enrolled
+def _reason_present(reason: str | None, grounds: set[str | None]) -> bool:
+    """A reason stands when an item of its side carries its category ("none": an uncoded one)."""
+    if reason is None:
+        return False
+    return (None if reason == "none" else reason) in grounds
+
+
+def ground_not_enrolled(
+    side: str,
+    lead_reason: str | None,
+    advisor_reason: str | None,
+    objections: set[str | None],
+    factors: set[str | None],
+    prefix: str = "not_enrolled",
+) -> tuple[tuple[str | None, str | None, str] | None, Counter[str]]:
+    """Ground the two reasons by code: ((lead_reason, advisor_reason, side) or None, counts).
+
+    `objections` holds the categories of the lead's stated objection items, `factors` those of its
+    advisor factors (None for an uncoded one). No reasoning without its evidence: when a reason was
+    given (anything but null) and no row of its side carries it, the whole note is refused (None;
+    counted `<prefix>_lead_reason_ungrounded` / `_advisor_reason_ungrounded` and
+    `<prefix>_dropped_ungrounded`), because its reasoning was written to explain that reason. A
+    note whose reasons were both null is kept as "unclear". Otherwise the side is set from the
+    reasons given (lead, advisor, both, or unclear when neither), and a side that changes is
+    counted as `<prefix>_side_corrected` and `<prefix>_side_<given>_to_<side>`."""
+    counts: Counter[str] = Counter()
+    refused = False
+    if lead_reason is not None and not _reason_present(lead_reason, objections):
+        counts[f"{prefix}_lead_reason_ungrounded"] += 1
+        refused = True
+    if advisor_reason is not None and not _reason_present(advisor_reason, factors):
+        counts[f"{prefix}_advisor_reason_ungrounded"] += 1
+        refused = True
+    if refused:
+        counts[f"{prefix}_dropped_ungrounded"] += 1
+        return None, counts
+    grounded = SIDE_OF[(lead_reason is not None, advisor_reason is not None)]
+    if grounded != side:
+        counts[f"{prefix}_side_corrected"] += 1
+        counts[f"{prefix}_side_{side}_to_{grounded}"] += 1
+    return (lead_reason, advisor_reason, grounded), counts
+
+
+def _stored_reason(value: Any) -> str | None:
+    if value == "none" or (isinstance(value, str) and _CODE.fullmatch(value)):
+        return value
+    return None
+
+
+def _not_enrolled(
+    accepted: Sequence[_Accepted],
+    lead: LeadState,
+    deps: Deps,
+    objections: set[str | None],
+    factors: set[str | None],
+    prompt_version: str,
+    finished: datetime,
+) -> tuple[dict[str, Any] | None, str | None, Counter[str]]:
+    """The note to store, the call whose checks get the counts, and the counts. The newest read
+    that produced a note wins (as for the story): this run's note when one call returned one that
+    passed every check, grounding included; else the previous note, marked stale and grounded
+    again against the rows as they now are, and removed (None) when a reason of it no longer
+    grounds."""
+    counts: Counter[str] = Counter()
+    teller = next((acc for acc in accepted if acc.note is not None), None)
+    if teller is not None:
+        assert teller.note is not None
+        n = teller.note
+        grounded, counts = ground_not_enrolled(n.side, n.lead_reason, n.advisor_reason, objections, factors)
+        if grounded is not None:
+            lr, ar, side = grounded
+            counts["not_enrolled_stored"] += 1
+            counts[f"not_enrolled_side_{side}"] += 1
+            note = {
+                "side": side,
+                "lead_reason": lr,
+                "advisor_reason": ar,
+                "reasoning": n.reasoning,
+                "confidence": n.confidence,
+                "as_of_call_id": teller.call.call_id,  # the call whose read wrote it, latest or not
+                "as_of_call_at": teller.call.started_at.isoformat(),
+                "written_at": finished.isoformat(),
+                "model": deps.model,
+                "prompt_version": prompt_version,
+                "stale": False,
+            }
+            return note, teller.call.call_id, counts
+        # refused: nothing of this read is stored; the previous note follows the carried rule
+    target = teller.call.call_id if teller is not None else accepted[-1].call.call_id
+    prev = lead.previous_not_enrolled
+    if not isinstance(prev, Mapping) or not isinstance(prev.get("reasoning"), str):
+        return None, target, counts
+    lr0, ar0 = _stored_reason(prev.get("lead_reason")), _stored_reason(prev.get("advisor_reason"))
+    given = SIDE_OF[(lr0 is not None, ar0 is not None)]
+    carried, more = ground_not_enrolled(given, lr0, ar0, objections, factors, "not_enrolled_carried")
+    counts.update(more)
+    if carried is None:
+        return None, target, counts  # its evidence is gone: the note is removed
+    lr, ar, side = carried
+    counts["not_enrolled_carried"] += 1
+    note = {**dict(prev), "side": side, "lead_reason": lr, "advisor_reason": ar, "stale": True}
+    return note, target, counts
 
 
 def _reason(p: Placement) -> str:
@@ -757,6 +953,9 @@ def _rows(
     kept = [it for it in lead.items if it.call_id not in new_ids]
     new_items = [it for acc in accepted for it in acc.items]
     all_items = kept + new_items
+    # advisor factors are replaced the same way, and are never items: the rule below never sees them
+    new_factors = [f for acc in accepted for f in acc.factors]
+    all_factors = [f for f in lead.advisor_factors if f.call_id not in new_ids] + new_factors
     # a gap the model assessed is its judgement, not the lead's words: the rule never sees it
     persona_items = [
         Item(lead.lead_id, it.call_id, it.call_started_at, it.kind, it.category, it.is_primary, it.source)
@@ -801,6 +1000,13 @@ def _rows(
     source_calls = tuple(sorted(starts, key=lambda cid: (starts[cid], cid)))
     rank = {cid: i + 1 for i, cid in enumerate(source_calls)}
 
+    # ---- 8: why the lead has not enrolled, grounded in the items as they are after this run
+    objection_codes = {it.category for it in all_items if it.kind == "objection" and it.source == "stated"}
+    factor_codes = {f.category for f in all_factors}
+    not_enrolled, note_call, note_counts = _not_enrolled(
+        accepted, lead, deps, objection_codes, factor_codes, prompt_version, finished
+    )
+
     # ---- 5: rows of each accepted call
     call_rows: list[CallAnalysisRow] = []
     promise_rows: list[PromiseRow] = []
@@ -809,6 +1015,8 @@ def _rows(
     usage = dict(run.usage) if run is not None else {}
     for acc in accepted:
         counts = Counter(acc.counts)
+        if acc.call.call_id == note_call:
+            counts.update(note_counts)
         for it, x in acc.objections:
             if it.category is None:
                 counts["exchange_without_theme"] += 1
@@ -936,6 +1144,7 @@ def _rows(
         source_calls=source_calls,
         analysed_through=max(starts.values()),
         analysed_at=finished,
+        not_enrolled=not_enrolled,
     )
     events: tuple[ActivityEventRow, ...] = ()
     if changed:
@@ -967,6 +1176,7 @@ def _rows(
         promises=tuple(promise_rows),
         promise_resolutions=tuple(resolutions[k] for k in sorted(resolutions)),
         objection_exchanges=tuple(exchanges),
+        advisor_factors=tuple(sorted(new_factors, key=lambda f: f.factor_id)),
         lead_persona=persona_row,
         lead_insight=insight_row,
         activity_events=events,

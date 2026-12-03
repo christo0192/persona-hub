@@ -3,7 +3,7 @@ import { useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import { DataTable, type Column } from "./DataTable";
-import { CheckboxTreeFilter, treeLeaves, type TreeGroup } from "./FilterBar";
+import { CheckboxTreeFilter, treeLeaves, treeSummary, type TreeGroup } from "./FilterBar";
 import { PersonaChip } from "./PersonaMark";
 import { TabPanel, Tabs } from "./Tabs";
 
@@ -63,9 +63,25 @@ describe("CheckboxTreeFilter", () => {
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
     expect(screen.getByRole("button", { name: "Lead status: None" })).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole("checkbox", { name: "Follow up" })[0] as HTMLElement);
+    // one whole group checked: the button names it
+    expect(screen.getByRole("button", { name: "Lead status: Follow up" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Discovery call done 4" }));
+    expect(screen.getByRole("button", { name: "Lead status: All" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Callback" }));
     expect(screen.getByRole("button", { name: "Lead status: 2 of 3" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Check all" }));
     expect(screen.getByRole("button", { name: "Lead status: All" })).toBeInTheDocument();
+  });
+
+  it("names the one choice in the button, and counts otherwise", () => {
+    const all = new Set(treeLeaves(groups));
+    expect(treeSummary(groups, all)).toBe("All");
+    expect(treeSummary(groups, new Set())).toBe("None");
+    expect(treeSummary(groups, new Set(["dcd"]))).toBe("Discovery call done");
+    expect(treeSummary(groups, new Set(["fu:a", "fu:b"]))).toBe("Follow up");
+    expect(treeSummary(groups, new Set(["fu:b"]))).toBe("Callback");
+    expect(treeSummary(groups, new Set(["dcd", "fu:b"]))).toBe("2 of 3");
+    expect(treeSummary(groups, new Set(["dcd", "not-a-leaf"]))).toBe("Discovery call done");
   });
 });
 

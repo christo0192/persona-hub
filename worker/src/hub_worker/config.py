@@ -232,7 +232,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         codex_env_pass=env_pass,
         health_fresh_s=_float(env, "HUB_HEALTH_FRESH_S", 900.0, 60.0, 86400.0),
         # extraction.prompt.PROMPT_VERSION (not imported: that module imports this one)
-        prompt_version=_get(env, "HUB_PROMPT_VERSION", "v6.1") or "v6.1",
+        prompt_version=_get(env, "HUB_PROMPT_VERSION", "v6.2") or "v6.2",
         batch_max_calls=_int(env, "HUB_BATCH_MAX_CALLS", 3, 1, 3),
         mask_require_ner=_bool(env, "HUB_MASK_REQUIRE_NER", True),
         spacy_model=_get(env, "HUB_SPACY_MODEL", "en_core_web_sm") or "en_core_web_sm",

@@ -18,8 +18,13 @@ from hub_worker.extraction.schema import (
     GAP_ITEM,
     GAP_SOURCES,
     LEAD_STORY,
+    NOT_ENROLLED,
+    NOT_ENROLLED_FIELD,
+    NOTE_CONFIDENCES,
     PRICE,
     QUANTITY,
+    QUOTE_SPEAKERS,
+    SIDES,
     STORY_FIELD,
 )
 from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
@@ -77,11 +82,24 @@ def test_prompt_names_every_skill_gap_source_and_confidence(private_dir: Path) -
     assert GAP_ITEM["properties"]["confidence"]["enum"] == list(CONFIDENCES)
 
 
+@pytest.mark.parametrize("private_dir", DIRS)
+def test_prompt_explains_advisor_factors_and_why_not_enrolled(private_dir: Path) -> None:
+    """Prompt v6.2: the template must name the new lists and fields and every value the schema
+    accepts for them, so the schema and the prompt cannot drift apart (the example mirrors the
+    real wording), and the taxonomy must carry the advisor dimension the codes come from."""
+    text = PrivateDir(private_dir).text(PROMPT_V6)
+    fields = ["advisor_factors", "quote_speaker", NOT_ENROLLED_FIELD, *NOT_ENROLLED["required"]]
+    values = [*QUOTE_SPEAKERS, *SIDES, *NOTE_CONFIDENCES]
+    assert [v for v in fields + values if f'"{v}"' not in text] == []
+    assert Taxonomy.load(private_dir).codes("advisor_factors")
+
+
 def test_real_prompt_names_every_output_field() -> None:
     if (DEFAULT_PRIVATE_DIR / PROMPT_V6).is_file() is False:
         pytest.skip("local only: no real prompt")
     text = PrivateDir(DEFAULT_PRIVATE_DIR).text(PROMPT_V6)
     fields = _field_names(CALL_OUTPUT) | _field_names(QUANTITY) | _field_names(PRICE)
     fields |= _field_names(LEAD_STORY) | {STORY_FIELD}
+    fields |= _field_names(NOT_ENROLLED) | {NOT_ENROLLED_FIELD}
     missing = sorted(f for f in fields if f'"{f}"' not in text)
     assert missing == []

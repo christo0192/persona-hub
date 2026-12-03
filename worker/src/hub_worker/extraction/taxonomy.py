@@ -10,7 +10,12 @@ from typing import Any
 
 from hub_worker.private_content import SUMMARY_TERMS, TAXONOMY, PrivateContentError, PrivateDir, require_keys
 
-DIMENSIONS = ("pain_points", "motivations", "objections", "skill_gaps", "target_outcomes")
+DIMENSIONS = ("pain_points", "motivations", "objections", "skill_gaps", "target_outcomes", "advisor_factors")
+# Advisor-side factors (prompt v6.2, owner decision of 3 December 2026): what the ADVISOR said or
+# failed to do on a call that made enrolling less likely. Its codes carry their own prefix, so an
+# advisor factor can never be read as something the lead said.
+ADVISOR_FACTORS = "advisor_factors"
+ADVISOR_PREFIX = "ADV_"
 
 
 @dataclass(frozen=True)
@@ -47,6 +52,14 @@ class Taxonomy:
         for key in DIMENSIONS:
             d = data["dimensions"].get(key)
             if not isinstance(d, dict):
+                if key == ADVISOR_FACTORS:
+                    # a taxonomy written before prompt v6.2: refuse to start rather than half-work
+                    raise PrivateContentError(
+                        f"{TAXONOMY}: dimension {key} is missing. Prompt v6.2 asks the model for the "
+                        f"advisor-side factors of each call and why a lead has not enrolled; add the "
+                        f"approved {key} categories (codes starting {ADVISOR_PREFIX}) to the taxonomy "
+                        f"before starting the worker"
+                    )
                 raise PrivateContentError(f"{TAXONOMY}: dimension {key} is missing")
             cats = []
             for c in d.get("categories", []):
@@ -56,6 +69,11 @@ class Taxonomy:
                     raise PrivateContentError(f"{TAXONOMY}: a {key} category lacks {e}") from e
                 if cat.id in seen or cat.id == "none":
                     raise PrivateContentError(f"{TAXONOMY}: category id {cat.id} is repeated or reserved")
+                if (key == ADVISOR_FACTORS) != cat.id.startswith(ADVISOR_PREFIX):
+                    raise PrivateContentError(
+                        f"{TAXONOMY}: category id {cat.id}: only {ADVISOR_FACTORS} codes "
+                        f"start {ADVISOR_PREFIX}"
+                    )
                 seen.add(cat.id)
                 cats.append(cat)
             if not cats:

@@ -122,11 +122,15 @@ export function renderApp(path: string, opts: { api?: ApiClient; auth?: AuthClie
   setApiClient(opts.api ?? fakeApi());
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const router = createMemoryRouter(routes, { initialEntries: [path], future: ROUTER_FUTURE });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <AuthProvider client={opts.auth ?? fakeAuth(SESSION)}>
-        <RouterProvider router={router} future={{ v7_startTransition: true }} />
-      </AuthProvider>
-    </QueryClientProvider>,
+  // `router` lets a test read the address the screen wrote (router.state.location)
+  return Object.assign(
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider client={opts.auth ?? fakeAuth(SESSION)}>
+          <RouterProvider router={router} future={{ v7_startTransition: true }} />
+        </AuthProvider>
+      </QueryClientProvider>,
+    ),
+    { router },
   );
 }

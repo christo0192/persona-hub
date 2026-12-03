@@ -128,7 +128,7 @@ class TestReadyCall:
         assert ws.lead_insight.placement["reason"].startswith("pain: pain PAIN_E01")
         (ca,) = ws.call_analysis
         assert (ca.version, ca.persona_before, ca.persona_after) == (1, None, "P91")
-        assert ca.prompt_version.startswith("v6.1@") and ca.transcript_source == "bq_transcript"
+        assert ca.prompt_version.startswith("v6.2@") and ca.transcript_source == "bq_transcript"
         assert ca.checks["quote_pass_rate"] == 1.0 and ca.timings["batch_size"] == 1
         assert set(ca.card["item_ids"]) == {it.item_id for it in ws.lead_items}
         assert ca.card["next_step"]["callback_on"] == "2026-12-05"
@@ -149,6 +149,8 @@ class TestReadyCall:
         assert set(ws.lead_insight.columns()) == {
             "lead_id", "card", "placement", "model", "prompt_version", "taxonomy_version",
             "rules_version", "source_calls", "analysed_through", "analysed_at",
+            # migration 20261207001300: why the lead has not enrolled
+            "not_enrolled",
         }  # fmt: skip
 
 

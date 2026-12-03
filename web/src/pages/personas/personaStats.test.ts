@@ -1,7 +1,61 @@
 import { describe, expect, it } from "vitest";
-import type { PersonaSummary } from "../../api/types";
-import { allLeadsSub, approvedLine, approvedLineAll, keyWords, ratePct, readStats } from "./personaStats";
+import type { PersonaFigures, PersonaSummary } from "../../api/types";
+import {
+  allLeadsSub,
+  approvedEnrolledLine,
+  approvedLeadsLine,
+  approvedLine,
+  approvedLineAll,
+  approvedRow,
+  figuresNote,
+  isLive,
+  keyWords,
+  ratePct,
+  readStats,
+  underRow,
+} from "./personaStats";
 import { scopeWords, sortPersonas } from "./PersonasPage";
+
+// Invented rows in the API's shape (private.persona_figures).
+const APPROVED = { as_of: "2026-10-06", stats: { leads: 1200, enrolled: 60, provisional: 40, loaded: 1150, provisional_loaded: 40 } };
+const LIVE = { as_of: "2026-12-02", stats: { leads: 40, enrolled: 4, provisional: 2, new_method_leads: 12 } };
+const onlyApproved: PersonaFigures = { kind: "approved", ...APPROVED, approved: null };
+const both: PersonaFigures = { kind: "live", ...LIVE, approved: APPROVED };
+const onlyLive: PersonaFigures = { kind: "live", ...LIVE, approved: null };
+
+describe("which row is which (from the API's kind, never from source strings)", () => {
+  it("names the main row, the row under it and the approved row in each case", () => {
+    expect([isLive(onlyApproved), underRow(onlyApproved), approvedRow(onlyApproved)]).toEqual([false, null, APPROVED]);
+    expect([isLive(both), underRow(both), approvedRow(both)]).toEqual([true, APPROVED, APPROVED]);
+    expect([isLive(onlyLive), underRow(onlyLive), approvedRow(onlyLive)]).toEqual([true, null, null]);
+    expect([isLive(null), underRow(null), approvedRow(undefined)]).toEqual([false, null, null]);
+  });
+
+  it("does not read the source key: an approved kind stays approved whatever its stats say", () => {
+    const odd: PersonaFigures = { kind: "approved", as_of: "2026-12-02", stats: { leads: 1, source: "nightly" }, approved: null };
+    expect(isLive(odd)).toBe(false);
+    expect(underRow(odd)).toBeNull();
+  });
+
+  it("labels each figure in words with its date", () => {
+    expect(allLeadsSub(LIVE.as_of, null, true)).toBe("Live count of every lead, as of 2 December");
+    expect(allLeadsSub(APPROVED.as_of, null)).toBe("Every lead, as of 6 Oct");
+    expect(approvedLeadsLine(APPROVED)).toBe("Approved analysis, 6 October 2026: 1,200 leads");
+    expect(approvedLeadsLine({ as_of: "2026-10-06", stats: { leads: 1 } })).toBe("Approved analysis, 6 October 2026: 1 lead");
+    expect(approvedEnrolledLine(APPROVED)).toBe("Approved analysis, 6 October 2026: 60 of 1,200 enrolled (5.0%)");
+    expect(approvedLeadsLine({ as_of: "2026-10-06", stats: {} })).toBeNull();
+    expect(approvedEnrolledLine({ as_of: "2026-10-06", stats: { leads: 3 } })).toBeNull();
+  });
+
+  it("writes the personas list's note for each case", () => {
+    expect(figuresNote([onlyApproved, null])).toBe("All leads, enrolled and rate are for every lead, as of 6 Oct.");
+    expect(figuresNote([both, onlyLive])).toBe(
+      "All leads, enrolled and rate are live figures for every lead, as of 2 December. The line marked Approved under each is the approved analysis of 6 October 2026.",
+    );
+    expect(figuresNote([onlyLive])).toBe("All leads, enrolled and rate are live figures for every lead, as of 2 December.");
+    expect(figuresNote([null, undefined])).toBeNull();
+  });
+});
 
 describe("readStats", () => {
   it("reads the known figures and works out the rate", () => {
@@ -89,7 +143,7 @@ describe("personas list", () => {
     one_liner: null,
     portrait: null,
     tier: null,
-    stats: leads == null ? null : { as_of: "2026-12-01", stats: { leads, enrolled: 1 } },
+    stats: leads == null ? null : { kind: "approved", as_of: "2026-12-01", stats: { leads, enrolled: 1 }, approved: null },
     in_scope: { placed, provisional: 0 },
   });
 

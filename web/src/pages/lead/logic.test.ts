@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
-import type { GapItem, LeadCall, LeadCard, LeadItem, LeadPromise, LeadStory, SkillGaps } from "../../api/types";
+import type { AdvisorFactor, GapItem, LeadCall, LeadCard, LeadItem, LeadPromise, LeadStory, NotEnrolledAssessment, SkillGaps } from "../../api/types";
 import {
   anchorCallWords,
   canMarkPromises,
   duration,
+  evidenceWhere,
+  factorsByCall,
+  NOT_ENROLLED_SIDE,
+  notEnrolledView,
+  reasonWords,
+  speakerWords,
   GAP_SOURCE,
   isOpenPromise,
   itemWhere,
@@ -325,5 +331,78 @@ describe("anchorCallWords", () => {
 
   it("says nothing when the anchor names no call", () => {
     expect(anchorCallWords(null, CALLS)).toBeNull();
+  });
+});
+
+describe("why the lead has not enrolled", () => {
+  const A: NotEnrolledAssessment = {
+    side: "advisor",
+    lead_reason: null,
+    advisor_reason: { code: "ADV_C02", label: null },
+    reasoning: "Synthetic reasoning.",
+    confidence: "low",
+    stale: false,
+    call_id: "C-SYN-1-2",
+    call_no: 2,
+    call_started_at: "2026-11-20T06:00:00+00:00",
+    written_at: null,
+    model: null,
+    evidence: { lead: [], advisor: [] },
+  };
+  const open = { enrolled: false, stage: "followup" as const };
+
+  it("is nothing for an enrolled lead, by flag or by stage, and for an older server", () => {
+    const n = { state: "open" as const, assessment: A, advisor_factors: [] };
+    expect(notEnrolledView(n, { enrolled: true, stage: "followup" })).toBeNull();
+    expect(notEnrolledView(n, { enrolled: false, stage: "enrolled" })).toBeNull();
+    expect(notEnrolledView(null, open)).toBeNull();
+    expect(notEnrolledView(undefined, open)).toBeNull();
+  });
+
+  it("heads by state and has an empty state", () => {
+    expect(notEnrolledView({ state: "lost", assessment: null, advisor_factors: [] }, open)).toEqual({ heading: "Why this lead was lost", assessment: null });
+    expect(notEnrolledView({ state: "open", assessment: null, advisor_factors: [] }, open)?.heading).toBe("What is holding this lead back");
+  });
+
+  it("puts every side, reason and the note into words", () => {
+    const v = notEnrolledView({ state: "open", assessment: A, advisor_factors: [] }, open)?.assessment;
+    expect(v?.side).toEqual(NOT_ENROLLED_SIDE.advisor);
+    expect(v?.side.label).toBe("From the advisor's side");
+    expect([v?.leadReason, v?.advisorReason]).toEqual(["Nothing named", "ADV_C02"]);
+    expect(v?.note).toBe("AI assessment, low confidence. Written after call 2.");
+    expect(Object.values(NOT_ENROLLED_SIDE).map((x) => x.label)).toEqual(["From the lead's side", "From the advisor's side", "Both", "Not clear from the calls"]);
+    expect(reasonWords({ code: "none", label: null })).toBe("A reason that fits no category");
+    expect(reasonWords({ code: "OBJ_C01", label: "Synthetic label" })).toBe("Synthetic label");
+    const dated = notEnrolledView({ state: "open", assessment: { ...A, written_at: "2026-11-28T20:00:00+00:00", call_no: null }, advisor_factors: [] }, open);
+    expect(dated?.assessment?.note).toBe("AI assessment, low confidence. Written on 29 Nov."); // IST date
+  });
+
+  it("names whose words a quote is", () => {
+    expect(speakerWords("advisor", true)).toBe("The advisor said");
+    expect(speakerWords("lead", true)).toBe("The lead said, and got no answer");
+    expect(speakerWords("lead", false)).toBe("The lead said");
+    expect(evidenceWhere({ call_no: null, call_started_at: null, minute: 3 })).toBe("On a call, minute 3");
+  });
+
+  it("groups the advisor's side by call in the server's order", () => {
+    const f = (id: string, n: number | null, call: string): AdvisorFactor => ({
+      factor_id: id,
+      call_id: call,
+      call_no: n,
+      call_started_at: "2026-11-20T06:00:00+00:00",
+      minute: null,
+      category: null,
+      label: null,
+      what: id,
+      quote: id,
+      quote_speaker: "advisor",
+      is_primary: false,
+    });
+    const groups = factorsByCall([f("a", 3, "c3"), f("b", 3, "c3"), f("c", null, "old")]);
+    expect(groups.map((g) => [g.title, g.rows.map((r) => r.factor_id)])).toEqual([
+      ["Call 3, 20 Nov", ["a", "b"]],
+      ["A call, 20 Nov", ["c"]],
+    ]);
+    expect(factorsByCall(undefined)).toEqual([]);
   });
 });

@@ -101,6 +101,26 @@ export function treeLeaves(groups: TreeGroup[]): string[] {
 }
 
 /**
+ * What the button says is checked, in words: "All", "None", the name of the one choice when
+ * exactly one group (all of it) or one single box is checked ("Not interested"), else "2 of 5".
+ */
+export function treeSummary(groups: TreeGroup[], selected: Set<string>): string {
+  const leaves = treeLeaves(groups);
+  const on = leaves.filter((id) => selected.has(id));
+  if (!on.length) return "None";
+  if (on.length === leaves.length) return "All";
+  for (const g of groups) {
+    const ids = g.children?.length ? g.children.map((c) => c.id) : [g.id];
+    if (ids.length === on.length && ids.every((id) => selected.has(id))) return g.label;
+  }
+  if (on.length === 1) {
+    const kid = groups.flatMap((g) => g.children ?? []).find((c) => c.id === on[0]);
+    if (kid) return kid.label;
+  }
+  return `${fmt(on.length)} of ${fmt(leaves.length)}`;
+}
+
+/**
  * A disclosure button that opens a panel of checkboxes with "Check all" and "Clear"
  * (the "Lead status" filter). Selection is a set of leaf ids.
  */
@@ -120,8 +140,7 @@ export function CheckboxTreeFilter({
   const wrap = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const leaves = treeLeaves(groups);
-  const summary =
-    selected.size === 0 ? "None" : selected.size === leaves.length ? "All" : `${fmt(selected.size)} of ${fmt(leaves.length)}`;
+  const summary = treeSummary(groups, selected);
 
   useEffect(() => {
     if (!open) return;

@@ -8,12 +8,14 @@ Keys are stable so applying the same write set twice leaves the same rows:
   lead_item           item_id = "<call_id>:<kind>:<12 hex>", a hash of the item's list, source,
                       category and normalised quote; the same answer always gives the same ids
   objection_exchange  exchange_id = the item_id of the objection it comes from
+  advisor_factor      factor_id = "<call_id>:adv:<12 hex>", a hash of the factor's category,
+                      quote speaker and normalised quote (prompt v6.2)
   promise             promise_key = "<call_id>:pr:<10 hex>", a hash of who made it and the
                       normalised quote, so a re-read that finds the same promise keeps its key
                       (and the PA's mark on it)
   call_analysis       (call_id, version), version given by the caller (1 unless re-analysed)
   activity_event      ("persona_hub", "persona_change:<call_id>") for the latest call of the batch
-  lead_persona, lead_insight   lead_id
+  lead_persona, lead_insight   lead_id (lead_insight.not_enrolled rides on the lead's row)
 """
 
 from __future__ import annotations
@@ -119,6 +121,46 @@ class LeadItemRow:
             "what": self.what,
             "source": self.source,
             "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class AdvisorFactorRow:
+    """Something the advisor said or failed to do on one call that made enrolling less likely
+    (prompt v6.2), in its own table `advisor_factor` (migration 20261207001300). Never a lead item:
+    it is kept apart from `lead_item` so no reader of what the lead said can count it, and it never
+    feeds the persona rule, the lead card, `persona_stat`, `approach_stat` or the objection
+    exchanges. Also the shape in which earlier factors come back in `LeadState`."""
+
+    factor_id: str
+    lead_id: str
+    call_id: str
+    call_started_at: datetime
+    category: str | None  # an ADV code, None when uncoded
+    what: str
+    quote: str
+    quote_speaker: str  # advisor | lead
+    minute: float | None
+    is_primary: bool
+
+    def __post_init__(self) -> None:
+        if self.call_started_at.tzinfo is None:
+            raise ValueError("call_started_at must carry its UTC offset")
+        if self.quote_speaker not in ("advisor", "lead"):
+            raise ValueError("quote_speaker must be advisor or lead")
+
+    def columns(self) -> dict[str, Any]:
+        return {
+            "factor_id": self.factor_id,
+            "lead_id": self.lead_id,
+            "call_id": self.call_id,
+            "call_started_at": self.call_started_at,
+            "category": self.category,
+            "what": self.what,
+            "quote": self.quote,
+            "quote_speaker": self.quote_speaker,
+            "minute": self.minute,
+            "is_primary": self.is_primary,
         }
 
 
@@ -242,6 +284,9 @@ class LeadInsightRow:
     source_calls: tuple[str, ...]
     analysed_through: datetime
     analysed_at: datetime
+    # why the lead has not enrolled (prompt v6.2): the note of the newest read that produced one,
+    # grounded by code; None when no read has produced one yet (pipeline step 7)
+    not_enrolled: dict[str, Any] | None = None
 
     def columns(self) -> dict[str, Any]:
         return {
@@ -255,6 +300,7 @@ class LeadInsightRow:
             "source_calls": list(self.source_calls),
             "analysed_through": self.analysed_through,
             "analysed_at": self.analysed_at,
+            "not_enrolled": self.not_enrolled,
         }
 
 
@@ -304,11 +350,11 @@ class CallStateRow:
 class WriteSet:
     """Everything one analysis run writes, to be applied in ONE transaction, in this order:
 
-    1. `replace_call_ids` (calls read successfully in this run): delete their `lead_item` and
-       `objection_exchange` rows, and their `promise` rows whose key is not in `promises`
-       (promise rows whose key is kept must not be deleted: `promise_mark` cascades).
+    1. `replace_call_ids` (calls read successfully in this run): delete their `lead_item`,
+       `objection_exchange` and `advisor_factor` rows, and their `promise` rows whose key is not in
+       `promises` (promise rows whose key is kept must not be deleted: `promise_mark` cascades).
     2. upsert `call_analysis` on (call_id, version), `lead_item` on item_id, `objection_exchange`
-       on exchange_id.
+       on exchange_id, `advisor_factor` on factor_id.
     3. upsert `promise` on (lead_id, promise_key); on conflict update the content columns only
        (made_by, what, quote, call_id, call_no, minute, made_on, due_on, due_source), never
        `state` or `resolved_by_call_id`.
@@ -329,6 +375,7 @@ class WriteSet:
     promises: tuple[PromiseRow, ...] = ()
     promise_resolutions: tuple[PromiseResolution, ...] = ()
     objection_exchanges: tuple[ObjectionExchangeRow, ...] = ()
+    advisor_factors: tuple[AdvisorFactorRow, ...] = ()
     lead_persona: LeadPersonaRow | None = None
     lead_insight: LeadInsightRow | None = None
     activity_events: tuple[ActivityEventRow, ...] = ()
