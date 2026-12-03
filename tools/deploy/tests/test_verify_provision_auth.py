@@ -32,7 +32,7 @@ def test_closed_door_checks_pass_on_the_migrated_schema(migrated_db):
     finally:
         conn.close()
     assert [c for c in checks if not c.ok] == []
-    assert len(checks) == 5
+    assert len(checks) == 6
 
 
 def test_closed_door_checks_name_what_is_open(migrated_db):
@@ -159,7 +159,7 @@ def test_verify_cli_database_only_on_a_local_database(migrated_db, tmp_path, cap
     env = write_env(tmp_path / ".env.t", {"SUPABASE_DB_URL": as_url(migrated_db)})
     assert verify.main(["--env-file", str(env), "--local", "--skip-http"]) == 0
     out = capsys.readouterr().out
-    assert out.count("PASS") == 5 and "0 failed" in out
+    assert out.count("PASS") == 6 and "0 failed" in out
 
 
 def test_verify_cli_refuses_a_supabase_url_of_another_project(tmp_path, capsys):

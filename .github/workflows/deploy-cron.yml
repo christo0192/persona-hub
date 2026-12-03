@@ -1,9 +1,11 @@
 name: deploy-cron
 
-# Deploys the Cloudflare cron Worker (deploy/cloudflare/cron) after its tests. Manual only,
-# from main, after a person approves the `production-cron` environment. The Worker's own
-# secrets (its Fly token and the alert webhook) are set once with `wrangler secret put`
-# (docs/runbooks/first-deployment.md); this workflow never sees them.
+# Deploys the Cloudflare monitor Worker (deploy/cloudflare/cron) after its tests. Manual only,
+# from main, after a person approves the `production-cron` environment. The Worker has no cron
+# trigger (wrangler.toml `crons = []`): the database's scheduler calls its POST /run
+# (tools/deploy/monitor_schedule.py). The Worker's own secrets (its Fly token, the alert webhook
+# and the run token) are set once with `wrangler secret put` (docs/runbooks/first-deployment.md);
+# this workflow never sees them.
 on:
   workflow_dispatch:
 

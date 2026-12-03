@@ -13,7 +13,7 @@ says `ok` is what the app and the worker read as "the facts are fresh".
 Which ids: the input's lead ids that are not in `worker.lead` but are in `worker.india_lead_id`
 (not erased). Ids in neither have left the source and cannot be pulled; they are counted.
 
-Afterwards the pulled leads are leads outside the working set like any other: the next hourly run
+Afterwards the pulled leads are leads outside the working set like any other: the next facts run
 finds them in the India id list and never marks them missing. Running `analysis_import leads`
 again then loads their analysis.
 

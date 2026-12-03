@@ -30,11 +30,12 @@ class Ctx:
         self.beats += 1
 
 
-def make_service(worker_url, example_dir, facts=None, **kw) -> Service:
+def make_service(worker_url, example_dir, facts=None, env_extra=None, **kw) -> Service:
     env = {
         "HUB_PRIVATE_DIR": str(example_dir),
         "HUB_MASK_REQUIRE_NER": "false",
         "HUB_DATABASE_URL": worker_url,
+        **(env_extra or {}),
     }
     return Service(
         load_settings(env),
@@ -54,15 +55,31 @@ def facts_source() -> InMemoryFactsSource:
     )
 
 
+# a window holding (almost) the whole day, so the start-up rule does not depend on when tests run
+ALL_DAY = {"HUB_WORK_START": "00:00", "HUB_WORK_STOP": "23:59"}
+
+
 def test_facts_sync_loads_rechecks_and_refreshes_the_roster(su, worker_url, example_dir):
-    svc = make_service(worker_url, example_dir, facts_source())
+    svc = make_service(worker_url, example_dir, facts_source(), env_extra=ALL_DAY)
     assert svc.facts_stale()  # no good facts run yet: run at once on start
     before = svc.maskers.get()
     svc.sync_facts(Ctx())
     assert su.execute("select lead_id, laid_off from private.lead").fetchall() == [("100001", True)]
-    assert not svc.facts_stale()
+    assert not svc.facts_stale()  # no facts time passed since the run
     assert svc.maskers.get() is not before  # rebuilt with the people the sync loaded
+    # hourly times: any 61 minutes hold a full hour, so a slot was missed
     su.execute("update private.sync_run set finished_at = now() - interval '61 minutes'")
+    assert svc.facts_stale()
+
+
+def test_facts_stale_on_start_follows_the_configured_times(su, worker_url, example_dir):
+    svc = make_service(worker_url, example_dir, facts_source(),
+                       env_extra={**ALL_DAY, "HUB_FACTS_AT": "03:00,15:00"})  # fmt: skip
+    assert svc.facts_stale()  # no good facts run yet
+    svc.sync_facts(Ctx())
+    assert not svc.facts_stale()  # a restart shortly after a run does not run again
+    # 13 hours back always hold one of two times 12 hours apart: a slot was missed
+    su.execute("update private.sync_run set finished_at = now() - interval '13 hours'")
     assert svc.facts_stale()
 
 

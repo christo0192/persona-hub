@@ -1,13 +1,14 @@
 # Alerts: where each comes from and what to do
 
-## From the cron (Cloudflare Worker `persona-hub-cron`, to the alert webhook)
+## From the monitor (Cloudflare Worker `persona-hub-cron`, to the alert webhook)
 
-The cron runs at 07:55 IST (start the worker), hourly at :05 from 08:05 to 21:05 IST (check),
-and at 22:55 IST (start the nightly housekeeping). All three come from its one cron trigger,
-`25,35 2-17 * * *` UTC, which also fires at :25 and :35 of other hours; those runs do nothing
-and send nothing (its logs say "no task at this time"). It sends one message per run, only when
-something is wrong, starting "Persona Hub worker (<task>, <time>)"; the time is the run's
-scheduled time, even if Cloudflare delivered the run a little late.
+The monitor runs at 07:55 IST (start the worker), hourly at :05 from 08:05 to 21:05 IST (check),
+and at 22:55 IST (start the nightly housekeeping). It has no Cloudflare cron trigger: the hosted
+database's scheduler calls it at `25,35 2-17 * * *` UTC ("The monitor's schedule" below), which
+also fires at :25 and :35 of other hours; those calls do nothing and send nothing (its logs say
+"no task at this time"). It sends one message per run, only when something is wrong, starting
+"Persona Hub worker (<task>, <time>)"; the time is the task's scheduled minute, even when the
+call arrived a little late.
 
 | Message | Means | Do |
 |---|---|---|
@@ -19,8 +20,93 @@ scheduled time, even if Cloudflare delivered the run a little late.
 | cannot manage the worker: the Fly API answered 401 | The cron's Fly token expired or was revoked. | [rotate-secrets.md](rotate-secrets.md), "Fly tokens", step 2. |
 | cannot manage the worker: ... (other) | Fly's API was unreachable. | Check status.flyio.net; nothing to do if it recovers by the next hour. |
 
-No message at all while you expect one? The Worker itself may be failing: Cloudflare dashboard,
-the Worker, Logs (a run without `ALERT_WEBHOOK_URL` fails on purpose).
+### Until the webhook is set: log-only mode
+
+The alert webhook is set up later. Until then the Worker runs with `ALERTS = "log"`
+(`deploy/cloudflare/cron/wrangler.toml`): every task runs as usual, and each alert that would
+have been posted is written as one JSON line to the Worker's log instead (`"alert":"log-only"`,
+with the same text as the message). **Until the webhook is set, nobody is notified of anything.**
+Look meanwhile, at least once each working day, at:
+
+- the app's Ops page: the last sync runs, failed and delayed jobs, the model's health and pause,
+  the "Database size" card;
+- the Worker's logs (Cloudflare dashboard, the Worker, Logs): lines with `"alert":"log-only"`
+  are the alerts; every run's line carries `"alerts":"log-only"`;
+- `monitor_schedule.py ... show` (below): that the database is calling the Worker at all.
+
+To switch alerts on, two steps: (1) from `deploy/cloudflare/cron`,
+`npx wrangler secret put ALERT_WEBHOOK_URL` and paste the webhook URL; (2) change
+`ALERTS = "log"` to `ALERTS = "webhook"` in `wrangler.toml` and deploy (deploy-cron, or
+`npm run deploy`). A webhook that is set is used even while the variable says `"log"` (so the
+secret alone already brings the messages), but only `"webhook"` makes a run without a webhook
+fail again, so a lost secret cannot go unnoticed. Any other value of `ALERTS` makes every task
+fail on purpose (a misconfiguration).
+
+No message at all while you expect one? Nothing may have called the Worker (the database's
+schedule, next section), or the Worker itself may be failing: Cloudflare dashboard, the Worker,
+Logs (a run without `ALERT_WEBHOOK_URL` fails on purpose, and the database's call then gets 500).
+
+### The monitor's schedule (in the database)
+
+**How it works.** The hosted database's scheduler (the extension pg_cron) runs the job
+`persona-hub-monitor` at `25,35 2-17 * * *` UTC. The job reads the Worker's address and a token
+from the database's Vault and calls `POST /run` with `Authorization: Bearer <token>` through the
+extension pg_net (empty body, 20 second timeout). The Worker refuses anything else (404, 405,
+401; every request while its secret `RUN_TOKEN` is not set) and picks the task from its own
+clock: a call up to 5 minutes after a task's minute (or at most 10 seconds before it) runs that
+task; at any other time it does nothing and answers "no task at this time". It answers 200 with
+`{"task", "started", "problems"}` (the alert itself still goes to the webhook), or 500 when the
+task fails. A second call for the same minute is as safe as a repeated run: a start finds the
+machine already starting, a check repeats. A second job, `persona-hub-monitor-log-cleanup`,
+deletes the scheduler's run log after 14 days (the database's 500 MB limit). Set up and checked
+with `tools/deploy/monitor_schedule.py` (`set`, `show`, `remove`; first-deployment.md, Part 6).
+
+**The weakness to know (accepted).** The alerts come from the monitor (and, until the webhook is
+set, only reach its log: see above), and only the database calls the monitor. **When the database is down, paused or read-only, nothing calls it: the worker
+is not started in the morning or for the night's housekeeping, nobody checks it, and NO alert is
+sent.** Silence then does not mean all is well. Signs: the Ops page shows no syncs since the
+night (or the app does not load at all); in the morning the worker's machine is still stopped
+(`fly status --app <FLY_APP>`); the Worker's logs (Cloudflare dashboard, the Worker, Logs) show no
+request at :25 and :35. What to look at:
+
+1. The Supabase dashboard: is the project up, paused, or over its limits (read-only)? Restore it
+   first ("Database size" below for read-only).
+2. `.venv\Scripts\python tools/deploy/monitor_schedule.py --env-file .env.deploy show`: the jobs
+   must be `active`; its last line says whether the last scheduled moment was called and answered
+   200 (`NOT called`: the job did not run; `answered 401`: the tokens differ, rotate as below;
+   `answered 500`: the Worker's task failed, see its logs; `TIMED OUT`: the Worker took over 20
+   seconds, usually the Fly API; it still finishes the run).
+3. Meanwhile, start the worker by hand in working hours: `fly machine start --app <FLY_APP>`
+   (and once at night for the housekeeping, after 22:00 IST).
+
+**Rotate the token** (every 90 days, or at once if it may have leaked): rotate-secrets.md,
+"Monitor run token". In short: `monitor_schedule.py ... set --rotate-token`, then put the new
+value in the Worker's `RUN_TOKEN`; in between, calls get 401 and do nothing.
+
+**Pause the schedule** (for example during maintenance; while paused nothing starts or checks
+the worker and no alert comes). In the Supabase SQL editor:
+
+```sql
+select cron.alter_job(job_id := jobid, active := false) from cron.job where jobname = 'persona-hub-monitor';
+```
+
+Resume with `active := true`. `monitor_schedule.py ... set` leaves a paused job paused (it says
+so), and `show` prints `PAUSED`. To take the schedule away completely: `monitor_schedule.py ...
+remove` (unschedules both jobs and deletes the two Vault entries; the extensions stay); `set`
+puts it back.
+
+**If `set` ended with `NOT CLOSED`** (exit code 2): some object of pg_cron, pg_net or the Vault
+stays reachable by `anon` or `authenticated` because another role (the platform's) granted it
+and the migration role cannot revoke it. The tool lists them; `verify.py` fails on the same
+list. The API exposes only the schemas `api` and `app`, so these are not reachable through it,
+but the closed-door rule is absolute: raise it with the owner before going on. A reviewed
+exception for one function can be passed to `verify.py` with `--allow-anon-function
+<schema.name>`; there is none today.
+
+**A Cloudflare cron trigger instead.** Putting `crons = ["25,35 2-17 * * *"]` back into
+`deploy/cloudflare/cron/wrangler.toml` and deploying makes Cloudflare run the Worker's
+`scheduled` handler at the same moments, with the same tasks and alerts. Both at once only
+cause harmless duplicate runs.
 
 ### Data age (from the worker's `/healthz`)
 

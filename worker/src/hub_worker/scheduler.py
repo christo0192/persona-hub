@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from datetime import time as dtime
 
-from hub_worker.config import Settings
+from hub_worker.config import Settings, hourly_times
 from hub_worker.logs import get_logger
 from hub_worker.workdays import IST
 
@@ -331,9 +331,21 @@ def placeholder(name: str) -> LoopBody:
     return body
 
 
-def facts_sync_times(window: WorkWindow) -> tuple[dtime, ...]:
-    """Every full hour inside the window (design 7.12: at :00, 08:00 to 21:00 for 08:00 to 22:00)."""
-    return tuple(dtime(h, 0) for h in range(24) if window.start <= dtime(h, 0) < window.stop)
+def facts_sync_times(window: WorkWindow, at: Sequence[dtime] = ()) -> tuple[dtime, ...]:
+    """The facts sync's times: `at` (HUB_FACTS_AT), sorted, or, when empty, every full hour inside
+    the window (design 7.12: at :00, 08:00 to 21:00 for 08:00 to 22:00)."""
+    return tuple(sorted(at)) if at else hourly_times(window.start, window.stop)
+
+
+def slot_passed_since(times: Sequence[dtime], last: datetime | None, now: datetime) -> bool:
+    """The facts sync's start-up rule: True when there was no good run yet, or when one of
+    `times` (IST, today or yesterday) passed after `last` and at or before `now`, i.e. a slot was
+    missed. A restart shortly after a run waits for the next slot; one after a missed slot runs at
+    once. `last` and `now` are aware datetimes."""
+    if last is None:
+        return True
+    slot = _latest_slot(times, now)
+    return slot is not None and slot > last
 
 
 def default_loops(
@@ -342,9 +354,10 @@ def default_loops(
     *,
     facts_stale: Callable[[], bool] | None = None,
 ) -> list[Loop]:
-    """The design 7.12 loop set. Bodies not given are placeholders that do nothing. `facts_stale`
-    answers "is the last good facts run over 60 minutes old?" (needs the database; until then
-    the facts sync waits for its next slot)."""
+    """The design 7.12 loop set. Bodies not given are placeholders that do nothing. The facts
+    sync runs at `facts_times(settings)` (HUB_FACTS_AT, or every full hour). `facts_stale`
+    answers "has a facts time passed since the last good facts run?" (`slot_passed_since`;
+    needs the database; until then the facts sync waits for its next slot)."""
     given = dict(bodies or {})
     unknown = set(given) - set(LOOP_NAMES)
     if unknown:
@@ -354,7 +367,12 @@ def default_loops(
     return [
         Loop("poller", body["poller"], every_s=POLLER_EVERY_S),
         Loop("job_runner", body["job_runner"], every_s=JOB_RUNNER_EVERY_S),
-        Loop("facts_sync", body["facts_sync"], at=facts_sync_times(window), run_on_start=facts_stale),
+        Loop(
+            "facts_sync",
+            body["facts_sync"],
+            at=facts_sync_times(window, settings.facts_at),
+            run_on_start=facts_stale,
+        ),
         Loop("codex_health", body["codex_health"], every_s=CODEX_HEALTH_EVERY_S),
         Loop("lease_reclaimer", body["lease_reclaimer"], every_s=LEASE_RECLAIMER_EVERY_S, in_window=False),
         Loop("monitor", body["monitor"], every_s=MONITOR_EVERY_S, in_window=False),

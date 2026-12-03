@@ -34,9 +34,9 @@ runbooks) is in the repository; see "Deploying and operating".
 | `worker/.env.example` | Every worker setting, with placeholders |
 | `deploy/worker/` | The worker's container image: Dockerfile, pinned Python lock and CLI lockfile, entrypoint, the model gate (the CLI as its own OS user), selftest |
 | `deploy/fly/fly.toml` | The worker's Fly app: one machine in Mumbai, a volume, the health check, no public service |
-| `deploy/cloudflare/cron/` | Cloudflare cron Worker: starts the worker for working hours and the nightly housekeeping, checks it, sends alerts |
+| `deploy/cloudflare/cron/` | Cloudflare Worker, the monitor: starts the worker for working hours and the nightly housekeeping, checks it, sends alerts; called by the database's scheduler at `POST /run` (no Cloudflare cron trigger) |
 | `web/public/_headers`, `_redirects` | Cloudflare Pages security headers (strict CSP) and the app routes' fallback |
-| `tools/deploy/` | Database tools: migrate, provision, auth settings, closed-door checks, dump, rehearsal |
+| `tools/deploy/` | Database tools: migrate, provision, auth settings, the monitor's schedule (pg_cron), closed-door checks, dump, rehearsal |
 | `docs/runbooks/` | Deploying and operating, step by step |
 | `.github/workflows/ci.yml` | CI: `db` (with the deploy tools), `worker`, `worker-image` (image build and selftest), `cron` and `web` (with an end-to-end run under the production CSP) jobs |
 | `.github/workflows/deploy-*.yml` | Manual deploys of the database, web app, worker and cron, each behind an approved environment |
@@ -148,10 +148,23 @@ What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
 |---|---|---|
 | poller | every 5 minutes | asks the transcript source for new transcripts, records every one in `transcript_seen`, and creates an analysis job for each call of a qualified lead (a call over 5 minutes) |
 | job runner | continuously, 2 slots | claims up to 3 calls of one lead, fetches their text, masks it in memory, sends the masked text to the model with a digest of what is already stored about the lead (other calls' one-line summaries, stored items, the current story; never an earlier transcript), checks the answer (verbatim quotes, schema, keys), places the lead's persona by the approved rule from what the lead said, stores the model's short story of the lead across calls on the lead card (display only), and writes the results and the job's completion in one transaction |
-| facts sync | on the hour, and at once on start when the last good run is over 60 minutes old | people, leads, calls (only calls that connected or lasted a minute, by default: "Which calls are stored" below) and activity from the facts source on BigQuery (below); at the end of the run it measures the database size ("Database size" below); then re-checks transcripts waiting for their lead. Without `sources.json` in the private directory the loop says "not configured" once and stays idle |
+| facts sync | at the `HUB_FACTS_AT` times (unset: on the hour; production: five a day), and at once on start when one of those times passed since the last good run (or there is none) | people, leads, calls (only calls that connected or lasted a minute, by default: "Which calls are stored" below) and activity from the facts source on BigQuery (below); at the end of the run it measures the database size ("Database size" below); then re-checks transcripts waiting for their lead. Without `sources.json` in the private directory the loop says "not configured" once and stays idle |
 | model health | every 15 minutes | a real job that succeeded in the last 15 minutes counts; otherwise one tiny probe when the queue is idle. Recorded in `sync_state` (`analysis` / `codex_health`) |
 | lease reclaimer | every minute, also outside working hours | jobs whose lease ran out go back to the queue (failed after 3 attempts); stops the process if its single-instance lock was lost |
 | monitor | every minute, also outside working hours | reads what `/healthz` reports as warnings: the age of the last good facts run, the oldest waiting job, the model's pause and health record, today's share of quotes that passed the verbatim check, users over the lead-open limit in the last hour (a count, never who), the last nightly access check, and the database size the last facts run measured (counts, sizes, times and rates only) |
+
+When the facts sync runs (`HUB_FACTS_AT`): a comma-separated list of IST times `HH:MM`, each
+inside the working window, none twice, in any order; unset, every full hour of the window
+(08:00 to 21:00). Every run scans the same large amount of the source whatever changed, so each
+time costs the same: choose as few as the app's users need and lower `HUB_BQ_DAY_MAX_BYTES` to
+match (below). Production runs five a day, `08:00,11:00,14:00,17:00,20:00`
+(`deploy/fly/fly.toml`). What "fresh" means follows the times: `/healthz` warns `facts_stale`
+in working hours when the last good run (counted from the day's start at the earliest) is older
+than the longest gap between facts times, the window's start and stop counting as ends, plus one
+hour. That is 2 hours hourly, as before, and 4 hours for the production times, where one failed
+run is reported about an hour after its time. A restart shortly after a run waits for the next
+time; a restart after a missed time runs at once. Transcripts waiting for their lead or call
+row wait up to one gap for the next run. `--check` prints the times and the limit.
 
 Rules the job runner keeps: two slots never hold the same lead; the lease is extended every 60
 seconds while the model runs; a usage limit or login problem pauses all claiming for 30 minutes
@@ -219,10 +232,14 @@ Every query is one read-only `SELECT` with its values as parameters, is dry-run 
 `maximum_bytes_billed` (`HUB_BQ_FACTS_MAX_BYTES`, 5 GB by default) and is refused when it
 would pass the total allowance. The long-running worker has an allowance per calendar day in
 IST (`HUB_BQ_DAY_MAX_BYTES`, 110 GB by default): the count starts again at midnight IST, and a
-refusal says it is the day's cap and when it resets. The default is sized for the designed
-schedule: at most 15 facts runs a day (on the hour from 08:00 to 21:00, 14 runs, plus one
-catch-up run at start) of about 2.5 GB each is about 37.5 GB; 110 GB is about three times that,
-room for retries and a restart. One-shot commands (`hub_worker.checks`, `--backfill-facts`,
+refusal says it is the day's cap and when it resets. The default is sized for the hourly
+schedule (`HUB_FACTS_AT` unset): at most 15 facts runs a day (on the hour from 08:00 to 21:00,
+14 runs, plus one catch-up run at start) of about 2.5 GB each is about 37.5 GB; 110 GB is about
+three times that, room for retries and a restart. Fewer times need less, by the same rule
+(times plus one, times 2.5 GB, times three): production's five times use 45 GB
+(`deploy/fly/fly.toml`). Only facts queries count against it; the transcript poller's and job
+runner's reads have their per-query cap (`HUB_BQ_MAX_BYTES_BILLED`) and no daily allowance. The
+count is kept in the process, so a restart starts it again at zero. One-shot commands (`hub_worker.checks`, `--backfill-facts`,
 `analysis_import pull-leads`) keep a total per process (`HUB_BQ_TOTAL_MAX_BYTES`, 20 GB by default). The bytes of each query
 go to the run's `sync_run` row under `bq`, with the bytes the day has used so far
 (`day_used_bytes`, `day_cap_bytes`). BigQuery 5xx, rate-limit and network errors are retried with the facts retry
@@ -358,7 +375,7 @@ cd worker
   in the India list have left the source and are only counted. `--dry-run` prints how many leads
   it would look up and the bytes of the two lookup queries and of the facts run they ride on, and
   runs nothing that reads data. Pulled leads are then leads outside the working set like any other:
-  the hourly sync never marks them missing while the source lists their id. Run `leads` again to
+  the scheduled sync never marks them missing while the source lists their id. Run `leads` again to
   load their analysis.
 - The input file paths, the stamp and the expected totals are private: `analysis_import.json`
   and `analysis_import_expected.json` in the private directory (shapes in
@@ -493,7 +510,7 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_BQ_LOCATION` | `US` | BigQuery location |
 | `HUB_BQ_MAX_BYTES_BILLED` | 1000000000 | byte cap of every transcript query (dry-run first) |
 | `HUB_BQ_FACTS_MAX_BYTES` | 5000000000 | byte cap of every facts and check query (dry-run first; at most 5 GB) |
-| `HUB_BQ_DAY_MAX_BYTES` | 110000000000 | bytes the long-running worker's facts source may use in one calendar day (IST); past it no facts query runs until midnight IST |
+| `HUB_BQ_DAY_MAX_BYTES` | 110000000000 | bytes the long-running worker's facts source may use in one calendar day (IST); past it no facts query runs until midnight IST. Sized for hourly runs; production sets 45000000000 for its five (transcript reads do not count; a restart starts the count at zero) |
 | `HUB_BQ_TOTAL_MAX_BYTES` | 20000000000 | bytes one data checks run or one facts backfill may use in its process; past it no query runs |
 | `HUB_FACTS_WORKING_MONTHS` | 6 | working set: leads whose latest cycle started, or that were dialled or sold, in this many months; also the first calls read |
 | `HUB_FACTS_ACTIVITY_BACKFILL_D` | 90 | days of CRM activity read when there is no watermark (and by the backfill) |
@@ -534,9 +551,10 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_FACTS_MISSING_RUNS` | 3 | runs a lead may be missing before it is removed (soft delete) |
 | `HUB_FACTS_SHRINK_RATIO` / `HUB_FACTS_SHRINK_MIN_ROWS` | 0.8 / 20 | refuse a source that shrank suddenly |
 | `HUB_WORK_START` / `HUB_WORK_STOP` | `08:00` / `22:00` | working hours (IST) of the loops |
+| `HUB_FACTS_AT` | unset: every full hour of the working hours | IST times `HH:MM` of the facts sync, comma-separated, each inside the working hours, none twice (production: `08:00,11:00,14:00,17:00,20:00`); see "When the facts sync runs" above |
 | `HUB_DRAIN_TIMEOUT_S` | 75 | how long a stop waits for in-flight work |
 | `HUB_HEARTBEAT_STALE_S` | 120 | `/healthz` fails (503) when a loop is quiet this long; nothing else makes it fail |
-| `HUB_HEALTH_FACTS_MAX_AGE_S` | 7200 | `/healthz` warns (200, `facts_stale`) when no facts run succeeded this long in working hours |
+| `HUB_HEALTH_FACTS_MAX_AGE_S` | the longest gap between facts times plus one hour (7200 hourly, 14400 in production) | `/healthz` warns (200, `facts_stale`) when no facts run succeeded this long in working hours; a value set must be longer than that gap |
 | `HUB_HEALTH_QUEUE_MAX_WAIT_S` | 1800 | `/healthz` warns (200, `queue_waiting`) when a job waited this long while the model is not paused |
 | `HUB_HEALTH_QUOTE_PASS_MIN` / `HUB_HEALTH_QUOTE_MIN_CALLS` | 0.97 / 20 | `/healthz` warns (200, `quote_pass_low`) when today's (IST) share of checked quotes that passed the verbatim check is under the first, once at least the second number of calls were read today |
 | `HUB_HEALTH_LEAD_OPENS_MAX` | 200 | `/healthz` warns (200, `lead_open_burst`) when any one user opened more leads than this in the last hour |
@@ -559,9 +577,10 @@ The deploy kit does the setup: follow `docs/runbooks/first-deployment.md`. Its d
 runs `tools/deploy/provision.py`, which among other things sets the worker role's password; the
 worker's two connection strings (pooled and session) go into its Fly secrets. The image sets
 `HUB_HEALTH_HOST=0.0.0.0` so Fly's health check reaches `/healthz` on the private network, and
-the Cloudflare cron starts the machine for the working day and again at night, when it runs
-the nightly `--housekeeping` and stops. The data checks and the facts backfill run once, before
-the first scheduled run, as that runbook's worker part says.
+the monitor (a Cloudflare Worker, called by the database's scheduler) starts the machine for the
+working day and again at night, when it runs the nightly `--housekeeping` and stops. The data
+checks and the facts backfill run once, before the first scheduled run, as that runbook's worker
+part says.
 
 ## Synthetic seed (dev environment)
 
@@ -673,8 +692,12 @@ Done with the tools in `tools/deploy/`, in the order of `docs/runbooks/first-dep
 (every sign-in is refused while it is null), the admin emails, optionally `require_hd_claim`,
 and the worker role's password, `auth_config.py set` sets the exposed schemas (`api` and `app`
 only, extra search path `extensions`), the two sign-in hooks and the providers as in
-`config.toml`, and `verify.py` runs the closed-door checks. The worker connects as its own role
-`hub_worker`; it is not a member of `hub_api` and reaches only the views in schema `worker`.
+`config.toml`, and `verify.py` runs the closed-door checks (including that `anon` and
+`authenticated` reach nothing of pg_cron, pg_net or the Vault). Later (Part 6),
+`monitor_schedule.py set` schedules the monitor's calls in the database (pg_cron and pg_net, the
+URL and token in the Vault, both extensions closed to the API roles). The worker connects as its
+own role `hub_worker`; it is not a member of `hub_api` and reaches only the views in schema
+`worker`.
 
 A lead the facts sync has removed (`removed_at` set, after it was missing from 3 runs and a
 direct lookup confirmed it gone) is out of scope for every role, leadership and admin
@@ -700,9 +723,16 @@ command line, copied from `tools/deploy/env.example`; they never print a secret)
   private network only, restart on failure, 90 s to stop.
 - **Cloudflare**: the web app on Pages with a strict Content-Security-Policy (`web/public/_headers`,
   the Supabase origin filled in at build time; `npm run e2e:csp` runs the end-to-end tests
-  against a production-style build under that policy), and a cron Worker
-  (`deploy/cloudflare/cron/`) that starts the worker at 07:55 and 22:55 IST and checks it hourly,
-  all from one cron trigger (the free plan allows only a few per account).
+  against a production-style build under that policy), and the monitor Worker
+  (`deploy/cloudflare/cron/`) that starts the worker at 07:55 and 22:55 IST and checks it hourly.
+  It has no Cloudflare cron trigger (the account has none to spare): the hosted database's
+  scheduler (pg_cron, `25,35 2-17 * * *` UTC, set by `tools/deploy/monitor_schedule.py`) calls
+  its `POST /run` with a bearer token kept in the database's Vault and in the Worker secret
+  `RUN_TOKEN`; the Worker picks the task from its own clock. Known weakness, accepted: when the
+  database is down or paused nothing calls the monitor, so the worker is not started or checked
+  and **no alert is sent** (`docs/runbooks/alerts.md`, "The monitor's schedule"). Putting the
+  `crons` line back into `wrangler.toml` makes a Cloudflare cron trigger fire it instead; both at
+  once only cause harmless duplicate runs.
 
 ## What is built and what is not
 

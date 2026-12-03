@@ -314,6 +314,7 @@ def test_check_says_which_sources_are_configured_without_names(su, worker_url, e
     assert cli.main(["--check"], _env(example_dir, worker_url)) == 0
     out = capsys.readouterr().out
     assert "facts configured" in out and "activity sources 0" in out
+    assert "facts sync at 08:00, 09:00" in out and "facts_stale after 120 minutes" in out
     cfg = json.loads((example_dir / SOURCES_FILE).read_text(encoding="utf-8"))
     for name in cfg["tables"].values():
         assert name not in out
