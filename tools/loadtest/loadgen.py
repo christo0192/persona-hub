@@ -491,6 +491,10 @@ select l.n, l.lead_id, k.k,
        loadtest.r(l.n * 1000 + k.k, %(seed)s * 1000 + 32) as u_dur
 from loadtest.glead l
 cross join lateral generate_series(1, l.n_attempts) as k (k);
+-- later steps look up one lead's draws (correlated subqueries on n); without this index each
+-- lookup reads the whole table, which is quadratic in the leads and does not finish at full volume
+create unique index on loadtest.gcall (n, k);
+analyze loadtest.gcall;
 create unlogged table loadtest.gagg as
 select c.n, count(*) filter (where c.connected) as nc, max(c.started_at) filter (where c.connected) as lc,
        min(c.k) filter (where c.connected and c.u_dur > 0.12) as first_long
