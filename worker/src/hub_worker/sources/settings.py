@@ -86,12 +86,15 @@ def load_bq_connection(env: Mapping[str, str] | None = None) -> BigQueryConnecti
 
 
 # The long-running worker's facts source has a per-day allowance instead of a per-process total:
-# the process runs all day, so a per-process total would stop the hourly sync after a handful of
-# runs. Sizing: the designed schedule is at most 15 facts runs a day (on the hour from 08:00 to
-# 21:00 IST, 14 runs, plus one catch-up run at start), and a facts run scans about 2.5 GB, so a
-# day's designed scan is about 15 x 2.5 = 37.5 GB. Three times that, rounded down to 110 GB,
-# leaves room for retries and a restart while still stopping a view that suddenly scans far more
-# on the same day.
+# the process runs all day, so a per-process total would stop the scheduled sync after a handful
+# of runs. Only the facts source counts against it (the transcript source has its own per-query
+# cap, HUB_BQ_MAX_BYTES_BILLED, and no daily allowance). The count lives in the process, so a
+# restart starts it again at zero. Sizing of this default, for the default schedule (HUB_FACTS_AT
+# unset): at most 15 facts runs a day (on the hour from 08:00 to 21:00 IST, 14 runs, plus one
+# catch-up run at start), and a facts run scans about 2.5 GB, so a day's designed scan is about
+# 15 x 2.5 = 37.5 GB. Three times that, rounded down to 110 GB, leaves room for retries and a
+# restart while still stopping a view that suddenly scans far more on the same day. A schedule
+# with fewer HUB_FACTS_AT times should lower it the same way: (times + 1) x 2.5 GB x 3.
 DAY_MAX_BYTES_DEFAULT = 110_000_000_000
 
 

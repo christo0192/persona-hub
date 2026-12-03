@@ -1,9 +1,24 @@
 import { describe, expect, it, vi } from "vitest";
 import wranglerToml from "../wrangler.toml?raw";
 import { FlyApi, alertBody, sendAlert } from "../src/clients";
-import worker, { NO_TASK, run, type Env } from "../src/index";
+import worker, {
+  ALREADY,
+  alertMode,
+  ANSWER,
+  NO_TASK,
+  RUN_TOKEN_MIN,
+  bearerToken,
+  constantTimeEqual,
+  handle,
+  run,
+  tokenMatches,
+  type Env,
+  type Memory,
+} from "../src/index";
 import {
   CRON,
+  EARLY_MS,
+  LATE_MS,
   SCHEDULE,
   checkProblems,
   clockMinutes,
@@ -13,6 +28,7 @@ import {
   istMinutes,
   pickMachine,
   taskAt,
+  taskDue,
   utcClock,
   type Task,
 } from "../src/monitor";
@@ -142,13 +158,16 @@ const FIRING: [string, Task | null][] = [
   ["17:35", null],
 ];
 
-describe("one cron trigger", () => {
-  it("is the only one wrangler.toml declares, and the one the code expects", () => {
+describe("one schedule", () => {
+  it("is declared by no Cloudflare cron trigger: wrangler.toml has `crons = []` and a workers.dev address", () => {
     expect(wranglerToml.match(/^\s*crons\s*=/gm)).toHaveLength(1);
     const line = /^\s*crons\s*=\s*\[(.*)\]\s*$/m.exec(wranglerToml);
     expect(line).not.toBeNull();
-    const declared = [...line![1]!.matchAll(/"([^"]*)"/g)].map((m) => m[1]);
-    expect(declared).toEqual([CRON]);
+    expect(line![1]!.trim()).toBe("");
+    expect(wranglerToml).toMatch(/^workers_dev = true$/m);
+    expect(wranglerToml).toMatch(/^preview_urls = false$/m);
+    // the line that would bring a cron trigger back is the code's expression, commented out
+    expect(wranglerToml).toContain(`#   crons = ["${CRON}"]`);
     expect(CRON).toBe("25,35 2-17 * * *");
   });
 
@@ -486,6 +505,465 @@ describe("a whole run", () => {
       ]);
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("the call window (POST /run takes the task from the Worker's clock)", () => {
+  const moments = Object.entries(SCHEDULE).map(([hhmm, task]) => {
+    const [h, m] = hhmm.split(":").map(Number) as [number, number];
+    return { at: utc(h, m), task };
+  });
+  const s = (at: Date, seconds: number) => new Date(at.getTime() + seconds * 1000);
+
+  it("is 10 seconds early to 5 minutes late, both ends included, to the second", () => {
+    expect(LATE_MS).toBe(300_000);
+    expect(EARLY_MS).toBe(10_000);
+    for (const { at, task } of moments) {
+      for (const sec of [-10, -9, 0, 1, 2, 59, 60, 61, 299, 300]) {
+        expect(taskDue(s(at, sec))).toEqual({ task, moment: at });
+      }
+      for (const sec of [-11, -10.001, 300.001, 301, 360]) expect(taskDue(s(at, sec))).toBeNull();
+    }
+  });
+
+  it("gives every second of a day at most one task, and none between windows", () => {
+    const minutes = moments.map(({ at }) => at.getTime()).sort((a, b) => a - b);
+    const gaps = minutes.map((m, i) => (i === 0 ? m + 86_400_000 - minutes[minutes.length - 1]! : m - minutes[i - 1]!));
+    expect(Math.min(...gaps)).toBe(10 * 60_000);
+    expect(Math.min(...gaps)).toBeGreaterThan(LATE_MS + EARLY_MS);
+    const day = Date.UTC(2026, 11, 2);
+    let due = 0;
+    for (let t = day; t < day + 86_400_000; t += 1000) {
+      const inside = moments.filter(({ at }) => t >= at.getTime() - EARLY_MS && t <= at.getTime() + LATE_MS);
+      expect(inside.length).toBeLessThanOrEqual(1);
+      const got = taskDue(new Date(t));
+      expect(got).toEqual(inside[0] ? { task: inside[0].task, moment: inside[0].at } : null);
+      if (got) due += 1;
+    }
+    expect(due).toBe(moments.length * 311); // 10 s early + the minute's second + 300 s late
+    for (const [h, m, sec] of [[2, 30, 1], [3, 25, 0], [12, 0, 0], [16, 35, 0], [17, 35, 0], [0, 0, 0], [23, 59, 59]] as const) {
+      expect(taskDue(s(utc(h, m), sec))).toBeNull();
+    }
+  });
+});
+
+const RUN_TOKEN = "Rt0123456789abcdefghijklmnopqrstuvwxyz_-RUNTOKEN";
+const HENV: Env = { ...ENV, RUN_TOKEN };
+const RUN_URL = "https://monitor.example.workers.dev/run";
+
+function request(opts: { url?: string; method?: string; auth?: string | null; body?: string; headers?: Record<string, string> } = {}) {
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+  const auth = opts.auth === undefined ? `Bearer ${RUN_TOKEN}` : opts.auth;
+  if (auth !== null) headers.Authorization = auth;
+  const method = opts.method ?? "POST";
+  return new Request(opts.url ?? RUN_URL, { method, headers, body: method === "GET" || method === "HEAD" ? undefined : opts.body });
+}
+
+function context() {
+  const waits: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (p: Promise<unknown>) => waits.push(p), passThroughOnException: () => {} } as unknown as ExecutionContext;
+  return { ctx, waits };
+}
+
+const fresh = (): Memory => ({ lastMoment: null });
+const at = (h: number, m: number, sec = 0) => new Date(utc(h, m).getTime() + sec * 1000);
+
+async function call(req: Request, env: Env, now: Date, fetchFn: typeof fetch, mem: Memory = fresh()) {
+  const { ctx, waits } = context();
+  const res = await handle(req, env, ctx, now, fetchFn, mem);
+  await Promise.all(waits);
+  return { res, text: await res.text() };
+}
+
+describe("POST /run: who may call", () => {
+  it("answers 404 for any other path, before looking at the token", async () => {
+    for (const path of ["/", "/run/", "/runs", "/RUN", "/run/x", "/x/run", "/favicon.ico"]) {
+      const f = fakeFetch({});
+      const { res, text } = await call(request({ url: `https://monitor.example.workers.dev${path}` }), HENV, at(2, 25, 2), f.fn);
+      expect([res.status, text]).toEqual([404, ANSWER.notFound]);
+      expect(f.calls).toHaveLength(0);
+    }
+  });
+
+  it("answers 405 for another method on /run", async () => {
+    for (const method of ["GET", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+      const f = fakeFetch({});
+      const { res, text } = await call(request({ method }), HENV, at(2, 25, 2), f.fn);
+      expect([res.status, text]).toEqual([405, ANSWER.notAllowed]);
+      expect(res.headers.get("Allow")).toBe("POST");
+      expect(f.calls).toHaveLength(0);
+    }
+  });
+
+  it("answers 401 for a missing or wrong token, and runs nothing", async () => {
+    const wrong = [
+      null,
+      "",
+      "Bearer",
+      "Bearer ",
+      `Basic ${RUN_TOKEN}`,
+      `Bearer ${RUN_TOKEN.slice(0, -1)}`,
+      `Bearer ${RUN_TOKEN}x`,
+      `Bearer ${RUN_TOKEN.slice(0, -1)}X`,
+      `Bearer  ${RUN_TOKEN}`,
+      `Bearer ${RUN_TOKEN} x`,
+      `Bearer ${RUN_TOKEN},Bearer ${RUN_TOKEN}`,
+      `Bearer ${"a".repeat(600)}`,
+      RUN_TOKEN,
+    ];
+    for (const auth of wrong) {
+      const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}) });
+      const { res, text } = await call(request({ auth }), HENV, at(2, 25, 2), f.fn);
+      expect([res.status, text]).toEqual([401, ANSWER.unauthorized]);
+      expect(f.calls).toHaveLength(0);
+    }
+    // the scheme is case-insensitive, the token is not
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}) });
+    expect((await call(request({ auth: `bearer ${RUN_TOKEN}` }), HENV, at(2, 25, 2), f.fn)).res.status).toBe(200);
+    expect((await call(request({ auth: `Bearer ${RUN_TOKEN.toUpperCase()}` }), HENV, at(2, 25, 2), f.fn)).res.status).toBe(401);
+  });
+
+  it("refuses every request while RUN_TOKEN is not set or too short, whatever the caller sends", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const short = "s".repeat(RUN_TOKEN_MIN - 1);
+    for (const [env, auth] of [
+      [{ ...ENV }, "Bearer "],
+      [{ ...ENV }, null],
+      [{ ...ENV, RUN_TOKEN: "" }, "Bearer "],
+      [{ ...ENV, RUN_TOKEN: "   " }, "Bearer "],
+      [{ ...ENV, RUN_TOKEN: short }, `Bearer ${short}`],
+    ] as [Env, string | null][]) {
+      const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}) });
+      const { res, text } = await call(request({ auth }), env, at(2, 25, 2), f.fn);
+      expect([res.status, text]).toEqual([401, ANSWER.unauthorized]);
+      expect(f.calls).toHaveLength(0);
+    }
+    expect(errors.mock.calls.flat().join(" ")).toMatch(/RUN_TOKEN is not set/);
+    expect(errors.mock.calls.flat().join(" ")).not.toContain(short);
+    // exactly the minimum length is accepted
+    const ok = "k".repeat(RUN_TOKEN_MIN);
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}) });
+    expect((await call(request({ auth: `Bearer ${ok}` }), { ...ENV, RUN_TOKEN: ok }, at(2, 25, 2), f.fn)).res.status).toBe(200);
+  });
+
+  it("takes the Worker's RUN_TOKEN without surrounding whitespace (a pasted newline)", async () => {
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}) });
+    const { res } = await call(request(), { ...ENV, RUN_TOKEN: `${RUN_TOKEN}\r\n` }, at(2, 25, 2), f.fn);
+    expect(res.status).toBe(200);
+  });
+});
+
+describe("the token compare", () => {
+  /** A byte array that counts how often each index is read. */
+  function counted(bytes: number[]) {
+    const reads: number[] = [];
+    const proxy = new Proxy(bytes, {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) reads.push(Number(key));
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    return { proxy, reads };
+  }
+
+  it("reads every byte up to the longer length, whether the first byte or the length differs", () => {
+    const same = [1, 2, 3, 4, 5, 6, 7, 8];
+    for (const other of [[9, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4, 5, 6, 7, 9], [1, 2], [], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]) {
+      const a = counted(same);
+      const b = counted(other);
+      expect(constantTimeEqual(a.proxy, b.proxy)).toBe(false);
+      const n = Math.max(same.length, other.length);
+      expect(new Set(a.reads).size).toBe(n);
+      expect(new Set(b.reads).size).toBe(n);
+    }
+    expect(constantTimeEqual([1, 2, 3], [1, 2, 3])).toBe(true);
+    expect(constantTimeEqual([], [])).toBe(true);
+    expect(constantTimeEqual([0, 0], [0])).toBe(false); // a missing byte is not a zero byte
+  });
+
+  it("hashes both sides first, so the bytes compared are always two 32-byte digests", async () => {
+    const digest = vi.spyOn(crypto.subtle, "digest");
+    expect(await tokenMatches(RUN_TOKEN, RUN_TOKEN)).toBe(true);
+    expect(await tokenMatches("", RUN_TOKEN)).toBe(false);
+    expect(await tokenMatches(RUN_TOKEN + "x", RUN_TOKEN)).toBe(false);
+    expect(digest).toHaveBeenCalledTimes(6);
+    // a request without a token still costs the same compare
+    digest.mockClear();
+    await call(request({ auth: null }), HENV, at(2, 25, 2), fakeFetch({}).fn);
+    expect(digest).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads a bearer token only in the expected form", () => {
+    expect(bearerToken(`Bearer ${RUN_TOKEN}`)).toBe(RUN_TOKEN);
+    expect(bearerToken(`BEARER ${RUN_TOKEN}`)).toBe(RUN_TOKEN);
+    for (const bad of [null, "", "Bearer", `Bearer ${RUN_TOKEN} x`, "Bearer a b", "Bearer ä", `Bearer ${"a".repeat(257)}`, `Token ${RUN_TOKEN}`]) {
+      expect(bearerToken(bad)).toBe("");
+    }
+  });
+});
+
+describe("POST /run: what it runs", () => {
+  it("runs the task due by the Worker's clock and answers {task, started, problems}", async () => {
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}) });
+    const { res, text } = await call(request(), HENV, at(2, 25, 2), f.fn);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toMatch(/^application\/json/);
+    expect(JSON.parse(text)).toEqual({ task: "start-day", started: true, problems: 0 });
+  });
+
+  it("counts the problems of a run that alerted", async () => {
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}), [HOOK]: json({}) });
+    const { text } = await call(request(), HENV, at(6, 35, 3), f.fn);
+    expect(JSON.parse(text)).toEqual({ task: "check", started: true, problems: 1 });
+  });
+
+  it("does nothing outside every window and says so", async () => {
+    for (const now of [at(12, 0), at(3, 25, 1), at(2, 30, 1), at(2, 24, 49), at(17, 35, 0), at(23, 0)]) {
+      const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}), [HOOK]: json({}) });
+      const { res, text } = await call(request(), HENV, now, f.fn);
+      expect(res.status).toBe(200);
+      expect(JSON.parse(text)).toEqual({ task: "none", note: NO_TASK });
+      expect(f.calls).toHaveLength(0);
+    }
+  });
+
+  it("makes the same Fly calls and sends the same alert as the cron path, for each task", async () => {
+    const cases: [Date, string][] = [
+      [utc(2, 25), "stopped"], // start-day: start, no alert
+      [utc(2, 25), "started"], // start-day: nothing to do
+      [utc(6, 35), "stopped"], // check: start and alert
+      [utc(6, 35), "started"], // check: read the checks, alert on the failing one
+      [utc(17, 25), "stopped"], // start-housekeeping: start
+      [utc(17, 25), "started"], // start-housekeeping: alert, still running
+    ];
+    for (const [moment, state] of cases) {
+      const answers = () => ({
+        [MACHINES]: json([{ id: "a1b2c3d4e5f607", state, checks: [{ name: "healthz", status: "critical" }] }]),
+        [START]: json({}),
+        [HOOK]: json({}),
+      });
+      const cron = fakeFetch(answers());
+      const results: Promise<unknown>[] = [];
+      const ctx = { waitUntil: (p: Promise<unknown>) => results.push(p), passThroughOnException: () => {} } as unknown as ExecutionContext;
+      vi.stubGlobal("fetch", cron.fn);
+      try {
+        await worker.scheduled({ scheduledTime: moment.getTime(), cron: CRON, noRetry: () => {} } as unknown as ScheduledController, HENV, ctx);
+        await Promise.all(results);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+      const http = fakeFetch(answers());
+      const { res } = await call(request(), HENV, new Date(moment.getTime() + 1_500), http.fn);
+      expect(res.status).toBe(200);
+      expect(http.calls).toEqual(cron.calls);
+      expect(http.calls.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("ignores the request body, the query and every other header", async () => {
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "passing" }] }]) });
+    const req = request({
+      url: `${RUN_URL}?task=start-housekeeping&at=2026-12-02T17:25:00Z`,
+      body: JSON.stringify({ task: "start-housekeeping", scheduledTime: utc(17, 25).getTime() }),
+      headers: { "Content-Type": "application/json", Date: utc(17, 25).toUTCString(), "X-Task": "start-day" },
+    });
+    const { text } = await call(req, HENV, at(9, 35, 2), f.fn);
+    expect(JSON.parse(text)).toEqual({ task: "check", started: false, problems: 0 });
+  });
+
+  it("skips an immediate repeat of the same moment in the same isolate, and is safe without that memory", async () => {
+    let state = "stopped";
+    const machines = () => new Response(JSON.stringify([{ id: "a1b2c3d4e5f607", state }]));
+    const start = () => {
+      state = "starting";
+      return new Response("{}");
+    };
+    const f = fakeFetch({ [MACHINES]: machines, [START]: start, [HOOK]: json({}) });
+    const mem = fresh();
+    expect(JSON.parse((await call(request(), HENV, at(2, 25, 1), f.fn, mem)).text)).toEqual({ task: "start-day", started: true, problems: 0 });
+    expect(JSON.parse((await call(request(), HENV, at(2, 26, 30), f.fn, mem)).text)).toEqual({ task: "start-day", note: ALREADY });
+    expect(f.calls.filter((c) => c.method === "POST")).toHaveLength(1);
+    // a recycled isolate (no memory) runs it again, as a duplicate cron event would: the machine is starting
+    expect(JSON.parse((await call(request(), HENV, at(2, 27), f.fn, fresh())).text)).toEqual({ task: "start-day", started: false, problems: 0 });
+    expect(f.calls.filter((c) => c.method === "POST")).toHaveLength(1);
+    // the next moment is a new one
+    state = "stopped";
+    const { text } = await call(request(), HENV, at(2, 35, 2), f.fn, mem);
+    expect(JSON.parse(text)).toMatchObject({ task: "check", started: true });
+  });
+
+  it("answers 500 with fixed words when the task throws, alerting as the cron path does, and lets a retry run", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const mem = fresh();
+    // no webhook: the run refuses before any Fly call
+    const none = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}) });
+    const r1 = await call(request(), { ...HENV, ALERT_WEBHOOK_URL: "" }, at(6, 35, 2), none.fn, mem);
+    expect([r1.res.status, r1.text]).toEqual([500, ANSWER.failed]);
+    expect(none.calls).toHaveLength(0);
+    // the webhook refuses the alert: the alert was tried, as it would be for a cron event
+    const refused = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}), [HOOK]: json({}, 500) });
+    const r2 = await call(request(), HENV, at(6, 35, 20), refused.fn, mem);
+    expect([r2.res.status, r2.text]).toEqual([500, ANSWER.failed]);
+    expect(refused.calls.filter((c) => c.url.startsWith("https://chat.example.test"))).toHaveLength(1);
+    expect(errors.mock.calls.flat().join(" ")).not.toContain("webhook-secret");
+  });
+
+  it("uses the clock at arrival in the deployed fetch handler", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(at(12, 0, 30));
+      const { ctx } = context();
+      const res = await worker.fetch(request(), HENV, ctx);
+      expect(JSON.parse(await res.text())).toEqual({ task: "none", note: NO_TASK });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("POST /run: what it gives away", () => {
+  const MARK = "zz-marker-7f3a";
+
+  it("never reflects the request in a response, never sends a secret, never sends CORS headers", async () => {
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const headers = { "X-Mark": MARK, Origin: `https://${MARK}.example.test`, Cookie: `m=${MARK}`, "User-Agent": MARK };
+    const cases: [Request, Env, Date, Record<string, () => Response>][] = [
+      [request({ url: `https://monitor.example.workers.dev/${MARK}?${MARK}=1`, headers }), HENV, at(2, 25, 1), {}],
+      [request({ url: `${RUN_URL}?${MARK}=1`, method: "PUT", body: MARK, headers }), HENV, at(2, 25, 1), {}],
+      [request({ auth: `Bearer ${MARK}`, body: MARK, headers }), HENV, at(2, 25, 1), {}],
+      [request({ auth: `Bearer ${MARK}`, body: MARK, headers }), { ...ENV }, at(2, 25, 1), {}],
+      [request({ url: `${RUN_URL}?${MARK}=1`, body: MARK, headers }), HENV, at(12, 0), {}],
+      [request({ url: `${RUN_URL}?${MARK}=1`, body: MARK, headers }), HENV, at(6, 35, 1),
+        { [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}), [HOOK]: json({}) }],
+      [request({ url: `${RUN_URL}?${MARK}=1`, body: MARK, headers }), HENV, at(6, 35, 1),
+        { [MACHINES]: json({ error: `bad token ${TOKEN}` }, 401), [HOOK]: json({}, 500) }],
+    ];
+    const statuses: number[] = [];
+    for (const [req, env, now, answers] of cases) {
+      const f = fakeFetch(answers);
+      const { res, text } = await call(req, env, now, f.fn);
+      statuses.push(res.status);
+      const shown = text + " " + [...res.headers.entries()].map(([k, v]) => `${k}: ${v}`).join(" ");
+      for (const secret of [MARK, RUN_TOKEN, "secret-token-value", "webhook-secret"]) expect(shown).not.toContain(secret);
+      expect([...res.headers.keys()].filter((k) => k.toLowerCase().startsWith("access-control"))).toEqual([]);
+      for (const c of f.calls) expect(c.body + JSON.stringify(c.headers)).not.toContain(MARK);
+    }
+    expect(statuses).toEqual([404, 405, 401, 401, 200, 200, 500]);
+    const logged = [...logs.mock.calls, ...errors.mock.calls].flat().join(" ");
+    for (const secret of [MARK, RUN_TOKEN, "secret-token-value", "webhook-secret"]) expect(logged).not.toContain(secret);
+  });
+});
+
+describe("alert modes (ALERTS)", () => {
+  const LOGGED = { ...HENV, ALERTS: "log", ALERT_WEBHOOK_URL: "" };
+  const stopped = () => ({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}), [HOOK]: json({}) });
+  const event = (at: Date) => ({ scheduledTime: at.getTime(), cron: CRON, noRetry: () => {} }) as unknown as ScheduledController;
+
+  async function scheduled(env: Env, moment: Date, answers: Record<string, () => Response>) {
+    const f = fakeFetch(answers);
+    const results: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => results.push(p), passThroughOnException: () => {} } as unknown as ExecutionContext;
+    vi.stubGlobal("fetch", f.fn);
+    try {
+      await worker.scheduled(event(moment), env, ctx);
+      return { f, settled: await Promise.allSettled(results) };
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }
+
+  it("reads the variable: unset or webhook, log; anything else is refused", () => {
+    expect(alertMode(undefined)).toBe("webhook");
+    expect(alertMode("")).toBe("webhook");
+    expect(alertMode("webhook")).toBe("webhook");
+    expect(alertMode("log")).toBe("log");
+    for (const bad of ["Log", "email", "none", " log", "webhook,log"]) expect(() => alertMode(bad)).toThrow(/ALERTS must be/);
+  });
+
+  it("ships log-only for now in wrangler.toml, with the reason", () => {
+    expect(wranglerToml).toMatch(/^ALERTS = "log"$/m);
+    expect(wranglerToml).toMatch(/TEMPORARY, until the alert webhook exists/);
+  });
+
+  it("by default still refuses a task without a webhook, on both entry points", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const env of [{ ...HENV, ALERT_WEBHOOK_URL: "" }, { ...HENV, ALERTS: "webhook", ALERT_WEBHOOK_URL: "" }]) {
+      const s = await scheduled(env, utc(6, 35), stopped());
+      expect(s.settled[0]).toMatchObject({ status: "rejected" });
+      expect(s.f.calls).toHaveLength(0);
+      const h = fakeFetch(stopped());
+      const { res, text } = await call(request(), env, at(6, 35, 2), h.fn);
+      expect([res.status, text]).toEqual([500, ANSWER.failed]);
+      expect(h.calls).toHaveLength(0);
+    }
+    expect(errors).toHaveBeenCalled();
+  });
+
+  it("refuses an unknown ALERTS value on both entry points, before any Fly call", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const env = { ...HENV, ALERTS: "email" };
+    const s = await scheduled(env, utc(6, 35), stopped());
+    expect(s.settled[0]).toMatchObject({ status: "rejected" });
+    expect(String((s.settled[0] as PromiseRejectedResult).reason)).toMatch(/ALERTS must be/);
+    expect(s.f.calls).toHaveLength(0);
+    const h = fakeFetch(stopped());
+    const { res, text } = await call(request(), env, at(6, 35, 2), h.fn);
+    expect([res.status, text]).toEqual([500, ANSWER.failed]);
+    expect(h.calls).toHaveLength(0);
+    expect(errors).toHaveBeenCalled();
+  });
+
+  it("in log mode without a webhook runs the task as usual and logs the alert instead (scheduled)", async () => {
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+    const s = await scheduled(LOGGED, utc(6, 35), stopped());
+    expect(s.settled[0]).toEqual({
+      status: "fulfilled",
+      value: { task: "check", problems: ["the worker was stopped during working hours; it has been started"], started: true, alerts: "log-only" },
+    });
+    expect(s.f.calls.map((c) => `${c.method} ${c.url}`)).toEqual([MACHINES, "POST https://api.machines.dev/v1/apps/persona-hub-worker/machines/a1b2c3d4e5f607/start"]);
+    const lines = logs.mock.calls.map((c) => String(c[0]));
+    const alert = lines.map((l) => JSON.parse(l) as Record<string, unknown>).find((o) => o.alert === "log-only");
+    expect(alert?.body).toEqual(alertBody("chat", "check", ["the worker was stopped during working hours; it has been started"], utc(6, 35)));
+    expect(lines.join(" ")).not.toMatch(/secret-token-value|webhook-secret|RUNTOKEN/);
+  });
+
+  it("in log mode without a webhook answers the HTTP call with alerts: log-only, and logs nothing when all is well", async () => {
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+    const h = fakeFetch(stopped());
+    const { res, text } = await call(request(), LOGGED, at(6, 35, 2), h.fn);
+    expect(res.status).toBe(200);
+    expect(JSON.parse(text)).toEqual({ task: "check", started: true, problems: 1, alerts: "log-only" });
+    expect(h.calls.filter((c) => c.url.startsWith("https://chat.example.test"))).toHaveLength(0);
+    // the same Fly calls as webhook mode
+    const w = fakeFetch(stopped());
+    await call(request(), HENV, at(6, 35, 2), w.fn);
+    expect(h.calls).toEqual(w.calls.filter((c) => !c.url.startsWith("https://chat.example.test")));
+    logs.mockClear();
+    const quiet = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "passing" }] }]) });
+    const r = await call(request(), LOGGED, at(6, 35, 2), quiet.fn);
+    expect(JSON.parse(r.text)).toEqual({ task: "check", started: false, problems: 0, alerts: "log-only" });
+    expect(logs.mock.calls.map((c) => String(c[0])).some((l) => l.includes('"alert":"log-only"'))).toBe(false);
+  });
+
+  it("in log mode with a webhook set still posts (the webhook wins), on both entry points", async () => {
+    const env = { ...HENV, ALERTS: "log" };
+    const s = await scheduled(env, utc(6, 35), stopped());
+    expect(s.settled[0]).toMatchObject({ status: "fulfilled", value: { task: "check", started: true } });
+    expect((s.settled[0] as PromiseFulfilledResult<Record<string, unknown>>).value.alerts).toBeUndefined();
+    expect(s.f.calls.filter((c) => c.url.startsWith("https://chat.example.test"))).toHaveLength(1);
+    const h = fakeFetch(stopped());
+    const { text } = await call(request(), env, at(6, 35, 2), h.fn);
+    expect(JSON.parse(text)).toEqual({ task: "check", started: true, problems: 1 });
+    expect(h.calls.filter((c) => c.url.startsWith("https://chat.example.test"))).toHaveLength(1);
+  });
+
+  it("does nothing at a moment with no task, whatever the mode", async () => {
+    for (const env of [LOGGED, { ...HENV, ALERTS: "email" }]) {
+      const s = await scheduled(env, utc(3, 25), stopped());
+      expect(s.settled[0]).toEqual({ status: "fulfilled", value: { task: "none", problems: [], started: false, note: NO_TASK } });
+      expect(s.f.calls).toHaveLength(0);
     }
   });
 });

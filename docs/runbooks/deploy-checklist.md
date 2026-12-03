@@ -35,6 +35,9 @@ Use for every deploy of any part. Tick each line.
    Security Policy" lines. Response headers of the page include `content-security-policy`.
 4. Ops page: syncs running, the model health line healthy (after up to 15 minutes).
 5. No alert in the next hour.
+6. Monitor (after a cron deploy, or any time no start or alert came): after the next :25 or :35
+   past the hour, `.venv\Scripts\python tools/deploy/monitor_schedule.py --env-file .env.deploy show`
+   ends with "called and answered 200" (alerts.md, "The monitor's schedule").
 
 ## If something is wrong
 

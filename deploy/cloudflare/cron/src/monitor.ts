@@ -5,11 +5,14 @@
 export type Task = "start-day" | "check" | "start-housekeeping";
 
 /**
- * The Worker's one cron trigger (wrangler.toml `crons`), in UTC. A Cloudflare account on the
- * free plan has only a few cron triggers in all, so the three tasks share this one expression.
- * It fires at 02:25, 02:35, 03:25, 03:35, ... 17:25, 17:35 UTC (32 moments a day). The task is
- * chosen from the event's scheduled time (`taskAt`), never from the expression; the 16 moments
- * that are no task's do nothing.
+ * The one schedule of the three tasks, in UTC. It fires at 02:25, 02:35, 03:25, 03:35, ...
+ * 17:25, 17:35 UTC (32 moments a day). The task is chosen from the moment (`taskAt`, `taskDue`),
+ * never from the expression; the 16 moments that are no task's do nothing.
+ *
+ * Today the database's scheduler (pg_cron, `tools/deploy/monitor_schedule.py`, same expression)
+ * fires it and calls the Worker's `POST /run`; wrangler.toml declares no cron trigger. Putting
+ * this expression back into wrangler.toml's `crons` makes Cloudflare fire the `scheduled`
+ * handler instead (both at once only cause harmless duplicate runs).
  */
 export const CRON = "25,35 2-17 * * *";
 
@@ -49,6 +52,37 @@ export function utcClock(at: Date): string {
  */
 export function taskAt(scheduled: Date): Task | null {
   return SCHEDULE[utcClock(scheduled)] ?? null;
+}
+
+/**
+ * The window around a task's minute in which an HTTP call (`POST /run`) runs that task, by the
+ * Worker's own clock at arrival. The database calls a second or two after the minute, later when
+ * it is busy: a call may come up to LATE_MS after the minute (inclusive), and at most EARLY_MS
+ * before it (inclusive; clock skew between the two machines). The window is 5 min 10 s wide; two
+ * task minutes are at least 10 minutes apart (02:25 and 02:35), so no moment lies in two windows.
+ */
+export const LATE_MS = 5 * 60_000;
+export const EARLY_MS = 10_000;
+
+export interface Due {
+  task: Task;
+  /** The task's scheduled minute (seconds zero): the moment the run is for, as a cron event's. */
+  moment: Date;
+}
+
+/**
+ * The task due at `now` (the Worker's clock when a call arrives): the one whose scheduled minute
+ * M satisfies M - EARLY_MS <= now <= M + LATE_MS; null when there is none.
+ */
+export function taskDue(now: Date): Due | null {
+  const t = now.getTime();
+  if (!Number.isFinite(t)) return null;
+  for (let m = Math.ceil((t - LATE_MS) / 60_000) * 60_000; m <= t + EARLY_MS; m += 60_000) {
+    const moment = new Date(m);
+    const task = taskAt(moment);
+    if (task) return { task, moment };
+  }
+  return null;
 }
 
 const IST_OFFSET_MIN = 330;

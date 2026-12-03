@@ -5,8 +5,8 @@ Modes:
                    scheduler with the design 7.12 loops and serve /healthz
   --housekeeping   take the lock, run the nightly list once and exit
   --check          check settings, private content and that the database answers, say which
-                   sources are configured (never their names), then exit; runs nothing, takes
-                   no lock, calls no model and no BigQuery
+                   sources are configured (never their names) and when the facts sync runs,
+                   then exit; runs nothing, takes no lock, calls no model and no BigQuery
   --backfill-facts take the lock and load people, leads, calls and activity for the last
                    --months (default 6) through the facts sync, in batches of --batch-days
                    (default 31), resuming an unfinished backfill; --restart starts it again;
@@ -37,7 +37,7 @@ from typing import Any
 
 import psycopg
 
-from hub_worker.config import ConfigError, Settings, load_settings
+from hub_worker.config import ConfigError, Settings, facts_times, load_settings
 from hub_worker.db import SingleInstanceLock, Timeouts, connect_from, load_db_settings, transaction
 from hub_worker.db.settings import DbSettings
 from hub_worker.extraction.prompt import PromptBuilder
@@ -154,6 +154,14 @@ def describe_sources(sources: Sources) -> str:
             facts_text = "facts configured"
     exports = "export configured" if sources.exports is not None else "export not configured"
     return f"sources: transcripts configured; {facts_text}; {exports}"
+
+
+def describe_facts_schedule(settings: Settings) -> str:
+    """When the facts sync runs and when /healthz calls the facts lane stale (no names)."""
+    times = ", ".join(t.strftime("%H:%M") for t in facts_times(settings))
+    which = "HUB_FACTS_AT" if settings.facts_at else "every full hour, HUB_FACTS_AT unset"
+    minutes = round(settings.health_facts_max_age_s / 60)
+    return f"facts sync at {times} IST ({which}); facts_stale after {minutes} minutes without a good run"
 
 
 def check_database(db: DbSettings) -> None:
@@ -325,6 +333,7 @@ def main(
             )
         log.info("settings, private content and the database are fine")
         print(describe_sources(sources))
+        print(describe_facts_schedule(settings))
         return 0
 
     if args.backfill_facts:

@@ -10,6 +10,11 @@ Database checks (SUPABASE_DB_URL, SUPABASE_PROJECT_REF; `--local` for a local da
   - every `api` function is security definer with a pinned search_path
   - `anon` and `authenticated` have no usage on schema `private`
   - the worker role is not a superuser, cannot bypass row-level security and is no member of hub_api
+  - `anon` and `authenticated` can reach nothing of the scheduler, the HTTP client and the vault:
+    no usage on schemas `cron`, `net`, `vault`, no function they may execute and no table, view or
+    sequence they hold any privilege on, there or anywhere else among the objects of the
+    extensions pg_cron, pg_net and supabase_vault (trigger functions are not counted, as above;
+    a schema or extension that is not there has nothing to reach)
 HTTP checks (SUPABASE_URL, SUPABASE_ANON_KEY; skipped with --skip-http):
   - an unsigned request to an `api` function is refused (401 or 403)
   - schema `private` is not exposed by the API (406, PGRST106)
@@ -17,7 +22,8 @@ HTTP checks (SUPABASE_URL, SUPABASE_ANON_KEY; skipped with --skip-http):
 
 Prints one PASS or FAIL line per check (names of functions and tables only, never data or
 secrets) and exits 1 when any check fails. `--allow-anon-function` names one function that may
-be executable by `anon` (for a reviewed exception); there is none, and the data-age alerts
+be executable by `anon` (for a reviewed exception; in the extension check it exempts that
+function for `anon` and `authenticated`, nothing else); there is none, and the data-age alerts
 deliberately need none (they come from the worker's /healthz, docs/runbooks/alerts.md).
 """
 
@@ -35,6 +41,60 @@ import deploylib
 from deploylib import ToolError
 
 APP_SCHEMAS = ("api", "app", "private", "worker", "public")
+
+# The scheduler (pg_cron), the HTTP client (pg_net) and the vault (supabase_vault): schemas and
+# extensions whose objects no API role may reach (tools/deploy/monitor_schedule.py uses them).
+EXTENSION_SCHEMAS = ("cron", "net", "vault")
+EXTENSIONS = ("pg_cron", "pg_net", "supabase_vault")
+API_ROLES = ("anon", "authenticated")
+
+# What `anon` and `authenticated` can reach there: (role, kind, name) with kind schema, function,
+# table or sequence, and the name schema-qualified and quoted for reuse in a statement. An object
+# counts when it is in one of EXTENSION_SCHEMAS or belongs to one of EXTENSIONS wherever it lives.
+# Trigger and event-trigger functions are left out as in the anon check (they cannot be called).
+EXTENSION_REACH_SQL = """
+with r as (
+  select oid, rolname from pg_catalog.pg_roles where rolname = any(%(roles)s)
+), member as (
+  select d.classid, d.objid
+    from pg_catalog.pg_depend d join pg_catalog.pg_extension e on e.oid = d.refobjid
+   where d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass and d.deptype = 'e'
+     and e.extname = any(%(extensions)s)
+)
+select r.rolname::text, 'schema', pg_catalog.quote_ident(n.nspname)
+  from r cross join pg_catalog.pg_namespace n
+ where (n.nspname = any(%(schemas)s) or exists (select 1 from member m
+          where m.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass and m.objid = n.oid))
+   and pg_catalog.has_schema_privilege(r.oid, n.oid, 'USAGE, CREATE')
+union all
+select r.rolname::text, 'function', pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(p.proname)
+       || '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')'
+  from r cross join pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+ where (n.nspname = any(%(schemas)s) or exists (select 1 from member m
+          where m.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass and m.objid = p.oid))
+   and p.prorettype not in ('pg_catalog.trigger'::pg_catalog.regtype, 'pg_catalog.event_trigger'::pg_catalog.regtype)
+   and pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE')
+union all
+select r.rolname::text, case when c.relkind = 'S' then 'sequence' else 'table' end,
+       pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(c.relname)
+  from r cross join pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+ where (n.nspname = any(%(schemas)s) or exists (select 1 from member m
+          where m.classid = 'pg_catalog.pg_class'::pg_catalog.regclass and m.objid = c.oid))
+   and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
+   and case when c.relkind = 'S'
+            then pg_catalog.has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE')
+            else pg_catalog.has_table_privilege(r.oid, c.oid,
+                                                'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+       end
+order by 1, 2, 3
+"""
+
+
+def extension_reach(rows: Callable[..., list[tuple]]) -> list[tuple[str, str, str]]:
+    """(role, kind, name) of every object of the scheduler, the HTTP client or the vault that an
+    API role can reach. `rows(sql, params)` runs one query and returns its rows."""
+    params = {"roles": list(API_ROLES), "schemas": list(EXTENSION_SCHEMAS), "extensions": list(EXTENSIONS)}
+    return [(str(a), str(b), str(c)) for a, b, c in rows(EXTENSION_REACH_SQL, params)]
 
 
 @dataclass(frozen=True)
@@ -98,6 +158,11 @@ def database_checks(conn, allow_anon: Iterable[str] = ()) -> list[Check]:
     worker_ok = bool(rows) and not any(rows[0])
     out.append(Check("worker role is plain (no superuser, no bypassrls, not in hub_api)", worker_ok,
                      "" if worker_ok else "hub_worker or hub_api is missing, or hub_worker has extra rights"))
+
+    reach = [f"{role}: {kind} {name}" for role, kind, name in extension_reach(q)
+             if not (kind == "function" and name.split("(", 1)[0] in allowed)]
+    out.append(Check("anon and authenticated cannot reach pg_cron, pg_net or the vault", not reach,
+                     ", ".join(reach[:20]) + (f" (and {len(reach) - 20} more)" if len(reach) > 20 else "")))
     return out
 
 

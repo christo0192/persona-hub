@@ -39,6 +39,7 @@ SECRET_KEYS = (
     "SUPABASE_ANON_KEY",
     "HUB_WORKER_DB_PASSWORD",
     "GOOGLE_OAUTH_CLIENT_SECRET",
+    "MONITOR_RUN_TOKEN",
 )
 _URL_LIKE = re.compile(r"postgres(?:ql)?://\S+", re.IGNORECASE)
 _PASSWORD_SETTING = re.compile(r"(password\s*=\s*)\S+", re.IGNORECASE)

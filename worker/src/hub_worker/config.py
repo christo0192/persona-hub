@@ -13,6 +13,7 @@ import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import time
+from itertools import pairwise
 from pathlib import Path
 
 WORKER_ROOT = Path(__file__).resolve().parents[2]
@@ -33,6 +34,8 @@ CHILD_ENV_BASE = (
     "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "TZ", "CODEX_HOME",
 )  # fmt: skip
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+# a time of day, HH:MM (an hour of one digit is accepted, as for the working window)
+_CLOCK = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)")
 # names that are, or may hold, the worker's own settings or secrets: never passed to the CLI
 _REFUSED_PREFIXES = ("HUB_", "PG", "GOOGLE_", "GCLOUD", "CLOUDSDK_", "SUPABASE", "DATABASE", "BIGQUERY")
 _REFUSED_PARTS = ("PASSWORD", "PASSWD", "SECRET", "CREDENTIAL", "SALT", "DSN", "CONNECTION")
@@ -88,7 +91,9 @@ class Settings:
     heartbeat_stale_s: float
     health_host: str
     health_port: int
-    # /healthz warnings the cron alerts on (design 4.7); they never make /healthz fail
+    # /healthz warnings the cron alerts on (design 4.7); they never make /healthz fail. The facts
+    # limit is derived from the facts times when HUB_HEALTH_FACTS_MAX_AGE_S is unset
+    # (`facts_max_age_for`): 7200 for the hourly schedule
     health_facts_max_age_s: float = 7200.0
     health_queue_max_wait_s: float = 1800.0
     # design 7.8: today's quote pass rate under this warns, once this many calls were read
@@ -99,11 +104,97 @@ class Settings:
     # the nightly prune deletes access-log rows older than this many days (worker.prune_retention,
     # which refuses anything outside 14 to 365 so a typo cannot wipe the log)
     access_log_keep_days: int = 90
+    # HUB_FACTS_AT: the local (IST) times of the facts sync, sorted; empty: every full hour inside
+    # the working window (`facts_times` resolves it)
+    facts_at: tuple[time, ...] = ()
 
     @property
     def codex_command(self) -> tuple[str, ...]:
         """The executable and any leading arguments, before the `exec` arguments."""
         return (self.codex_bin, *self.codex_bin_args)
+
+
+# ------------------------------------------------------------------ the facts sync's times
+# The hourly schedule warns `facts_stale` after 2 hours: its 1-hour gap plus this grace. Other
+# schedules keep the grace and widen the gap (`facts_max_age_for`).
+FACTS_STALE_GRACE_S = 3600.0
+
+
+def hourly_times(start: time, stop: time) -> tuple[time, ...]:
+    """Every full hour inside the window (design 7.12: 08:00 to 21:00 for 08:00 to 22:00)."""
+    return tuple(time(h, 0) for h in range(24) if start <= time(h, 0) < stop)
+
+
+def facts_times(settings: Settings) -> tuple[time, ...]:
+    """The facts sync's times: HUB_FACTS_AT, or every full hour inside the working window."""
+    return settings.facts_at or hourly_times(settings.work_start, settings.work_stop)
+
+
+def _seconds(t: time) -> int:
+    return t.hour * 3600 + t.minute * 60
+
+
+def longest_facts_gap_s(times: tuple[time, ...], start: time, stop: time) -> float:
+    """The longest stretch of the working window without a facts time: between two consecutive
+    times, from the window's start to the first time, or from the last time to the stop."""
+    marks = [_seconds(start), *sorted(_seconds(t) for t in times), _seconds(stop)]
+    return float(max(b - a for a, b in pairwise(marks)))
+
+
+def facts_max_age_for(times: tuple[time, ...], start: time, stop: time) -> float:
+    """The `facts_stale` limit for these times: the longest gap plus one hour (7200 hourly)."""
+    return longest_facts_gap_s(times, start, stop) + FACTS_STALE_GRACE_S
+
+
+def _hhmm(t: time) -> str:
+    return t.strftime("%H:%M")
+
+
+def _facts_at(env: Mapping[str, str], name: str, start: time, stop: time) -> tuple[time, ...]:
+    """HUB_FACTS_AT: comma-separated times HH:MM, each inside the working window, none twice, in
+    any order (returned sorted). Unset or blank: () (every full hour)."""
+    raw = _get(env, name, None)
+    if raw is None:
+        return ()
+    items = [x.strip() for x in raw.split(",")]
+    if not any(items):
+        raise ConfigError(f"{name} must list at least one time of day as HH:MM, got {raw!r}")
+    if not all(items):
+        raise ConfigError(f"{name} has an empty item; give times as HH:MM separated by commas, got {raw!r}")
+    times: list[time] = []
+    for item in items:
+        m = _CLOCK.fullmatch(item)
+        if not m:
+            raise ConfigError(f"{name}: {item!r} is not a time of day as HH:MM (00:00 to 23:59)")
+        times.append(time(int(m.group(1)), int(m.group(2))))
+    twice = sorted({t for t in times if times.count(t) > 1})
+    if twice:
+        raise ConfigError(f"{name} lists {', '.join(_hhmm(t) for t in twice)} more than once")
+    outside = sorted(t for t in times if not start <= t < stop)
+    if outside:
+        raise ConfigError(
+            f"{name}: {', '.join(_hhmm(t) for t in outside)} outside the working window "
+            f"{_hhmm(start)} to {_hhmm(stop)} (HUB_WORK_START to HUB_WORK_STOP; a time must be at or "
+            "after the start and before the stop)"
+        )
+    return tuple(sorted(times))
+
+
+def _facts_max_age(env: Mapping[str, str], name: str, times: tuple[time, ...], start: time,
+                   stop: time) -> float:  # fmt: skip
+    """HUB_HEALTH_FACTS_MAX_AGE_S when set (it must be longer than the longest gap between facts
+    times, or `facts_stale` would warn between every two runs); else derived from the times."""
+    gap = longest_facts_gap_s(times, start, stop)
+    if _get(env, name, None) is None:
+        return gap + FACTS_STALE_GRACE_S
+    value = _float(env, name, 7200.0, 600.0, 86400.0)
+    if value <= gap:
+        raise ConfigError(
+            f"{name} ({value:g} s) must be longer than the longest gap between facts times "
+            f"({gap:g} s), or facts_stale would warn between every two runs; leave it unset to use "
+            f"{gap + FACTS_STALE_GRACE_S:g} s (the gap plus one hour)"
+        )
+    return value
 
 
 def _get(env: Mapping[str, str], name: str, default: str | None) -> str | None:
@@ -160,7 +251,7 @@ def _backoff(env: Mapping[str, str], name: str, default: str) -> tuple[float, ..
 
 def _clock_time(env: Mapping[str, str], name: str, default: str) -> time:
     raw = _get(env, name, default) or default
-    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", raw)
+    m = _CLOCK.fullmatch(raw)
     if not m:
         raise ConfigError(f"{name} must be a time of day as HH:MM, got {raw!r}")
     return time(int(m.group(1)), int(m.group(2)))
@@ -197,6 +288,11 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     work_stop = _clock_time(env, "HUB_WORK_STOP", "22:00")
     if not work_start < work_stop:
         raise ConfigError(f"HUB_WORK_STOP must be after HUB_WORK_START, got {work_start} and {work_stop}")
+    facts_at = _facts_at(env, "HUB_FACTS_AT", work_start, work_stop)
+    facts_max_age_s = _facts_max_age(
+        env, "HUB_HEALTH_FACTS_MAX_AGE_S", facts_at or hourly_times(work_start, work_stop), work_start,
+        work_stop,
+    )  # fmt: skip
 
     health_host = _get(env, "HUB_HEALTH_HOST", "127.0.0.1") or "127.0.0.1"
     if any(c.isspace() for c in health_host):
@@ -253,8 +349,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         heartbeat_stale_s=_float(env, "HUB_HEARTBEAT_STALE_S", 120.0, 5.0, 3600.0),
         health_host=health_host,
         health_port=_int(env, "HUB_HEALTH_PORT", 8080, 0, 65535),
-        # design 4.7: alert when no facts run succeeded in 2 hours, or a call waited over 30 minutes
-        health_facts_max_age_s=_float(env, "HUB_HEALTH_FACTS_MAX_AGE_S", 7200.0, 600.0, 86400.0),
+        # design 4.7: alert when no facts run succeeded in 2 hours (hourly; for other HUB_FACTS_AT
+        # times the longest gap between them plus one hour), or a call waited over 30 minutes
+        health_facts_max_age_s=facts_max_age_s,
         health_queue_max_wait_s=_float(env, "HUB_HEALTH_QUEUE_MAX_WAIT_S", 1800.0, 60.0, 86400.0),
         # design 7.8: alert if the daily quote pass rate is under 97%; a minimum sample of calls
         # so a handful of calls early in the day cannot alert
@@ -266,4 +363,5 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         access_log_keep_days=_int(
             env, "HUB_ACCESS_LOG_KEEP_DAYS", 90, ACCESS_LOG_KEEP_DAYS_MIN, ACCESS_LOG_KEEP_DAYS_MAX
         ),
+        facts_at=facts_at,
     )

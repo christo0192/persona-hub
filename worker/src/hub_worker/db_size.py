@@ -1,7 +1,7 @@
 """The database-size watch. The hosted free plan turns the project read-only when the database
 passes its size limit, and every read of this app writes an access-log row and a rate counter, so
 read-only means the app stops. The worker therefore measures the database at the end of every
-facts run (the hourly sync and each batch of the facts backfill, the two writers that make it
+facts run (the scheduled sync and each batch of the facts backfill, the two writers that make it
 grow quickly) and keeps the result where the Ops page and `/healthz` can read it.
 
 - Measured: `pg_database_size(current_database())` and the five largest tables (with their

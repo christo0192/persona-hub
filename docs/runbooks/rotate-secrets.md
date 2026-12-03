@@ -58,7 +58,21 @@ GitHub environments `production-web` and `production-cron`. Run deploy-cron to c
 
 Make a new webhook in the chat space, `npx wrangler secret put ALERT_WEBHOOK_URL` from
 `deploy/cloudflare/cron`, then delete the old webhook. Check with the "stop the machine" test of
-first-deployment Part 6 step 3.
+first-deployment Part 6 step 7.
+
+## Monitor run token (`MONITOR_RUN_TOKEN`, the Worker secret `RUN_TOKEN`)
+
+The database's scheduler sends it to the monitor Worker's `POST /run`; it is kept in the
+database's Vault, the Worker secret `RUN_TOKEN` and `.env.deploy`. Do both steps within a few
+minutes, not at :25 or :35 past the hour: in between, the Worker answers 401 and runs nothing.
+
+1. `.venv\Scripts\python tools/deploy/monitor_schedule.py --env-file .env.deploy set --rotate-token`
+   It makes a new token, saves it to `.env.deploy` and puts it in the Vault (prints
+   "vault: token rotated", never the token).
+2. From `deploy/cloudflare/cron`, in PowerShell:
+   `(Select-String -Path ..\..\..\.env.deploy -Pattern '^MONITOR_RUN_TOKEN=').Line.Substring(18) | npx wrangler secret put RUN_TOKEN`
+3. Check after the next :25 or :35: `monitor_schedule.py --env-file .env.deploy show` ends with
+   "called and answered 200".
 
 ## Google sign-in client secret
 

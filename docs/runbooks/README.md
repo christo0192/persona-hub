@@ -11,7 +11,7 @@ or a commit: secrets go from a local file straight into the place that keeps the
 | [production-migration.md](production-migration.md) | A change under `supabase/migrations/` must reach the hosted database |
 | [model-cli-login.md](model-cli-login.md) | The model CLI on the worker must be logged in, or logged in again |
 | [model-subscription-locked.md](model-subscription-locked.md) | Analysis stopped because the model subscription hit a limit or was locked |
-| [alerts.md](alerts.md) | An alert arrived, or you want to know which alerts exist; the database is getting close to the free plan's size limit ("Database size") |
+| [alerts.md](alerts.md) | An alert arrived, or you want to know which alerts exist; no alert or start came and the database may be down ("The monitor's schedule"); the database is getting close to the free plan's size limit ("Database size") |
 | [rotate-secrets.md](rotate-secrets.md) | A secret is due for rotation (every 90 days) or may have leaked |
 | [database-restore.md](database-restore.md) | Data in the hosted database was lost or damaged |
 | [quality-gate.md](quality-gate.md) | Before launch: measure what the production reading changes (the quality gate), over several nights |
@@ -23,7 +23,8 @@ or a commit: secrets go from a local file straight into the place that keeps the
 | Database (schema, functions, sign-in hooks) | Supabase project, Mumbai, free plan (500 MB database limit) | `.github/workflows/deploy-db.yml` (`tools/deploy/migrate.py`) |
 | Web app (static files) | Cloudflare Pages | `.github/workflows/deploy-web.yml` |
 | Worker (sync and analysis, one long-running process) | One Fly machine, region `sin`, with a volume | `.github/workflows/deploy-worker.yml` (`deploy/worker/Dockerfile`, `deploy/fly/fly.toml`) |
-| Cron (starts the worker, checks it, sends alerts) | Cloudflare Worker with one cron trigger (`25,35 2-17 * * *` UTC; the Worker picks the task from the run's time) | `.github/workflows/deploy-cron.yml` (`deploy/cloudflare/cron/`) |
+| Monitor (starts the worker, checks it, sends alerts) | Cloudflare Worker with no cron trigger, answering only `POST /run` with a bearer token; the Worker picks the task from its own clock | `.github/workflows/deploy-cron.yml` (`deploy/cloudflare/cron/`) |
+| The monitor's schedule (calls `POST /run` at `25,35 2-17 * * *` UTC) | The database: pg_cron job `persona-hub-monitor` through pg_net; the address and token in the Vault. Database down or paused: no call, no start, no check and no alert | `tools/deploy/monitor_schedule.py set` |
 
 All four workflows are started by hand (Actions tab, the workflow, "Run workflow" on `main`) and
 wait for an approval on their GitHub environment.
@@ -38,8 +39,9 @@ wait for an approval on their GitHub environment.
 | Model CLI login | The Fly volume, `/data/codex`, readable by the CLI's own user only | the model CLI |
 | Private prompt, taxonomy, rules, word lists | The Fly volume, `/data/private`, readable by the worker only; your own safe copy | the worker |
 | Fly token for deploys | GitHub environment `production-worker` | deploy-worker |
-| Fly token for the cron | Cloudflare Worker secret `FLY_API_TOKEN` | the cron |
-| Alert webhook URL | Cloudflare Worker secret `ALERT_WEBHOOK_URL` | the cron |
+| Fly token for the monitor | Cloudflare Worker secret `FLY_API_TOKEN` | the monitor |
+| Alert webhook URL (not set yet: until then `ALERTS = "log"` and nobody is notified; alerts.md, "Until the webhook is set") | Cloudflare Worker secret `ALERT_WEBHOOK_URL` | the monitor |
+| Monitor run token | Cloudflare Worker secret `RUN_TOKEN`; the database's Vault (`persona_hub_monitor_token`); your local `.env.deploy` (`MONITOR_RUN_TOKEN`) | the database's scheduler, to call the monitor; the monitor, to check the call |
 | Cloudflare API token and account id | GitHub environments `production-web` and `production-cron` | deploy-web, deploy-cron |
 | Supabase personal access token | Your local `.env.deploy` only, while setting up | `tools/deploy/auth_config.py` |
 | Google sign-in client secret | Supabase Auth settings (set by `auth_config.py`) | Supabase |
@@ -57,6 +59,7 @@ All in `tools/deploy/`, run from the repository root with the project's Python
 | `migrate.py` | `status`, `up [--dry-run] [--maintenance]`, `down --confirm <version>`; one transaction; refuses a connection string that does not name the project ref |
 | `provision.py` | allowed domain, admin emails, worker role password (generated, never printed), the worker's connection strings and log salt into a local file |
 | `auth_config.py` | `show` / `set` the API's exposed schemas and the sign-in settings through the Management API |
-| `verify.py` | the closed-door checks (anonymous callers cannot run any function, row-level security everywhere, unsigned requests refused, schema `private` not exposed); trigger functions are not counted, because they cannot be called directly |
+| `monitor_schedule.py` | `set [--dry-run] [--rotate-token]` / `show` / `remove [--dry-run]` the monitor's schedule in the database: pg_cron and pg_net, the address and run token in the Vault (the token generated, never printed), both extensions closed to `anon` and `authenticated`; refuses when the catalog lacks what it needs or the scheduler is not on UTC |
+| `verify.py` | the closed-door checks (anonymous callers cannot run any function, row-level security everywhere, unsigned requests refused, schema `private` not exposed, `anon` and `authenticated` reach nothing of pg_cron, pg_net or the Vault); trigger functions are not counted, because they cannot be called directly |
 | `dump.py` | the dump before a production migration |
 | `rehearse.py` | CI only: up, down, up on a scratch database |

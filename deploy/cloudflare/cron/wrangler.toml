@@ -1,27 +1,35 @@
-# Cloudflare cron Worker for the Persona Hub worker on Fly (src/index.ts explains each run).
+# Cloudflare Worker "monitor" for the Persona Hub worker on Fly (src/index.ts explains each run).
 # Deployed by .github/workflows/deploy-cron.yml or `npm run deploy` from this folder.
 #
 # Secrets (set with `npx wrangler secret put <NAME>`; never in this file):
 #   FLY_API_TOKEN      a Fly token for the worker's app only (fly tokens create deploy --app <app>)
 #   ALERT_WEBHOOK_URL  https URL that receives the alerts (a chat webhook or an email relay)
+#   RUN_TOKEN          the bearer token `POST /run` must carry: MONITOR_RUN_TOKEN of the deploy
+#                      env file, made by tools/deploy/monitor_schedule.py (at least 32 characters;
+#                      while it is not set, every request is refused)
 name = "persona-hub-cron"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"
 
-# No public address: the Worker has only its cron triggers and answers no HTTP request.
-workers_dev = false
+# The workers.dev address is how the database's scheduler reaches `POST /run` (the only thing the
+# Worker answers; every other path, method or token is refused). No preview addresses.
+workers_dev = true
 preview_urls = false
 
 [triggers]
-# ONE cron trigger on purpose: the account's free plan has only a few for all its Workers, and
-# each expression is one. It fires at :25 and :35 of every hour from 02 to 17 UTC (32 runs a
-# day); the Worker picks the task from the run's scheduled time (SCHEDULE in src/monitor.ts),
-# never from this string. Times are UTC. India is UTC+5:30, so:
+# NO Cloudflare cron trigger: the account has none to spare. The schedule lives in the hosted
+# database instead: pg_cron calls `POST /run` at `25,35 2-17 * * *` UTC (CRON in src/monitor.ts),
+# set up by `tools/deploy/monitor_schedule.py set` (docs/runbooks/first-deployment.md, Part 6).
+# The Worker picks the task from its own clock (SCHEDULE in src/monitor.ts). Times are UTC;
+# India is UTC+5:30, so:
 #   02:25 UTC                     07:55 IST  start the machine for the working day
 #   02:35 to 15:35 UTC, at :35    08:05 to 21:05 IST, hourly at :05  health check (with the worker's data warnings)
 #   17:25 UTC                     22:55 IST  start the machine for the nightly housekeeping
 #   the other 16 (03:25 to 16:25 at :25, 16:35, 17:35 UTC)  nothing: the run says "no task at this time"
-crons = ["25,35 2-17 * * *"]
+# To use a Cloudflare cron trigger instead, put the expression back:
+#   crons = ["25,35 2-17 * * *"]
+# Both at once only cause harmless duplicate runs. `crons = []` removes any trigger on deploy.
+crons = []
 
 [vars]
 FLY_APP = "persona-hub-worker"
@@ -29,5 +37,12 @@ FLY_APP = "persona-hub-worker"
 WORK_START = "08:00"
 WORK_STOP = "22:00"
 ALERT_FORMAT = "chat"          # chat: {"text": ...} (Google Chat, Slack); json: a structured body
+# TEMPORARY, until the alert webhook exists: "log" lets the Worker run without ALERT_WEBHOOK_URL
+# and writes each alert to the Worker's log instead. Until then NOBODY IS NOTIFIED of anything:
+# problems are visible only in the Worker's logs (Cloudflare dashboard) and on the app's Ops page.
+# To switch alerts on: set the secret ALERT_WEBHOOK_URL, change this to "webhook" (the default,
+# which refuses to run a task without a webhook), deploy. A webhook that is set is used in both
+# modes. Any other value is refused.
+ALERTS = "log"
 # The data-age limits (facts age, queue wait) are the worker's own settings
 # (HUB_HEALTH_FACTS_MAX_AGE_S, HUB_HEALTH_QUEUE_MAX_WAIT_S); its /healthz reports the warnings.

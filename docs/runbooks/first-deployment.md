@@ -133,23 +133,79 @@ Parts that are already done are marked; check them, do not redo them.
 4. Open the site, sign in with a company Google account listed in `ADMIN_EMAILS`. In the
    browser's developer tools, Console: no "Content Security Policy" errors.
 
-## Part 6. The cron (Cloudflare Worker)
+## Part 6. The monitor (Cloudflare Worker) and its schedule (the database)
 
-1. Run the **deploy-cron** workflow and approve it.
-2. Give the Worker its two secrets, from `deploy/cloudflare/cron` (run `npm ci` there once,
-   then `npx wrangler login`):
+The monitor Worker `persona-hub-cron` starts the worker in the morning and for the nightly
+housekeeping, checks it hourly and sends the alerts. It has **no Cloudflare cron trigger** (the
+account has none to spare): the hosted database's scheduler (the extension pg_cron) calls its one
+address, `POST /run`, at `25,35 2-17 * * *` UTC with a bearer token, through the extension pg_net.
+The Worker picks the task from its own clock, so the call carries nothing but the token. Known
+weakness, accepted by the owner: when the database is down or paused, nothing calls the monitor
+and no alert is sent ([alerts.md](alerts.md), "The monitor's schedule").
+
+1. Deploy the Worker: run the **deploy-cron** workflow and approve it (or, from
+   `deploy/cloudflare/cron`, after `npm ci` and `npx wrangler login`: `npm run deploy`).
+   `wrangler.toml` declares `crons = []` (no trigger; a trigger left from an earlier deploy is
+   removed) and `workers_dev = true`, so the Worker gets an address on workers.dev. Find it in the
+   Cloudflare dashboard, the Worker, Settings, "Domains & Routes" (or in the deploy output).
+2. Put that address, with `/run` added, in `.env.deploy` as `MONITOR_URL`, for example
+   `MONITOR_URL=https://monitor.example.workers.dev/run`. Leave `MONITOR_RUN_TOKEN` empty.
+3. Look at what the tool will do (prints every statement with the secrets replaced, connects to
+   nothing): `.venv\Scripts\python tools/deploy/monitor_schedule.py --env-file .env.deploy set --dry-run`
+4. Schedule it: `.venv\Scripts\python tools/deploy/monitor_schedule.py --env-file .env.deploy set`
+   In one transaction it creates the extensions pg_cron and pg_net, stores the address and a new
+   token in the database's Vault, takes away from `anon` and `authenticated` whatever of the two
+   extensions and the Vault they could reach, and schedules two jobs: `persona-hub-monitor` (the
+   calls) and `persona-hub-monitor-log-cleanup` (deletes the scheduler's run log after 14 days, for
+   the 500 MB limit). It generates `MONITOR_RUN_TOKEN` and saves it to `.env.deploy`; it never
+   prints it. It refuses, and changes nothing, when the database lacks an extension, function or
+   permission it needs, or when the scheduler's time zone is not UTC. If it ends with
+   `NOT CLOSED` (exit code 2), see [alerts.md](alerts.md), "The monitor's schedule", before going on.
+5. Give the Worker its three secrets, from `deploy/cloudflare/cron` (run `npm ci` there once,
+   then `npx wrangler login`). Do steps 4 and 5 within a few minutes of each other and not at :25
+   or :35 past the hour: until `RUN_TOKEN` is set, the Worker refuses every call (401) and nothing
+   runs.
    - `fly tokens create deploy --app <FLY_APP> --expiry 2160h`, copy it, then
      `npx wrangler secret put FLY_API_TOKEN` and paste it at the prompt.
-   - `npx wrangler secret put ALERT_WEBHOOK_URL` and paste the webhook URL.
-3. Cloudflare dashboard, the Worker `persona-hub-cron`, Settings, Triggers: exactly one cron
-   trigger, `25,35 2-17 * * *` (UTC). It uses one of the account's cron triggers (the free plan
-   has only a few for all its Workers, so one must be free before step 1). It fires at :25 and
-   :35 of each hour from 07:55 to 23:05 IST; the Worker runs its task only at 07:55, at :05 from
-   08:05 to 21:05 and at 22:55 IST, and the other runs do nothing (in the Worker's logs they say
-   "no task at this time"). On the next :05 (IST) during working hours nothing should arrive
-   when all is well.
-   To see an alert once, stop the machine (`fly machine stop --app <FLY_APP>`) during working
-   hours: within the hour an alert says it was stopped and has been started.
+   - The alert webhook: **not yet** (the owner sets it up later). Until then `wrangler.toml`
+     ships `ALERTS = "log"`: the Worker runs every task without a webhook and writes each alert
+     as one line to its own log instead. **Until the webhook is set, nobody is notified of
+     anything.** Meanwhile look, at least once each working day, at the Ops page (syncs, failed
+     and delayed jobs, model health, database size) and at the Worker's logs (Cloudflare
+     dashboard, the Worker, Logs: lines with `"alert":"log-only"` are the alerts that would have
+     been sent; each run's line says `"alerts":"log-only"`). To switch alerts on later, two steps:
+     (1) `npx wrangler secret put ALERT_WEBHOOK_URL` and paste the webhook URL; (2) in
+     `wrangler.toml` change `ALERTS = "log"` to `ALERTS = "webhook"` and deploy (step 1 of this
+     part). A webhook that is set is used even while the variable still says `"log"`, but only
+     `"webhook"` makes a missing webhook an error again, so a lost secret cannot go unnoticed.
+   - `RUN_TOKEN`, straight from the env file without showing it (PowerShell, in
+     `deploy/cloudflare/cron`):
+     ```powershell
+     (Select-String -Path ..\..\..\.env.deploy -Pattern '^MONITOR_RUN_TOKEN=').Line.Substring(18) | npx wrangler secret put RUN_TOKEN
+     ```
+     (The Worker ignores a line break that the pipe may add.)
+6. Closed-door checks again: `.venv\Scripts\python tools/deploy/verify.py --env-file .env.deploy`
+   Every line must say PASS, including "anon and authenticated cannot reach pg_cron, pg_net or
+   the vault".
+7. After the next scheduled moment (:25 or :35 past an hour from 02 to 17 UTC, which is :55 or :05
+   IST; for example 08:05 IST), wait a minute and run
+   `.venv\Scripts\python tools/deploy/monitor_schedule.py --env-file .env.deploy show`
+   It lists the extensions, the two jobs (active), the last runs and HTTP results (times in UTC,
+   never the address or the token), and ends with a plain line: it must say
+   `called and answered 200`. `answered 401` means the Worker's `RUN_TOKEN` differs from the env
+   file's token (repeat step 5); `NOT called` means the database did not run the job.
+   The Worker runs a task only at 07:55, at :05 from 08:05 to 21:05 and at 22:55 IST; at the
+   other moments it answers "no task at this time". On the next :05 (IST) during working hours
+   nothing should arrive when all is well. To see an alert once, stop the machine
+   (`fly machine stop --app <FLY_APP>`) during working hours: within the hour an alert says it was
+   stopped and has been started (in log-only mode, as an `"alert":"log-only"` line in the
+   Worker's logs instead of a message).
+
+To use a Cloudflare cron trigger instead (for example on another account), put
+`crons = ["25,35 2-17 * * *"]` back into `wrangler.toml` and deploy; then
+`monitor_schedule.py ... remove` takes the database's jobs and Vault entries away (the extensions
+stay). Both at once only cause harmless duplicate runs: a second start finds the machine already
+starting, and a second check repeats the first.
 
 ## Part 7. Done
 

@@ -4,8 +4,9 @@
 Loops (the table of design 7.12):
 - poller, every 5 minutes: detect transcripts and create jobs (sync.poller.poll);
 - job_runner, continuous: two slots work the queue (job_runner.JobRunner);
-- facts_sync, on the hour in working hours, and at once on start when the last good facts run is
-  over 60 minutes old; transient failures are retried after 30 s, 2 min and 8 min (design 4.7);
+- facts_sync, at the HUB_FACTS_AT times (default: on the hour in working hours), and at once on
+  start when one of those times passed since the last good facts run (or there is none);
+  transient failures are retried after 30 s, 2 min and 8 min (design 4.7);
   after each good run the poller re-checks its open rows and the masking roster is reloaded.
   With no facts source configured the loop says so once and stays healthy;
 - codex_health, every 15 minutes: the model runner's health check (a real job that succeeded in
@@ -37,7 +38,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 import psycopg
@@ -45,7 +46,7 @@ import psycopg
 from hub_worker.access_check import run_access_check
 from hub_worker.analysis.pipeline import Deps
 from hub_worker.app_export import AppTableExport
-from hub_worker.config import Settings, _backoff
+from hub_worker.config import Settings, _backoff, facts_times
 from hub_worker.db import bookkeeping, queue
 from hub_worker.db.connection import Timeouts, connect_from, is_transient, transaction
 from hub_worker.db.settings import DbSettings
@@ -56,7 +57,14 @@ from hub_worker.masking import Masker, MaskWords, load_spacy
 from hub_worker.model_runner import CodexRunner
 from hub_worker.quality.audit import run_weekly_audit
 from hub_worker.quality.settings import load_audit_settings
-from hub_worker.scheduler import Loop, LoopContext, WorkWindow, default_housekeeping, default_loops
+from hub_worker.scheduler import (
+    Loop,
+    LoopContext,
+    WorkWindow,
+    default_housekeeping,
+    default_loops,
+    slot_passed_since,
+)
 from hub_worker.sources.bq_runner import is_transient_source_error
 from hub_worker.sources.facts import FactsSource
 from hub_worker.sources.transcripts import TranscriptSource
@@ -70,7 +78,6 @@ from hub_worker.workdays import IST
 log = get_logger(__name__)
 
 LANES = ("facts", "analysis", "housekeeping")
-FACTS_STALE_AFTER = timedelta(minutes=60)  # design 7.12
 
 
 # What the monitor loop reads, through the worker's views: counts and times only.
@@ -229,15 +236,16 @@ class Service:
             return sum(bookkeeping.close_interrupted_runs(conn, lane) for lane in LANES)
 
     def facts_stale(self) -> bool:
-        """True when a facts source is configured and the last good facts run is over 60 minutes
-        old (or there is none)."""
+        """True when a facts source is configured and one of the facts times passed since the last
+        good facts run finished, or there is none (`scheduler.slot_passed_since`): the start-up
+        rule that runs the facts sync at once."""
         if self.sources.facts is None:
             return False
         with self.connect() as conn, transaction(conn):
             last, now = conn.execute(
                 "select max(finished_at), now() from worker.sync_run where lane = 'facts' and status = 'ok'"
             ).fetchone()  # type: ignore[misc]
-        return last is None or now - last > FACTS_STALE_AFTER
+        return slot_passed_since(facts_times(self.settings), last, now)
 
     def _sleep(self, ctx: LoopContext, seconds: float) -> None:
         if self._wait is not None:

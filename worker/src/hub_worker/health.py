@@ -8,8 +8,10 @@ output) to alert a person. So:
 - 503 only for what a restart can cure, the process itself: a loop whose heartbeat is older than
   `max_age_s` (`{"status": "stale", "stale_loops": [...]}`), or no loop at all (`no_loops`).
 - 200 for the conditions the design alerts on that a restart cannot cure, as `warnings` in the
-  body (`{"status": "warn", ...}`): no successful facts run within the window while in working
-  hours with a facts source configured (`facts_stale`), the oldest waiting analysis job older
+  body (`{"status": "warn", ...}`): no successful facts run within `facts_max_age_s` while in
+  working hours with a facts source configured (`facts_stale`; the limit follows the facts times,
+  see `config.facts_max_age_for`: the longest gap between them plus one hour, 2 hours for the
+  hourly schedule), the oldest waiting analysis job older
   than its limit while the model is not paused (`queue_waiting`), the model health record
   failing (`model_health_failing`), and the conditions not read for a while because the
   database did not answer (`monitor_stale`). Also (design 7.8, 10.1, 10.2): today's share of
@@ -87,7 +89,9 @@ class MonitorReading:
 
 @dataclass(frozen=True)
 class MonitorLimits:
-    facts_max_age_s: float = 7200.0  # design 4.7: no good facts run in 2 hours
+    # design 4.7: no good facts run in 2 hours, for the hourly schedule; the worker passes the
+    # limit for its facts times (Settings.health_facts_max_age_s)
+    facts_max_age_s: float = 7200.0
     queue_max_wait_s: float = 1800.0  # design 4.7: a call waiting over 30 minutes
     reading_max_age_s: float = 300.0  # the monitor loop reads every minute
     quote_pass_min: float = 0.97  # design 7.8: alert if the daily quote pass rate is under 97%
