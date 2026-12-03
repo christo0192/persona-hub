@@ -173,8 +173,9 @@ def test_private_functions_are_not_executable_by_api_roles(su):
 
 
 WORKER_FUNCTIONS = {
-    # 20261202000600: the retention prune
-    "worker.prune_retention()": 0,
+    # 20261202000600: the retention prune; 20261205001100: the access-log days as its one argument
+    # (the zero-argument function is gone, not kept beside it)
+    "worker.prune_retention(integer)": 1,
     # 20261204000800: the nightly access check, the lead-open alert reading, the export rows
     "worker.access_check()": 0,
     "worker.lead_open_burst(integer)": 1,

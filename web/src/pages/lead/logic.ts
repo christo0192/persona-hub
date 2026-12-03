@@ -18,8 +18,21 @@ import type {
   OpenLead,
   Placement,
 } from "../../api/types";
-import { daysBetween, istDate, shortDay, shortDayOf } from "../../lib/format";
+import { daysBetween, fmt, istDate, pl, shortDay, shortDayOf } from "../../lib/format";
 import type { Tone } from "../../lib/labels";
+
+// ---------------------------------------------------------------------------
+// The lead's calls: only calls that connected (or ran long enough) are stored, so the list never
+// holds every dial; the dial totals come from the lead row ("Lead facts"). Saying both keeps the
+// two numbers from reading as a contradiction.
+// ---------------------------------------------------------------------------
+
+/** api.open_lead returns at most this many of the lead's calls. */
+export const CALL_LIST_LIMIT = 20;
+
+export function callsNote(dialled: number, connected: number): string {
+  return `Calls that did not connect are not listed. In all, the CRM counts ${fmt(dialled)} ${pl(dialled, "call")} dialled, ${fmt(connected)} connected.`;
+}
 
 // ---------------------------------------------------------------------------
 // The top of the overview (design 7.6 "On screen", docs/api.md "The lead card")

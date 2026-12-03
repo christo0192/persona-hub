@@ -102,6 +102,9 @@ export interface HealthBody {
   lead_open_max?: unknown;
   access_check?: unknown;
   access_check_differences?: unknown;
+  db_size_mb?: unknown;
+  db_size_limit_mb?: unknown;
+  db_size_pct?: unknown;
 }
 
 /** The JSON object inside a check's output, or null when there is none (Fly may not pass the
@@ -129,6 +132,21 @@ function count(v: unknown): number | null {
 function minutes(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v / 60) : null;
 }
+
+function amount(v: unknown): string | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 && v < 1e9 ? (Math.round(v * 10) / 10).toString() : null;
+}
+
+/** " at 72.4% of its 500 MB limit (362 MB)", from what /healthz carries; parts it lacks are left out. */
+function sizeText(body: HealthBody): string {
+  const pct = amount(body.db_size_pct);
+  const limit = amount(body.db_size_limit_mb);
+  const mb = amount(body.db_size_mb);
+  const share = pct !== null && limit !== null ? ` at ${pct}% of its ${limit} MB limit` : limit !== null ? ` near its ${limit} MB limit` : " near its size limit";
+  return `${share}${mb !== null ? ` (${mb} MB)` : ""}`;
+}
+
+const SIZE_RUNBOOK = 'see docs/runbooks/alerts.md, "Database size"';
 
 const CODE = /^[a-z][a-z0-9_]{0,39}$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
@@ -172,6 +190,10 @@ export function healthWarnings(output: string): string[] {
       out.push("the weekly quality audit's high-effort re-reads matched the stored persona less often than the alert limit; see the sync_state row housekeeping / quality_audit");
     } else if (w === "quality_objection_recall_low") {
       out.push("the weekly quality audit's high-effort re-reads found fewer of the stored objections than the alert limit; see the sync_state row housekeeping / quality_audit");
+    } else if (w === "db_size_critical") {
+      out.push(`URGENT: the database is${sizeText(body)}; at the limit the hosted plan turns it read-only and the app stops; act today, ${SIZE_RUNBOOK}`);
+    } else if (w === "db_size_high") {
+      out.push(`the database is${sizeText(body)}; plan the next step this week, ${SIZE_RUNBOOK}`);
     } else {
       unknown += 1;
     }

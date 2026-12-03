@@ -4,7 +4,10 @@ in `private.transcript_seen`, and move each to a job or a closed state with a re
 States of a seen row (the five the schema allows):
 - pending_lead: the lead, or the call row, is not in Supabase yet. Re-checked on every poll and
   after every facts sync; closed after 48 hours (`not_india_or_unknown`, `lead_not_loaded`,
-  `call_not_loaded`).
+  `call_not_loaded`). With HUB_FACTS_CALLS_KEEP=talked an unanswered dial has no call row, so a
+  transcript of one waits here as `call_not_loaded` and closes after the 48 hours: no job, no
+  query to the source (the re-check reads the database only), at most one retry counted per facts
+  run. `PollReport.waiting_for_call` and `closed_call_not_loaded` count them.
 - waiting_qualification: the lead has no call over 5 minutes yet. When one arrives, every waiting
   row of that lead is queued in the same pass. Closed after 60 days (`never_qualified`).
 - not_eligible: final, with a reason (`after_sale`, `erasure_suppressed`, `lead_removed`,
@@ -111,6 +114,11 @@ class PollReport:
     changes: Counter[str] = field(default_factory=Counter)
     watermark: datetime | None = None
     still_open: int = 0
+    # rows whose lead is loaded but whose call has no row: still waiting (`call_not_loaded`), and
+    # closed in this pass after the wait. With HUB_FACTS_CALLS_KEEP=talked a transcript of a dial
+    # that was not kept stays here until it closes; it never becomes a job.
+    waiting_for_call: int = 0
+    closed_call_not_loaded: int = 0
 
 
 def _completed(status: str | None) -> bool:
@@ -306,6 +314,11 @@ def _evaluate_open(
             report.changes[decision.state] += 1
         if not decision.final:
             report.still_open += 1
+        if decision.reason == "call_not_loaded":
+            if decision.final:
+                report.closed_call_not_loaded += 1
+            else:
+                report.waiting_for_call += 1
 
 
 def _clean(rows: Iterable[TranscriptRow]) -> tuple[list[TranscriptRow], int]:
@@ -390,11 +403,12 @@ def poll(
                 report.watermark = max([*stamps, *([state.watermark] if state.watermark else [])])
     if report.new_rows or report.jobs_created:
         log.info(
-            "transcript poll: %d detected, %d new, %d jobs created, %d still open",
+            "transcript poll: %d detected, %d new, %d jobs created, %d still open (%d waiting for a call)",
             report.detected,
             report.new_rows,
             report.jobs_created,
             report.still_open,
+            report.waiting_for_call,
         )
     return report
 

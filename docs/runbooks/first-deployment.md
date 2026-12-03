@@ -12,8 +12,16 @@ Parts that are already done are marked; check them, do not redo them.
 1. **GitHub**: the repository exists. In Settings, Environments, create four environments:
    `production-db`, `production-web`, `production-worker`, `production-cron`. For each: turn on
    "Required reviewers" (the owner), and under "Deployment branches" allow `main` only.
-2. **Supabase**: the project exists (Pro plan, region Mumbai). Note its project ref (Project
-   settings, General) in `.env.deploy` as `SUPABASE_PROJECT_REF`.
+2. **Supabase**: the project exists (**free plan**, region Mumbai). Note its project ref (Project
+   settings, General) in `.env.deploy` as `SUPABASE_PROJECT_REF`. The free plan has a 500 MB
+   database limit: past it the project turns read-only, and since every read of the app writes
+   an access-log row and a rate counter, read-only means the app stops. The worker's size watch
+   is on by default for that limit (`HUB_DB_SIZE_LIMIT_MB=500`; warnings at 70% and 85%, see
+   [alerts.md](alerts.md), "Database size"), unanswered dials are not stored
+   (`HUB_FACTS_CALLS_KEEP=talked`), and the access log is kept 90 days
+   (`HUB_ACCESS_LOG_KEEP_DAYS`). Check which backups the plan includes and keep the dumps of
+   [database-restore.md](database-restore.md) current. On a move to a paid plan, set
+   `HUB_DB_SIZE_LIMIT_MB` to its limit.
 3. **Google Cloud** (for sign-in): an OAuth client of type "Web application" in the company's
    Google Cloud organisation, consent screen "Internal". Authorised redirect URI:
    `https://<project-ref>.supabase.co/auth/v1/callback`. Put its id and secret in `.env.deploy`.
@@ -100,7 +108,12 @@ Parts that are already done are marked; check them, do not redo them.
    start-up check and the data checks and facts backfill that the README's worker section
    lists, each through `hub-run` (it runs them as the worker's user with the worker's
    settings), for example `hub-run python -m hub_worker --check` (prints "settings, private
-   content and the database are fine"). Then `exit`.
+   content and the database are fine"; its `sources:` line ends with `calls kept: talked`).
+   The facts backfill is the biggest write the database will see: each batch is a facts run that
+   measures the size at its end and prints nothing about it, so after it check the Ops page's
+   "Database size" card (or the last facts `sync_run` row's `db_size`) before going on; if it is
+   already over 70%, follow [alerts.md](alerts.md), "Database size", before the first scheduled
+   run. Then `exit`.
 8. Restart: `fly machine restart <machine id> --app <FLY_APP>` (the machine id is in `fly status`).
 9. Check, in `fly ssh console --app <FLY_APP>`: `/usr/local/lib/hub-model/selftest.sh`
    (every line PASS), then `exit`. `fly checks list --app <FLY_APP>` shows `healthz` passing

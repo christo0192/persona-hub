@@ -145,9 +145,10 @@ def describe_sources(sources: Sources) -> str:
         d = describe() if callable(describe) else {}
         if d:
             lookup = "yes" if d.get("lookup") else "no"
+            keep = f"; calls kept: {d['calls_keep']}" if d.get("calls_keep") else ""
             facts_text = (
                 f"facts configured (people, leads, calls; CRM record lookup {lookup}; "
-                f"activity sources {d.get('activity_sources', 0)})"
+                f"activity sources {d.get('activity_sources', 0)}{keep})"
             )
         else:
             facts_text = "facts configured"

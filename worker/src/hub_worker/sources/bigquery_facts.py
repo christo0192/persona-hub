@@ -8,6 +8,9 @@ Source rules applied here, in SQL:
 - the call master is always joined through the leads view (it covers many more leads);
 - one row per call id, the longest; rows dated more than an hour ahead are left for a later run,
   so a mis-dated row cannot push the calls watermark into the future;
+- with HUB_FACTS_CALLS_KEEP=talked (the default) only calls that connected, connected for 3
+  minutes, or lasted at least HUB_FACTS_CALL_KEEP_MIN_MS are returned (`KEEP_TALKED`, judged on
+  the one row chosen per call id); unanswered dials never leave BigQuery. `all` returns every dial;
 - only the columns the facts need are read.
 
 The rest (one row per lead, enrolment from the sale date, owner matching, status mapping) is the
@@ -37,12 +40,13 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from hub_worker.sources.bq_runner import BigQueryRunner, Param, QueryStat, as_date, stats_summary
-from hub_worker.sources.facts import ActivityRow, CallRow, LeadRow, PersonRow
+from hub_worker.sources.facts import ActivityRow, CallKeep, CallRow, LeadRow, PersonRow
 from hub_worker.sources.facts_config import ActivityMapping, FactsSourcesConfig
 from hub_worker.sources.settings import FactsQuerySettings
 
 ID_CHUNK = 50_000
 FUTURE_SLACK_HOURS = 1
+TALKED = CallKeep()  # the default rule: calls that connected or lasted long enough
 
 
 # ---------------------------------------------------------------------------------------------
@@ -165,10 +169,26 @@ _NOT_AHEAD = (
     "cm.activity_date_time <= DATETIME(TIMESTAMP_ADD(CURRENT_TIMESTAMP(),"
     f" INTERVAL {FUTURE_SLACK_HOURS} HOUR), @zone)"
 )
-_ONE_PER_CALL = (
-    "QUALIFY ROW_NUMBER() OVER (PARTITION BY cm.call_id"
-    " ORDER BY cm.call_duration DESC, cm.activity_date_time DESC) = 1"
+# the row kept per call id: the longest, then the latest (sources.facts.call_rank, NULLs last)
+CALL_ORDER = "cm.call_duration DESC, cm.activity_date_time DESC"
+_ONE_PER_CALL = f"QUALIFY ROW_NUMBER() OVER (PARTITION BY cm.call_id ORDER BY {CALL_ORDER}) = 1"
+# HUB_FACTS_CALLS_KEEP=talked (sources.facts.CallKeep): the same three tests as `CallKeep.keeps`,
+# on the same columns `_CALL_COLUMNS` maps (a negative or missing duration never passes). It sits
+# in QUALIFY, so it judges the one row chosen for the call id, after the choice, and unanswered
+# dials never leave BigQuery.
+KEEP_TALKED = (
+    "(COALESCE(cm.is_connected, 0) > 0 OR COALESCE(cm.is_connected_3mins, 0) > 0"
+    " OR COALESCE(cm.call_duration, -1) >= @keep_min_ms)"
 )
+
+
+def _one_per_call(keep: CallKeep) -> str:
+    return _ONE_PER_CALL if keep.keeps_all else f"{_ONE_PER_CALL}\n  AND {KEEP_TALKED}"
+
+
+def keep_params(keep: CallKeep) -> list[Param]:
+    """The parameters the calls queries need for `keep` (none for `all`)."""
+    return [] if keep.keeps_all else [Param("keep_min_ms", "INT64", keep.min_ms)]
 
 
 def _india_cte(cfg: FactsSourcesConfig) -> str:
@@ -178,8 +198,10 @@ def _india_cte(cfg: FactsSourcesConfig) -> str:
 """
 
 
-def calls_sql(cfg: FactsSourcesConfig, *, india_ids: bool = False) -> str:
-    """Calls of India leads made from @since (and before @until when it is set).
+def calls_sql(cfg: FactsSourcesConfig, *, india_ids: bool = False, keep: CallKeep = TALKED) -> str:
+    """Calls of India leads made from @since (and before @until when it is set), one row per call
+    id, only the calls `keep` keeps (`talked` needs @keep_min_ms; `all` is the query without the
+    rule).
 
     The call master is restricted to the leads view's ids: by a join on the view, or, with
     `india_ids`, by the array @india of the ids this run's leads read already returned (the same
@@ -194,18 +216,19 @@ FROM `{cfg.calls}` cm{join}cm.call_id IS NOT NULL
   AND cm.activity_date_time >= DATETIME(@since, @zone)
   AND (@until IS NULL OR cm.activity_date_time < DATETIME(@until, @zone))
   AND {_NOT_AHEAD}
-{_ONE_PER_CALL}
+{_one_per_call(keep)}
 """
 
 
-def lookup_calls_sql(cfg: FactsSourcesConfig) -> str:
-    """Every call of the given leads (already known India leads), whenever made."""
+def lookup_calls_sql(cfg: FactsSourcesConfig, *, keep: CallKeep = TALKED) -> str:
+    """Every call of the given leads (already known India leads), whenever made, one row per call
+    id, only the calls `keep` keeps."""
     return f"""SELECT {_CALL_COLUMNS}
 FROM `{cfg.calls}` cm
 WHERE cm.call_id IS NOT NULL
   AND CAST(cm.lead_email AS STRING) IN UNNEST(@ids)
   AND {_NOT_AHEAD}
-{_ONE_PER_CALL}
+{_one_per_call(keep)}
 """
 
 
@@ -437,7 +460,11 @@ class BigQueryFactsSource:
         return self.runner.take_stats()
 
     def describe(self) -> dict[str, Any]:
-        return self.config.describe()
+        return {**self.config.describe(), "calls_keep": self.settings.calls_keep}
+
+    @property
+    def call_keep(self) -> CallKeep:
+        return self.settings.call_keep
 
     # ------------------------------------------------------------ FactsSource
     def people(self) -> list[PersonRow]:
@@ -477,13 +504,15 @@ class BigQueryFactsSource:
 
     def calls_between(self, since: datetime, until: datetime | None, *, name: str = "calls") -> list[CallRow]:
         india = self._india()
+        keep = self.call_keep
         params = [
             self._zone(),
             Param("since", "TIMESTAMP", since),
             Param("until", "TIMESTAMP", until),
             *india,
+            *keep_params(keep),
         ]
-        rows = self.runner.query(name, calls_sql(self.config, india_ids=bool(india)), params)
+        rows = self.runner.query(name, calls_sql(self.config, india_ids=bool(india), keep=keep), params)
         return [c for r in rows if (c := call_from_row(r)) is not None]
 
     def calls(self, since: datetime | None) -> list[CallRow]:
@@ -530,12 +559,12 @@ class BigQueryFactsSource:
 
     def lookup_calls(self, lead_ids: Iterable[str]) -> list[CallRow]:
         wanted = sorted({i for i in lead_ids if i})
+        keep = self.call_keep
         out: list[CallRow] = []
         for i in range(0, len(wanted), ID_CHUNK):
+            params = [self._zone(), Param("ids", "STRING", wanted[i : i + ID_CHUNK], array=True)]
             rows = self.runner.query(
-                "lookup_calls",
-                lookup_calls_sql(self.config),
-                [self._zone(), Param("ids", "STRING", wanted[i : i + ID_CHUNK], array=True)],
+                "lookup_calls", lookup_calls_sql(self.config, keep=keep), [*params, *keep_params(keep)]
             )
             out.extend(c for r in rows if (c := call_from_row(r)) is not None)
         return out
@@ -551,17 +580,21 @@ class BigQueryFactsSource:
         batch = [Param("since", "TIMESTAMP", start), Param("until", "TIMESTAMP", start + timedelta(days=31))]
         active = Param("active_values", "STRING", list(self.config.people_active_values), array=True)
         since_date = Param("since_date", "DATE", start.date())
+        keep = self.call_keep
+        kp = keep_params(keep)
         out: list[tuple[str, str, list[Param]]] = [
             ("people", people_sql(self.config), [active]),
             ("leads", leads_sql(self.config), [*self._lead_params(), since_date]),
             ("india_ids", india_ids_sql(self.config), []),
-            ("calls", calls_sql(self.config, india_ids=True), [self._zone(), *recent, *sample]),
-            ("calls_joined", calls_sql(self.config), [self._zone(), *recent]),
-            ("calls_backfill_batch", calls_sql(self.config, india_ids=True), [self._zone(), *batch, *sample]),
+            ("calls", calls_sql(self.config, india_ids=True, keep=keep),
+             [self._zone(), *recent, *sample, *kp]),
+            ("calls_joined", calls_sql(self.config, keep=keep), [self._zone(), *recent, *kp]),
+            ("calls_backfill_batch", calls_sql(self.config, india_ids=True, keep=keep),
+             [self._zone(), *batch, *sample, *kp]),
             ("lookup_leads", leads_sql(self.config, by_ids=True),
              [*self._lead_params(), Param("ids", "STRING", ["0"], array=True)]),
-            ("lookup_calls", lookup_calls_sql(self.config),
-             [self._zone(), Param("ids", "STRING", ["0"], array=True)]),
+            ("lookup_calls", lookup_calls_sql(self.config, keep=keep),
+             [self._zone(), Param("ids", "STRING", ["0"], array=True), *kp]),
         ]  # fmt: skip
         for m in self.config.activity:
             out.append(

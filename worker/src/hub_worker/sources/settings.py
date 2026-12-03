@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from hub_worker.config import ConfigError, _get, _int
+from hub_worker.sources.facts import CALL_KEEP_MIN_MS_DEFAULT, CALLS_KEEP_MODES, CallKeep
 
 # project.dataset.table, as BigQuery spells a fully qualified table. Checked strictly because a
 # table name cannot be a query parameter in BigQuery and must sit in the SQL text.
@@ -107,14 +108,39 @@ class FactsQuerySettings:
     working_months: int = 6
     # design 4.4 step 4: activity(None) reads 90 days
     activity_backfill_days: int = 90
+    # which calls get a row (sources.facts.CallKeep): `talked` keeps calls that connected,
+    # connected for 3 minutes, or lasted at least call_keep_min_ms; `all` keeps every dial
+    calls_keep: str = "talked"
+    call_keep_min_ms: int = CALL_KEEP_MIN_MS_DEFAULT
+
+    @property
+    def call_keep(self) -> CallKeep:
+        return CallKeep(self.calls_keep, self.call_keep_min_ms)
+
+
+# A call long enough to qualify a lead (HUB_QUALIFY_MS, 5 minutes by default) must always be kept,
+# so the minimum duration of a kept call may not be above it (and never above 5 minutes).
+CALL_KEEP_MIN_MS_MAX = 300_000
 
 
 def load_facts_query_settings(env: Mapping[str, str] | None = None) -> FactsQuerySettings:
     env = os.environ if env is None else env
+    mode = (_get(env, "HUB_FACTS_CALLS_KEEP", "talked") or "talked").lower()
+    if mode not in CALLS_KEEP_MODES:
+        raise ConfigError(f"HUB_FACTS_CALLS_KEEP must be one of {', '.join(CALLS_KEEP_MODES)}, got {mode!r}")
+    min_ms = _int(env, "HUB_FACTS_CALL_KEEP_MIN_MS", CALL_KEEP_MIN_MS_DEFAULT, 0, CALL_KEEP_MIN_MS_MAX)
+    qualify_ms = _int(env, "HUB_QUALIFY_MS", 300_000, 1, 3_600_000)
+    if min_ms > qualify_ms:
+        raise ConfigError(
+            f"HUB_FACTS_CALL_KEEP_MIN_MS ({min_ms}) may not be above HUB_QUALIFY_MS ({qualify_ms}): a call "
+            "long enough to qualify a lead must always be kept"
+        )
     return FactsQuerySettings(
         max_bytes_per_query=_int(env, "HUB_BQ_FACTS_MAX_BYTES", 5_000_000_000, 10_000_000, 5_000_000_000),
         max_bytes_total=_int(env, "HUB_BQ_TOTAL_MAX_BYTES", 20_000_000_000, 10_000_000, 500_000_000_000),
         max_bytes_day=_int(env, "HUB_BQ_DAY_MAX_BYTES", DAY_MAX_BYTES_DEFAULT, 10_000_000, 500_000_000_000),
         working_months=_int(env, "HUB_FACTS_WORKING_MONTHS", 6, 1, 36),
         activity_backfill_days=_int(env, "HUB_FACTS_ACTIVITY_BACKFILL_D", 90, 1, 730),
+        calls_keep=mode,
+        call_keep_min_ms=min_ms,
     )

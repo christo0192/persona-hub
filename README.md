@@ -136,9 +136,11 @@ once if no browser is installed).
 One long-running Python process (`python -m hub_worker`) that keeps Postgres up to date and
 reads each sales call once with one model, through the model's command line (`codex exec`).
 It logs in as `hub_worker`, a plain login role that reaches the data only through the views in
-schema `worker` and may execute four narrow functions in that schema: `worker.prune_retention()`,
-`worker.access_check()`, `worker.lead_open_burst(integer)` and `worker.export_rows(text)` (none
-of them executable by any web role).
+schema `worker` and may execute five narrow functions in that schema:
+`worker.prune_retention(integer)` (the access-log days, 14 to 365, default 90),
+`worker.access_check()`, `worker.lead_open_burst(integer)`, `worker.export_rows(text)` and
+`worker.export_access_log(bigint, integer)` (none of them executable by any web role). It also
+reads the database's size with the catalog function `pg_database_size` (no function of its own).
 
 What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
 
@@ -146,10 +148,10 @@ What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
 |---|---|---|
 | poller | every 5 minutes | asks the transcript source for new transcripts, records every one in `transcript_seen`, and creates an analysis job for each call of a qualified lead (a call over 5 minutes) |
 | job runner | continuously, 2 slots | claims up to 3 calls of one lead, fetches their text, masks it in memory, sends the masked text to the model with a digest of what is already stored about the lead (other calls' one-line summaries, stored items, the current story; never an earlier transcript), checks the answer (verbatim quotes, schema, keys), places the lead's persona by the approved rule from what the lead said, stores the model's short story of the lead across calls on the lead card (display only), and writes the results and the job's completion in one transaction |
-| facts sync | on the hour, and at once on start when the last good run is over 60 minutes old | people, leads, calls and activity from the facts source on BigQuery (below); then re-checks transcripts waiting for their lead. Without `sources.json` in the private directory the loop says "not configured" once and stays idle |
+| facts sync | on the hour, and at once on start when the last good run is over 60 minutes old | people, leads, calls (only calls that connected or lasted a minute, by default: "Which calls are stored" below) and activity from the facts source on BigQuery (below); at the end of the run it measures the database size ("Database size" below); then re-checks transcripts waiting for their lead. Without `sources.json` in the private directory the loop says "not configured" once and stays idle |
 | model health | every 15 minutes | a real job that succeeded in the last 15 minutes counts; otherwise one tiny probe when the queue is idle. Recorded in `sync_state` (`analysis` / `codex_health`) |
 | lease reclaimer | every minute, also outside working hours | jobs whose lease ran out go back to the queue (failed after 3 attempts); stops the process if its single-instance lock was lost |
-| monitor | every minute, also outside working hours | reads what `/healthz` reports as warnings: the age of the last good facts run, the oldest waiting job, the model's pause and health record, today's share of quotes that passed the verbatim check, users over the lead-open limit in the last hour (a count, never who), and the last nightly access check (counts, times and rates only) |
+| monitor | every minute, also outside working hours | reads what `/healthz` reports as warnings: the age of the last good facts run, the oldest waiting job, the model's pause and health record, today's share of quotes that passed the verbatim check, users over the lead-open limit in the last hour (a count, never who), the last nightly access check, and the database size the last facts run measured (counts, sizes, times and rates only) |
 
 Rules the job runner keeps: two slots never hold the same lead; the lease is extended every 60
 seconds while the model runs; a usage limit or login problem pauses all claiming for 30 minutes
@@ -172,13 +174,13 @@ lists the failed steps and each step's counts:
 | Step | What |
 |---|---|
 | `late_transcript_sweep` | sweeps 60 days of transcripts for late rows |
-| `reconciliation` | re-checks rows waiting for their lead or its qualification |
+| `reconciliation` | re-checks rows waiting for their lead or its qualification; counts rows waiting for a call row (`waiting_for_call`; a transcript of a dial that was not stored waits there and closes as `call_not_loaded` after 48 hours, never becoming a job) |
 | `approach_stat` | "what moved leads forward" (design 7.10) for today: per persona, objection and approach, leads and enrolled with the rate and its 95% Wilson interval; the unit is a lead and objection at the first raise before the sale, the outcome a sale within 60 days (only raises whose 60 days have passed count); `gate_passed` on the winner only, when it has 30 leads or more, 10 enrolled or more, a 95% interval of its difference from the rest of the cell (Newcombe) that excludes zero, and holds in both halves of a stable split of the leads. While no exchange carries an approach code (the approach list is not approved yet) it writes nothing and says so once in the log |
 | `persona_stat` | each persona's row for today: `leads`, `enrolled` (enrolled and not a prior customer), `provisional`, and the method split of design 7.11 (`by_method`, `new_method_leads`); removed and erased leads are not counted. A rerun the same day replaces that day's nightly rows; earlier days, and a same-day row written by the importer, are never changed |
 | `access_check` | the nightly production access check (design 10.2): for every user who has signed in, the lead count the access rules give (written out again from the design) against what the API's own identity check and scope predicate give, through `worker.access_check()`, which logs nothing and returns only counts and opaque user keys of differences. The result goes to `sync_state` (`housekeeping` / `access_check`); a difference fails the step and `/healthz` warns `access_check_failed` until a later night passes |
 | `quality_audit` | the weekly quality audit (design 7.8), **off by default** because it spends model capacity (`HUB_QUALITY_AUDIT=true` switches it on): see "The quality gate and the weekly audit" below. Off, it says `{"skipped": "off"}` |
-| `prune_history` | deletes rate counters older than 2 days, access-log rows older than 90 days, replaced lead cards older than 30 days and quality audit rows older than 90 days |
-| `export_app_tables` | **built, never run** (it needs write access to a BigQuery results dataset that no account of this project has yet): replaces six app-owned tables of design 5.4 in the results dataset and keeps a date-stamped copy (`<table>_YYYYMMDD`) of each for `HUB_EXPORT_KEEP_DAYS` days; the access log is append-only instead (BigQuery keeps it longer than the database's 90 days): each night only the rows with an id above the last id sent (kept in `sync_state`, `housekeeping` / `export_access_log`), in batches in id order, appended and never truncated, copied or pruned. Delivery of the log is at least once: a crash between a load and the write of the last id sends that batch again, with the same ids, so duplicates can be removed by id. It writes only to the destinations named in the `exports` object of `sources.json` (all seven tables, none ending in `_` and eight digits; without it the step says "not configured" and does nothing). Its own module (`app_export.py`), separate from the read-only query guard, sends no query text, only load, copy, list and delete jobs |
+| `prune_history` | deletes rate counters older than 2 days, access-log rows older than `HUB_ACCESS_LOG_KEEP_DAYS` (90 by default; `worker.prune_retention` refuses anything outside 14 to 365, so a typo cannot wipe the log), replaced lead cards older than 30 days and quality audit rows older than 90 days. With the nightly export off (it has never run), access-log rows older than the setting are gone for good |
+| `export_app_tables` | **built, never run** (it needs write access to a BigQuery results dataset that no account of this project has yet): replaces six app-owned tables of design 5.4 in the results dataset and keeps a date-stamped copy (`<table>_YYYYMMDD`) of each for `HUB_EXPORT_KEEP_DAYS` days; the access log is append-only instead (BigQuery keeps it longer than the database's `HUB_ACCESS_LOG_KEEP_DAYS`, 90 by default): each night only the rows with an id above the last id sent (kept in `sync_state`, `housekeeping` / `export_access_log`), in batches in id order, appended and never truncated, copied or pruned. Delivery of the log is at least once: a crash between a load and the write of the last id sends that batch again, with the same ids, so duplicates can be removed by id. It writes only to the destinations named in the `exports` object of `sources.json` (all seven tables, none ending in `_` and eight digits; without it the step says "not configured" and does nothing). Its own module (`app_export.py`), separate from the read-only query guard, sends no query text, only load, copy, list and delete jobs |
 
 The exported rows carry personal data: emails (leadership allowlist, and `approved_by` or
 `requested_by` where an email was recorded), user ids (promise marks, access log), people's
@@ -230,6 +232,40 @@ each batch one ordinary facts run. Progress is kept in `sync_state` (`facts` /
 `facts_backfill`): run it again after a failure and it resumes after the last batch that
 committed; a finished backfill is not repeated unless `--restart` is given. It prints counts
 only.
+
+#### Which calls are stored
+
+The call source holds one row per dial, and most dials are never answered. Every count the app
+shows (stage, "calls to make today", the dial totals on a lead) comes from the lead row's own
+summary columns (`n_attempts`, `n_connected`, `last_attempt_at`, `last_connected_at`), not from
+call rows, so an unanswered dial needs no row. With `HUB_FACTS_CALLS_KEEP=talked` (the default)
+both calls queries (the watermark read in its two forms, and the direct lookup for leads pulled in
+from outside the working set) keep a call only when it connected, connected for 3 minutes, or
+lasted at least `HUB_FACTS_CALL_KEEP_MIN_MS` (60,000 ms; a guard against a wrong connected flag on
+a real conversation; never above `HUB_QUALIFY_MS`, so a call long enough to qualify a lead is
+always kept). The rule is in the BigQuery SQL (`KEEP_TALKED` in `sources/bigquery_facts.py`,
+judged on the one row chosen per call id), so unanswered dials never leave BigQuery, and the
+in-memory source the tests use applies the same rule (`sources.facts.CallKeep`; a test runs the
+SQL rule on the same invented rows). `all` keeps every dial, as before.
+
+What that means downstream:
+
+- `call_no` is the call's rank among the lead's **stored** calls by start time.
+- The lead page lists "Calls that connected" (the latest 20) and says that calls that did not
+  connect are not listed; "Lead facts" shows "Calls dialled" and the connected count from the lead
+  row. The Recent calls page and its empty state say the same. "N connected calls since the last
+  analysis" counts stored calls after the analysis.
+- A transcript of a dial that was not stored waits as `call_not_loaded`, is counted
+  (`waiting_for_call`), never becomes a job and closes after 48 hours; a job whose call row was
+  removed by hand fails once with `call_not_loaded`, without a retry or a model run.
+- The earlier-analysis importer writes items and exchanges that name a call with no row (it
+  never needed one) and prints how many; its reconciliation counts persona placements, not calls.
+- The facts sync never deletes a call row: switching `all` to `talked` keeps every row already
+  stored, and fewer calls from the source is never read as a fault (the shrink guard covers the
+  full reads of people, leads and lead ids only; calls are read from a watermark). The backfill
+  plans its batches by time, not by counts. The data checks compare the sources with each other,
+  never with the stored calls. To remove unanswered dials stored while `all` was set, see
+  `docs/runbooks/alerts.md`, "Database size", step 3.
 
 ### Data checks
 
@@ -421,6 +457,11 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_BQ_TOTAL_MAX_BYTES` | 20000000000 | bytes one data checks run or one facts backfill may use in its process; past it no query runs |
 | `HUB_FACTS_WORKING_MONTHS` | 6 | working set: leads whose latest cycle started, or that were dialled or sold, in this many months; also the first calls read |
 | `HUB_FACTS_ACTIVITY_BACKFILL_D` | 90 | days of CRM activity read when there is no watermark (and by the backfill) |
+| `HUB_FACTS_CALLS_KEEP` | `talked` | which calls get a row: `talked` (connected, connected for 3 minutes, or at least `HUB_FACTS_CALL_KEEP_MIN_MS` long; unanswered dials stay in BigQuery) or `all` (every dial). Changing it deletes nothing |
+| `HUB_FACTS_CALL_KEEP_MIN_MS` | 60000 | with `talked`, a call this long is kept even without a connected flag (0 to 300000, and never above `HUB_QUALIFY_MS`) |
+| `HUB_DB_SIZE_LIMIT_MB` | 500 | the hosted plan's database size limit (the free plan's); measured after every facts run; 0 switches the size watch off |
+| `HUB_DB_SIZE_WARN_PCT` / `HUB_DB_SIZE_CRIT_PCT` | 70 / 85 | `/healthz` warns (200, `db_size_high` / `db_size_critical`) at or over these shares of the limit |
+| `HUB_ACCESS_LOG_KEEP_DAYS` | 90 | the nightly prune deletes access-log rows older than this (14 to 365; with the export off they are gone for good) |
 | `HUB_CODEX_BIN` | `codex` (`codex.cmd` on Windows) | the model command |
 | `HUB_CODEX_BIN_ARGS` | empty | arguments placed before `exec` |
 | `HUB_CODEX_VERSION_PIN` | unset | the health check fails when the CLI version does not contain it |
@@ -515,6 +556,32 @@ Every parameter is a command-line flag (`--help`); pass a real shape on the comm
 in a file. The unit tests for the generator's rules run in the `db` job
 (`db/tests/test_loadtest_generator.py`); the big run is a manual command.
 
+## Database size
+
+Production starts on the hosted free plan: a **500 MB** database limit, past which the project
+turns read-only. Every read of the app writes an access-log row and a rate counter, so read-only
+means the app stops. What takes the space, with the bytes a row (indexes included) the load test
+measured on invented data, and an invented example volume:
+
+| What | Bytes a row, about | Example: 100,000 rows | Grows each month by |
+|---|---|---|---|
+| Lead rows (`lead`, the working set) | 600 | 60 MB | the new leads of the month |
+| Lead ids (`india_lead_id`, every lead id ever seen, never deleted) | 100 (estimate) | 10 MB | the new lead ids |
+| Calls (`call`; with `talked`, only calls that connected) | 290 | 29 MB | the month's conversations (every dial with `all`, many times more) |
+| Analysed leads (`lead_insight` about 6,500, plus items about 350 and exchanges about 570 each, and the per-call analyses) | 6,500 and more | 650 MB and more | the leads analysed that month |
+| Access log (`access_log`) | 210 | 21 MB | every read, until `HUB_ACCESS_LOG_KEEP_DAYS` holds it flat |
+| Activity events (`activity_event`) | 220 | 22 MB | status and owner changes, and any CRM activity source |
+| Rate counters, run log, transcript bookkeeping, statistics | small | small | `transcript_seen` keeps one row per transcript ever detected |
+
+Analysed leads take far more space a lead than anything else, and the access log is the one
+table that grows with use rather than with data. The worker measures the size after every facts
+run and warns at 70% and 85% of `HUB_DB_SIZE_LIMIT_MB` (`db_size_high`, `db_size_critical` on
+`/healthz`, alert lines from the cron, the "Database size" card on the Ops page). The levers, in
+order: keep the access log for fewer days (`HUB_ACCESS_LOG_KEEP_DAYS`), narrow the working set
+(`HUB_FACTS_WORKING_MONTHS`, slows growth only), remove unanswered dials if
+`HUB_FACTS_CALLS_KEEP=all` was ever used, move to a paid plan. Commands, and why a delete only
+shrinks the measured size after `vacuum full`: `docs/runbooks/alerts.md`, "Database size".
+
 ## Database design in brief
 
 - Schema `private`: every table about a lead, people, logs, counters and flags. Not exposed
@@ -604,7 +671,8 @@ limits, the access log; the IST date and working-day rules of 5.6; the two sign-
 and role resolution of section 6; the api functions listed above; the worker role and its
 views; the worker (facts sync, transcript poller, job queue, analysis pipeline, job runner,
 scheduler, health endpoint, housekeeping with the nightly statistics, the access check and the
-retention prune, and the quote-pass, lead-open and access-check warnings); the quality tooling
+retention prune with its access-log days setting, the quote-pass, lead-open and access-check
+warnings, the database-size watch, and storing only the calls that connected); the quality tooling
 (the pre-launch gate's sample, shadow run, report, hand-check sheets and masking sample, and the
 weekly audit step, off by default); the tests, the seed, CI.
 

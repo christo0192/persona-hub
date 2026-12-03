@@ -20,6 +20,10 @@ DEFAULT_PRIVATE_DIR = WORKER_ROOT / "private"
 
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 
+# HUB_ACCESS_LOG_KEEP_DAYS: the bounds worker.prune_retention(integer) enforces as well
+ACCESS_LOG_KEEP_DAYS_MIN = 14
+ACCESS_LOG_KEEP_DAYS_MAX = 365
+
 # The only environment variables the model CLI's process receives (besides the names an operator
 # adds with HUB_CODEX_ENV_PASS): what it needs to start and to find its own login. Transcripts
 # are untrusted text handed to an agentic CLI, so nothing of the worker's own (connection
@@ -92,6 +96,9 @@ class Settings:
     health_quote_min_calls: int = 20
     # design 10.1: more lead opens than this by one user in the last hour warns
     health_lead_opens_max: int = 200
+    # the nightly prune deletes access-log rows older than this many days (worker.prune_retention,
+    # which refuses anything outside 14 to 365 so a typo cannot wipe the log)
+    access_log_keep_days: int = 90
 
     @property
     def codex_command(self) -> tuple[str, ...]:
@@ -254,4 +261,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         health_quote_min_calls=_int(env, "HUB_HEALTH_QUOTE_MIN_CALLS", 20, 1, 100_000),
         # design 10.1: alert on more than 200 lead opens in an hour by one person
         health_lead_opens_max=_int(env, "HUB_HEALTH_LEAD_OPENS_MAX", 200, 1, 100_000),
+        # the database function refuses the same range (20261205001100_retention_days)
+        access_log_keep_days=_int(
+            env, "HUB_ACCESS_LOG_KEEP_DAYS", 90, ACCESS_LOG_KEEP_DAYS_MIN, ACCESS_LOG_KEEP_DAYS_MAX
+        ),
     )

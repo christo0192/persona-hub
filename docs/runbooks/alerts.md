@@ -44,6 +44,9 @@ the conditions (counts and times only) and its `/healthz` answers:
 | `quality_persona_low`: the weekly quality audit's high-effort re-reads matched the stored persona less often than the alert limit | Only with the weekly quality audit switched on (`HUB_QUALITY_AUDIT`). Over the last 4 weeks of re-read calls (at least `HUB_QUALITY_AUDIT_MIN_CALLS`, 20), the persona after a high-effort re-read matched the stored persona less often than `HUB_QUALITY_AUDIT_PERSONA_MIN` (85%, design 7.8). Nothing in the app changes: the audit never touches a lead. | `sync_state` row `housekeeping` / `quality_audit`: the rolling measures and counts. Rows of `private.quality_audit` with `persona_agrees = false` name the calls and both codes. Look for a CLI, model or prompt change in the weeks before; raise it with the owner before changing anything. |
 | `quality_objection_recall_low`: the weekly quality audit's high-effort re-reads found fewer of the stored objections than the alert limit | As above, for objections: of the objection categories stored on the re-read calls, fewer than `HUB_QUALITY_AUDIT_RECALL_MIN` (80%) were found again at high effort. | Same row and table (`objections_stored`, `objections_matched`). The objections list in the app is never presented as complete; raise it with the owner. |
 
+| `db_size_high`: the database is at N% of its L MB limit (S MB); plan the next step this week | The size the last facts run measured is at or over `HUB_DB_SIZE_WARN_PCT` (70%) of `HUB_DB_SIZE_LIMIT_MB` (500, the hosted free plan's limit). The body carries `db_size_mb`, `db_size_limit_mb`, `db_size_pct`, `db_size_age_s`. | "Database size" below, in order. |
+| `db_size_critical`: URGENT: the database is at N% of its L MB limit (S MB); act today | At or over `HUB_DB_SIZE_CRIT_PCT` (85%). At the limit the hosted plan turns the database read-only; every read of the app writes an access-log row and a rate counter, so read-only means **the app stops**. | "Database size" below, the same day. |
+
 A paused model is information, not a failure (`info: ["model_paused"]` with
 `model_paused_until`); the alert adds "(information) the model is paused until ..." when it is
 sending warnings anyway. The body holds condition names, ages in seconds, counts and the pause
@@ -59,6 +62,74 @@ not, the cron alerts only on a failing check (503) and on the machine itself; th
 then visible on `/healthz` inside the machine (`fly ssh console`, then
 `curl -s localhost:8080/healthz`) and on the Ops page, but not as alerts.
 
+### Database size
+
+The production database starts on the hosted **free plan**: a 500 MB database limit, past which
+the project turns read-only and the app stops (see the table above). The worker measures
+`pg_database_size` at the end of every facts run (the hourly sync and every batch of the facts
+backfill, the two writers that make it grow fast) with the five largest tables, stores it in
+`sync_state` (`facts` / `db_size`) and the run's `sync_run` row, and `/healthz` warns
+`db_size_high` at 70% and `db_size_critical` at 85% (never a 503: a restart cannot shrink a
+database). The Ops page shows it in the "Database size" card. A megabyte here is 1,048,576
+bytes, as Postgres prints it; if the plan counts 1,000,000-byte megabytes its limit is about 5%
+lower, which the 85% line still covers. `HUB_DB_SIZE_LIMIT_MB=0` switches the watch off (on a
+paid plan, set the new limit instead).
+
+**First, see what takes the space.** The Ops page card lists the five largest tables. For more,
+in the Supabase SQL editor (as the project's administrator):
+
+```sql
+select pg_size_pretty(pg_database_size(current_database()));
+select n.nspname || '.' || c.relname as table_name, pg_size_pretty(pg_total_relation_size(c.oid)) as size
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace
+ where c.relkind in ('r', 'm') and n.nspname not in ('pg_catalog', 'information_schema')
+ order by pg_total_relation_size(c.oid) desc limit 15;
+```
+
+Then, **in this order** (each step is cheaper to undo than the next):
+
+1. **Keep the access log for fewer days.** Every read of the app writes a row. Set
+   `HUB_ACCESS_LOG_KEEP_DAYS` (default 90, allowed 14 to 365) lower, for example 30: add it to
+   `[env]` in `deploy/fly/fly.toml` and run the deploy-worker workflow, or for a quick change
+   `fly secrets set HUB_ACCESS_LOG_KEEP_DAYS=30 --app <FLY_APP>` (the machine restarts). The
+   next nightly prune deletes the older rows. **With the nightly export off (it has never run),
+   rows older than the setting are gone for good**; the export, once it runs, appends every row
+   to BigQuery before the prune can reach it.
+2. **Narrow the working set.** `HUB_FACTS_WORKING_MONTHS` (default 6) lower, for example 4, the
+   same way. This slows growth (fewer leads and calls are loaded from then on); it deletes
+   nothing already stored, and leads already loaded stay (outside the working set).
+3. **Remove unanswered dials, if `HUB_FACTS_CALLS_KEEP=all` was ever used.** With the default
+   `talked` they are never stored, and switching `all` back to `talked` deletes nothing by
+   itself. To remove them (one statement, as the administrator, outside working hours; it keeps
+   every call with a transcript, an analysis or a job):
+
+   ```sql
+   delete from private.call c where not c.connected and not c.connected_3min and coalesce(c.duration_ms, 0) < 60000 and c.transcript_id is null and c.analysis_state in ('logged', 'no_transcript') and not exists (select 1 from private.analysis_job j where j.call_id = c.call_id);
+   ```
+
+   What it does to `call_no`: the remaining calls keep their numbers, with gaps, until the next
+   facts run adds a call to the lead and renumbers that lead. To renumber every lead at once
+   (the lead's first stored call becomes call 1):
+
+   ```sql
+   update private.call c set call_no = r.n from (select call_id, row_number() over (partition by lead_id order by started_at, call_id) as n from private.call) r where c.call_id = r.call_id and c.call_no is distinct from r.n;
+   ```
+
+   Numbers already written into promises (`promise.call_no`) and into analysis cards keep the
+   number they were written with.
+4. **Move to the paid plan.** Then set `HUB_DB_SIZE_LIMIT_MB` to the new plan's limit.
+
+**Deleting does not shrink the measured size by itself.** Postgres reuses the space of deleted
+rows for new rows, so growth stops, but the files (and `pg_database_size`) only get smaller
+after `vacuum full <table>;` of the table, run on its own (not inside a transaction), outside
+working hours: it locks the table for its duration and needs free space for the table's new copy.
+For example `vacuum full private.access_log;` after step 1, or `vacuum full private.call;` after
+step 3.
+
+**Already read-only?** Writes fail, so the app cannot even log a read. The hosted platform's
+documentation describes how to lift read-only for one session so that data can be deleted;
+follow it, do step 1 or 3 and the `vacuum full` in that session, then check the size again.
+
 ## From the worker itself
 
 - The Ops page (admins): failed jobs, delayed calls, the model's pause and health, the last
@@ -70,7 +141,8 @@ then visible on `/healthz` inside the machine (`fly ssh console`, then
 ## From the platforms (email to the account owner)
 
 - **GitHub**: a failed workflow run (CI or a deploy).
-- **Supabase**: disk or resource usage warnings; the Pro plan's usage emails.
+- **Supabase**: disk or resource usage warnings; the plan's usage emails (on the free plan, the
+  database-size emails come late: the worker's `db_size_*` warnings above come first).
 - **Fly.io**: billing; a volume nearly full is visible with `fly volumes list --app <FLY_APP>`.
 - **Cloudflare**: failed Worker invocations show in the Worker's metrics.
 

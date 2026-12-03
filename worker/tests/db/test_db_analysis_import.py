@@ -183,6 +183,47 @@ def test_the_load_end_to_end_and_read_back_through_the_api(world, su):
     assert line(out, "persona_stat:").startswith("persona_stat: 0 rows")
 
 
+def test_rows_naming_a_call_that_is_not_stored_are_written_and_counted(world, su):
+    """Items and exchanges name the calls the earlier analysis read; a call with no row in
+    private.call (made before the facts window, or a dial the facts sync did not keep) never
+    stops the import: the rows are written with the call time they carry, counted, and the
+    reconciliation is the same as with every call stored."""
+    load_reference(world)
+
+    def not_stored(table: str) -> int:
+        return su.execute(
+            f"select count(*) from private.{table} t where t.call_id is not null"
+            " and not exists (select 1 from private.call c where c.call_id = t.call_id)"
+        ).fetchone()[0]
+
+    code, out = world["run"]("leads")
+    assert code == 0, out
+    items, exchanges = not_stored("lead_item"), not_stored("objection_exchange")
+    assert items > 0 and exchanges == 34  # no call is stored in this world
+    assert line(out, "rows naming a call").endswith(f"{items} items, {exchanges} exchanges")
+    verdict = line(out, "all of the import")
+
+    # the facts sync stores the two calls of one lead: those rows are no longer counted
+    for n, at in ((1, "2026-09-01T05:00:00Z"), (2, "2026-09-10T05:00:00Z")):
+        su.execute(
+            "insert into private.call (call_id, lead_id, started_at, duration_ms, connected)"
+            " values (%s, '990007', %s, 600000, true)",
+            [f"EXC-990007-{n}", at],
+        )
+    su.execute(
+        "update private.call c set call_no = r.n"
+        " from (select call_id, row_number() over (order by started_at) n from private.call"
+        " where lead_id = '990007') r where c.call_id = r.call_id"
+    )
+    code, out = world["run"]("leads")
+    assert code == 0, out
+    lead_items = su.execute("select count(*) from private.lead_item where lead_id = '990007'").fetchone()[0]
+    assert line(out, "rows naming a call").endswith(f"{items - lead_items} items, {exchanges - 1} exchanges")
+    assert line(out, "all of the import") == verdict  # the reconciliation does not depend on calls
+    (x,) = Api(su, world["leader"]).call("open_lead", p_lead_id="990007")["exchanges"]
+    assert x["call_no"] in (1, 2)  # now shown with its number
+
+
 def test_a_dry_run_with_the_database_counts_and_writes_nothing(world, su):
     load_reference(world)
     code, out = world["run"]("leads", "--dry-run")

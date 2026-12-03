@@ -69,6 +69,62 @@ class CallRow:
     pa_email: str | None = None
 
 
+# Which calls get a row (HUB_FACTS_CALLS_KEEP). The call source holds one row per dial and most
+# dials are never answered; the app's counts come from the lead row's own summary columns, so a
+# dial nobody answered needs no row of its own. `talked` (the default) keeps a call that connected,
+# connected for 3 minutes, or lasted at least `min_ms` (a real conversation with a wrong connected
+# flag); `all` keeps every dial, as before.
+CALLS_KEEP_MODES = ("talked", "all")
+CALL_KEEP_MIN_MS_DEFAULT = 60_000
+
+
+@dataclass(frozen=True)
+class CallKeep:
+    mode: str = "talked"
+    min_ms: int = CALL_KEEP_MIN_MS_DEFAULT
+
+    def __post_init__(self) -> None:
+        if self.mode not in CALLS_KEEP_MODES:
+            raise ValueError(f"calls keep mode must be one of {', '.join(CALLS_KEEP_MODES)}")
+        if self.min_ms < 0:
+            raise ValueError("the minimum duration of a kept call cannot be negative")
+
+    @property
+    def keeps_all(self) -> bool:
+        return self.mode == "all"
+
+    def keeps(self, row: CallRow) -> bool:
+        """The rule for one row (the row a source hands over for its call id)."""
+        if self.keeps_all:
+            return True
+        return bool(row.connected) or bool(row.connected_3min) or (
+            row.duration_ms is not None and row.duration_ms >= self.min_ms
+        )
+
+
+def call_rank(row: CallRow) -> tuple:
+    """The order that picks the one row kept per call id: the longest, then the later start, then
+    the row's own values (so the choice never depends on source order)."""
+    return (row.duration_ms if row.duration_ms is not None else -1, row.started_at, repr(row))
+
+
+def keep_calls(rows: Iterable[CallRow], keep: CallKeep) -> list[CallRow]:
+    """The rows of the call ids `keep` keeps. The rule is applied to the row that is stored for a
+    call id (the longest, `call_rank`), exactly as the BigQuery query applies it after choosing one
+    row per call; every row of a kept call id is returned, so the sync's own de-duplication still
+    sees them. With `all`, every row."""
+    rows = list(rows)
+    if keep.keeps_all:
+        return rows
+    best: dict[str, CallRow] = {}
+    for row in rows:
+        old = best.get(row.call_id)
+        if old is None or call_rank(row) > call_rank(old):
+            best[row.call_id] = row
+    kept = {call_id for call_id, row in best.items() if keep.keeps(row)}
+    return [r for r in rows if r.call_id in kept]
+
+
 ACTIVITY_KINDS = ("call_logged", "task", "email", "status_change", "owner_change", "attempts_day")
 
 
@@ -98,7 +154,8 @@ class FactsSource(Protocol):
         ...
 
     def calls(self, since: datetime | None) -> list[CallRow]:
-        """Calls of India leads started at or after `since` (None: the backfill window)."""
+        """Calls of India leads started at or after `since` (None: the backfill window), only
+        those the source's `CallKeep` keeps."""
         ...
 
     def activity(self, since: datetime | None) -> list[ActivityRow]:
@@ -112,5 +169,6 @@ class FactsSource(Protocol):
 
     def lookup_calls(self, lead_ids: Iterable[str]) -> list[CallRow]:
         """Every call of the given leads, whenever made (for leads pulled in from outside the
-        working set, so their earlier calls count towards qualification)."""
+        working set, so their earlier calls count towards qualification), only those the
+        source's `CallKeep` keeps."""
         ...

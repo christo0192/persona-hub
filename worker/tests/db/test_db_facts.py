@@ -9,7 +9,8 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from psycopg.types.json import Jsonb
 
-from hub_worker.sources import ActivityRow, CallRow, InMemoryFactsSource, LeadRow, PersonRow
+from hub_worker.db_size import DbSizeSettings
+from hub_worker.sources import ActivityRow, CallKeep, CallRow, InMemoryFactsSource, LeadRow, PersonRow
 from hub_worker.status_map import StatusMap
 from hub_worker.sync import poller
 from hub_worker.sync.facts import (
@@ -24,6 +25,7 @@ from hub_worker.sync.settings import FactsSettings
 
 NOW = datetime(2026, 11, 4, 4, 30, tzinfo=UTC)  # 10:00 IST
 DAY = timedelta(days=1)
+HOUR = timedelta(hours=1)
 
 
 @pytest.fixture
@@ -157,6 +159,15 @@ def pid(su, email: str) -> int:
     return su.execute("select person_id from private.person where email = %s", [email]).fetchone()[0]
 
 
+def call_rows(su) -> dict[str, tuple]:
+    return {
+        r[0]: r[1:]
+        for r in su.execute(
+            "select call_id, lead_id, pa_person_id, duration_ms, call_no, analysis_state from private.call"
+        ).fetchall()
+    }
+
+
 # ---------------------------------------------------------------------------
 # Pure helpers
 # ---------------------------------------------------------------------------
@@ -236,19 +247,15 @@ def test_first_load(wconn, su, status_map):
     )
     assert report.unknown_statuses == [("weird new value", 1)]
 
-    # calls: one row per call, PA matched by email then by alias, call numbers by start time
-    rows = {
-        r[0]: r[1:]
-        for r in su.execute(
-            "select call_id, lead_id, pa_person_id, duration_ms, call_no, analysis_state from private.call"
-        ).fetchall()
-    }
-    assert rows == {
-        "00T000000000001": ("100001", one, 400_000, 2, "logged"),
-        "00T000000000002": ("100001", one, 20_000, 1, "logged"),
+    # calls: one row per call, PA matched by email then by alias, call numbers by start time among
+    # the stored calls; by default (HUB_FACTS_CALLS_KEEP=talked) the unanswered 20-second dial
+    # 00T000000000002 never reaches the sync and gets no row
+    assert call_rows(su) == {
+        "00T000000000001": ("100001", one, 400_000, 1, "logged"),
         "00T000000000003": ("100003", two, 700_000, 1, "logged"),
         "X-OTHER-1": ("100002", None, 300_000, 1, "logged"),
     }
+    assert report.counts["calls_read"] == 5
     assert report.counts["calls_unknown_lead"] == 1 and report.counts["calls_deduped"] == 1
 
     # activity: invalid kind refused, actor matched
@@ -277,6 +284,78 @@ def test_first_load(wconn, su, status_map):
     )
     assert marks["calls"] == NOW - DAY and marks["activity"] == NOW - DAY
     assert marks["leads"] is None
+
+
+def test_all_keeps_every_dial_as_before(wconn, su, status_map):
+    """HUB_FACTS_CALLS_KEEP=all: the unanswered dial is stored and numbered, exactly as before."""
+    report = run_facts_sync(wconn, make_source(call_keep=CallKeep("all")), status_map, now=NOW)
+    one, two = pid(su, "advisor.one@example.test"), pid(su, "advisor.two@example.test")
+    assert call_rows(su) == {
+        "00T000000000001": ("100001", one, 400_000, 2, "logged"),
+        "00T000000000002": ("100001", one, 20_000, 1, "logged"),
+        "00T000000000003": ("100003", two, 700_000, 1, "logged"),
+        "X-OTHER-1": ("100002", None, 300_000, 1, "logged"),
+    }
+    assert report.counts["calls_read"] == 6
+    assert report.counts["calls_unknown_lead"] == 1 and report.counts["calls_deduped"] == 1
+
+
+def test_switching_from_all_to_talked_deletes_nothing(wconn, su, status_map):
+    """A database loaded with every dial keeps its rows when the setting changes: the sync never
+    deletes a call, fewer calls from the source is not a fault (no guard on calls), and call
+    numbers of the rows it has do not move."""
+    run_facts_sync(wconn, make_source(call_keep=CallKeep("all")), status_map, now=NOW)
+    before = call_rows(su)
+    later = [*calls(), CallRow("00T000000000010", "100001", NOW + DAY, 45_000, False, False),
+             CallRow("00T000000000011", "100001", NOW + DAY + HOUR, 200_000, True, False)]  # fmt: skip
+    report = run_facts_sync(wconn, make_source(call_rows=later), status_map, now=NOW + 2 * DAY)
+    assert report.ok
+    after = call_rows(su)
+    assert {k: v for k, v in after.items() if k in before} == before  # the dial 00T000000000002 stays
+    assert "00T000000000010" not in after  # a new unanswered dial is not stored
+    assert after["00T000000000011"][3] == 3  # numbered after the two stored calls of the lead
+
+
+def test_the_database_size_is_measured_at_the_end_of_each_run(wconn, su, status_map):
+    report = run_facts_sync(wconn, make_source(), status_map, now=NOW)
+    detail = su.execute(
+        "select detail from private.sync_state where lane = 'facts' and source = 'db_size'"
+    ).fetchone()[0]
+    assert detail["size_bytes"] > 0 and detail["limit_mb"] == 500
+    assert (detail["warn_pct"], detail["crit_pct"]) == (70, 85)
+    assert detail["level"] in ("ok", "high", "critical") and 1 <= len(detail["largest"]) <= 5
+    assert all(set(t) == {"table", "bytes"} and "." in t["table"] for t in detail["largest"])
+    sizes = [t["bytes"] for t in detail["largest"]]
+    assert sizes == sorted(sizes, reverse=True)
+    # the run record carries the measurement, so the cause of growth is in it
+    rows = su.execute("select rows from private.sync_run where run_id = %s", [report.run_id]).fetchone()[0]
+    assert rows["db_size"]["size_mb"] == detail["size_mb"] and rows["db_size"]["largest"] == detail["largest"]
+    assert report.rows_written > 0 and "db_size" not in report.counts
+
+
+@pytest.mark.parametrize(("limit_mb", "level"), [(1, "critical"), (10_000_000, "ok")])
+def test_the_level_follows_the_limit(wconn, su, status_map, limit_mb, level):
+    settings = FactsSettings(size_watch=DbSizeSettings(limit_mb=limit_mb))
+    report = run_facts_sync(wconn, make_source(), status_map, settings, now=NOW)
+    assert report.db_size is not None and report.db_size["level"] == level
+
+
+def test_a_limit_of_zero_measures_nothing(wconn, su, status_map):
+    settings = FactsSettings(size_watch=DbSizeSettings(limit_mb=0))
+    report = run_facts_sync(wconn, make_source(), status_map, settings, now=NOW)
+    assert report.ok and report.db_size is None
+    assert su.execute("select count(*) from private.sync_state where source = 'db_size'").fetchone()[0] == 0
+    rows = su.execute("select rows from private.sync_run where run_id = %s", [report.run_id]).fetchone()[0]
+    assert "db_size" not in rows
+
+
+def test_a_failed_measurement_never_fails_the_run(wconn, su, status_map, monkeypatch):
+    from hub_worker import db_size
+
+    monkeypatch.setattr(db_size, "_SIZE_SQL", "select pg_catalog.pg_database_size('no_such_database')")
+    report = run_facts_sync(wconn, make_source(), status_map, now=NOW)
+    assert report.ok and report.db_size is not None and report.db_size.get("error")
+    assert su.execute("select count(*) from private.call").fetchone()[0] == 3  # the run's writes stand
 
 
 def test_the_same_snapshot_twice_writes_nothing_the_second_time(wconn, su, status_map):
@@ -369,8 +448,9 @@ def test_the_sync_never_writes_analysis_owned_data(wconn, su, status_map):
     report = run_facts_sync(
         wconn, make_source(lead_rows=changed_leads, call_rows=changed_calls), status_map, now=NOW + DAY
     )
-    # 100003 was already declined, so five leads change
-    assert report.counts["leads_updated"] == 5 and report.counts["calls_updated"] == 4
+    # 100003 was already declined, so five leads change; the three stored calls change (the
+    # unanswered dial is not stored, by default)
+    assert report.counts["leads_updated"] == 5 and report.counts["calls_updated"] == 3
     assert analysis(su) == before
 
 
@@ -502,7 +582,12 @@ def test_erasure_suppression_keeps_a_lead_out(wconn, su, status_map):
     assert (
         su.execute("select count(*) from private.india_lead_id where lead_id = '100001'").fetchone()[0] == 0
     )
-    assert report.counts["calls_unknown_lead"] == 3
+    # the suppressed lead's connected call and the call of a lead that is not loaded (its
+    # unanswered dial never left the source, by default)
+    assert report.counts["calls_unknown_lead"] == 2
+    report = run_facts_sync(wconn, make_source(call_keep=CallKeep("all")), status_map, now=NOW + DAY)
+    assert report.counts["calls_unknown_lead"] == 3  # with every dial, as before
+    assert su.execute("select count(*) from private.call where lead_id = '100001'").fetchone()[0] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -569,7 +654,7 @@ def test_a_failed_run_rolls_back_everything(wconn, su, status_map, failure):
 
 
 def test_naive_datetimes_are_refused(wconn, su, status_map):
-    naive = [CallRow("00T000000000077", "100001", datetime(2026, 11, 1, 10, 0), 1000)]
+    naive = [CallRow("00T000000000077", "100001", datetime(2026, 11, 1, 10, 0), 1000, connected=True)]
     with pytest.raises(ValueError, match="naive"):
         run_facts_sync(wconn, make_source(call_rows=naive), status_map, now=NOW)
     assert su.execute("select count(*) from private.lead").fetchone()[0] == 0
@@ -613,6 +698,33 @@ def test_an_old_lead_named_by_a_transcript_is_pulled_in_and_its_transcript_queue
     # on the run after, the pulled lead is outside the working set but present: not missing
     run_facts_sync(wconn, source, status_map, now=NOW + DAY)
     assert lead(su, "400001")["missing_runs"] == 0
+
+
+def test_a_transcript_of_a_dial_that_was_not_kept_waits_counted_then_closes(wconn, su, status_map):
+    """A transcript can arrive for a call the facts sync did not keep (here the 20-second dial
+    00T000000000002). It is recorded, waits as call_not_loaded, is counted on every pass, never
+    becomes a job and closes after the pending window, without a crash or a query to the source."""
+    from hub_worker.sources import InMemoryTranscriptSource, TranscriptRow
+
+    run_facts_sync(wconn, make_source(), status_map, now=NOW)
+    tsrc = InMemoryTranscriptSource()
+    tsrc.add(TranscriptRow("00T000000000002", "t-dial", "100001", "completed", NOW, NOW - DAY))
+    report = poller.poll(wconn, tsrc, now=NOW)
+    assert (report.new_rows, report.jobs_created, report.waiting_for_call) == (1, 0, 1)
+    state, reason = su.execute("select state, reason from private.transcript_seen").fetchone()
+    assert (state, reason) == ("pending_lead", "call_not_loaded")
+    for n in range(1, 4):  # an hourly facts sync re-checks it: one retry each, nothing else
+        again = poller.recheck_open(wconn, now=NOW + n * timedelta(hours=1))
+        assert again.waiting_for_call == 1 and again.jobs_created == 0
+    assert su.execute("select retries from private.transcript_seen").fetchone()[0] == 3
+    closing = poller.recheck_open(wconn, now=NOW + timedelta(hours=48))
+    assert (closing.closed_call_not_loaded, closing.waiting_for_call) == (1, 0)
+    assert su.execute("select state, reason from private.transcript_seen").fetchone() == (
+        "closed",
+        "call_not_loaded",
+    )
+    assert su.execute("select count(*) from private.analysis_job").fetchone()[0] == 0
+    assert not su.execute("select 1 from private.call where call_id = '00T000000000002'").fetchall()
 
 
 def test_settings_batch_size_does_not_change_the_result(wconn, su, status_map):

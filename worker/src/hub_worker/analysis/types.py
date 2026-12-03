@@ -37,7 +37,7 @@ class CallToAnalyse:
     started_at: datetime
     transcript_text: str | None = field(default=None, repr=False)
     duration_ms: int | None = None
-    call_no: int | None = None  # the call's rank among all of the lead's calls (private.call)
+    call_no: int | None = None  # the call's rank among the lead's stored calls (private.call)
     attempts: int = 0  # analysis_job.attempts before this run
     analysis_version: int = 1  # call_analysis.version to write
     transcript_seen_at: datetime | None = None

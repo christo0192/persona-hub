@@ -14,13 +14,15 @@ Loops (the table of design 7.12):
 - lease_reclaimer, every minute, also outside working hours;
 - monitor, every minute, also outside working hours: reads the conditions /healthz reports as
   warnings (facts age, the oldest waiting job, the model's pause and health record, today's quote
-  pass rate, a burst of lead opens, the last access check; see health).
+  pass rate, a burst of lead opens, the last access check, the database size the last facts run
+  measured; see health and db_size).
 
 Housekeeping (`--housekeeping`), in order, each step on its own (a failure is logged and the next
 step runs): the late transcript sweep (60 days), a re-check of open seen rows, `approach_stat`
 and `persona_stat` (stats), the access check (access_check), the weekly quality audit
 (quality.audit; off unless HUB_QUALITY_AUDIT is on: it re-reads a few analysed calls at high
-effort and stores codes and counts only), the retention prune (worker.prune_retention), and the
+effort and stores codes and counts only), the retention prune (worker.prune_retention, access-log
+rows kept HUB_ACCESS_LOG_KEEP_DAYS), and the
 export of the app-owned tables (app_export; off unless `sources.json` names the destinations, and
 never run yet). The night's `sync_run` row carries each step's counts.
 
@@ -88,7 +90,11 @@ select now(),
        (select coalesce(s.detail @> '{"enabled": true, "persona_low": true}'::jsonb, false)
           from worker.sync_state s where s.lane = 'housekeeping' and s.source = 'quality_audit'),
        (select coalesce(s.detail @> '{"enabled": true, "recall_low": true}'::jsonb, false)
-          from worker.sync_state s where s.lane = 'housekeeping' and s.source = 'quality_audit')
+          from worker.sync_state s where s.lane = 'housekeeping' and s.source = 'quality_audit'),
+       (select case when jsonb_typeof(s.detail -> 'size_bytes') = 'number'
+                    then (s.detail ->> 'size_bytes')::bigint end
+          from worker.sync_state s where s.lane = 'facts' and s.source = 'db_size'),
+       (select s.updated_at from worker.sync_state s where s.lane = 'facts' and s.source = 'db_size')
 """
 
 # design 7.8: today's (IST) calls whose quotes were checked, and the quotes checked and passed,
@@ -202,6 +208,7 @@ class Service:
             settings.health_queue_max_wait_s,
             quote_pass_min=settings.health_quote_pass_min,
             quote_min_calls=settings.health_quote_min_calls,
+            db_size=self.facts_settings.size_watch,
         )
         self._clock = clock  # the monitor reading's time, on the same clock as /healthz
         # set by the process: is the single-instance lock still held, and how to stop when not
@@ -326,7 +333,7 @@ class Service:
             ).fetchone()[0]  # type: ignore[index]
         assert row is not None and quotes is not None
         now, facts_ok, waiting, oldest, health_status, health_at, access_status, access_diffs = row[:8]
-        quality_persona_low, quality_recall_low = row[8:]
+        quality_persona_low, quality_recall_low, size_bytes, size_at = row[8:]
         quote_calls, checked, passed = quotes
         window = WorkWindow(self.settings.work_start, self.settings.work_stop)
         in_window = window.is_open(now)
@@ -357,6 +364,8 @@ class Service:
             access_check_differences=int(access_diffs or 0),
             quality_persona_low=bool(quality_persona_low),
             quality_recall_low=bool(quality_recall_low),
+            db_size_bytes=int(size_bytes) if size_bytes is not None else None,
+            db_size_age_s=age(size_at, from_start=False),
         )
         self.monitor = reading
         return reading
@@ -392,12 +401,15 @@ class Service:
         with self.connect() as conn:
             r = poller.poll(conn, self.sources.transcripts, self.poller_settings, sweep=True)
         return {"detected": r.detected, "new_rows": r.new_rows, "jobs_created": r.jobs_created,
-                "still_open": r.still_open}  # fmt: skip
+                "still_open": r.still_open, "waiting_for_call": r.waiting_for_call,
+                "closed_call_not_loaded": r.closed_call_not_loaded}  # fmt: skip
 
     def recheck(self) -> dict[str, int]:
         with self.connect() as conn:
             r = poller.recheck_open(conn, self.poller_settings)
-        return {"jobs_created": r.jobs_created, "still_open": r.still_open}
+        return {"jobs_created": r.jobs_created, "still_open": r.still_open,
+                "waiting_for_call": r.waiting_for_call,
+                "closed_call_not_loaded": r.closed_call_not_loaded}  # fmt: skip
 
     def approach_stats(self) -> dict[str, Any]:
         with self.connect() as conn:
@@ -443,16 +455,19 @@ class Service:
         )
 
     def prune(self) -> dict[str, int]:
+        days = self.settings.access_log_keep_days
         with self.connect() as conn, transaction(conn):
-            counts = conn.execute("select worker.prune_retention()").fetchone()[0]  # type: ignore[index]
+            counts = conn.execute("select worker.prune_retention(%s)", [days]).fetchone()[0]  # type: ignore[index]
         log.info(
-            "retention prune: %d rate counters, %d access log rows, %d old cards, %d quality audit rows",
+            "retention prune: %d rate counters, %d access log rows (kept %d days), %d old cards, "
+            "%d quality audit rows",
             counts.get("rate_counter", 0),
             counts.get("access_log", 0),
+            days,
             counts.get("lead_insight_history", 0),
             counts.get("quality_audit", 0),
         )
-        return dict(counts)
+        return {**counts, "access_log_keep_days": days}
 
     def export_app_tables(self) -> dict[str, Any]:
         export = self.sources.exports

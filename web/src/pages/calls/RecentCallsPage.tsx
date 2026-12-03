@@ -2,7 +2,8 @@
  * Recent calls (/calls, and /calls/:callId with the call panel open): api.recent_calls, newest
  * first, 50 a page with keyset "Load more". Each call shows its analysis state in the design's
  * words (11.5). The list re-reads every 30 seconds while any call in view is still waiting or being
- * analysed, and not while the browser tab is hidden. The panel reads api.call_card.
+ * analysed, and not while the browser tab is hidden. The panel reads api.call_card. Only calls
+ * that connected (or ran long enough) are stored by the worker, so the copy says so.
  */
 import { useMemo } from "react";
 import { useInfiniteQuery, type InfiniteData } from "@tanstack/react-query";
@@ -47,7 +48,7 @@ export function RecentCallsPage() {
     <div data-testid="calls-page">
       <PageHeader
         title="Recent calls"
-        sub={`Calls on ${whose}, newest first`}
+        sub={`Calls that connected on ${whose}, newest first. Calls that did not connect are not listed.`}
         crumbs={callId ? [{ label: "Recent calls", to: "/calls" }, { label: "Call" }] : undefined}
       />
       <div className={callId ? "calls-grid open" : "calls-grid"}>
@@ -114,7 +115,7 @@ function CallsCard({ me }: { me: Me }) {
   let body;
   if (q.isPending) body = <LoadingBlock rows={6} label="Loading calls" />;
   else if (q.isError && !rows.length) body = <ErrorBlock error={q.error} onRetry={() => void q.refetch()} />;
-  else if (!rows.length) body = <EmptyState icon="phone" title="No calls yet" body="Calls on your leads appear here after the next data refresh." />;
+  else if (!rows.length) body = <EmptyState icon="phone" title="No connected calls yet" body="Calls that connected on your leads appear here after the next data refresh. Unanswered dials are not listed." />;
   else {
     body = (
       <>

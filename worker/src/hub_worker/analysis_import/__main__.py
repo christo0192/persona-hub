@@ -213,6 +213,9 @@ def _write(
     for table in ("lead_persona", "lead_insight", "lead_item", "objection_exchange"):
         out(f"  {table:<20} {rep.rows[table]:>8} inserted or changed, {rep.unchanged[table]:>8} unchanged,"
             f" {rep.deleted[table]:>6} of the import's own removed")  # fmt: skip
+    missing = rep.calls_not_stored
+    out(f"rows naming a call that is not stored (written; shown without a call number): "
+        f"{missing['lead_item']} items, {missing['objection_exchange']} exchanges")  # fmt: skip
 
     # ---- reconciliation after writing: the database against what this run meant to write
     intended = reconcile.measures(placed[i] for i in rep.loaded_ids)

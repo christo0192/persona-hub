@@ -17,7 +17,10 @@ output) to alert a person. So:
   (`quote_pass_low`), any one user with more lead opens in the last hour than the limit
   (`lead_open_burst`), the last nightly access check finding a difference or failing to run
   (`access_check_failed`), and the weekly quality audit's rolling persona agreement or objection
-  recall under its limit (`quality_persona_low`, `quality_objection_recall_low`). A paused model
+  recall under its limit (`quality_persona_low`, `quality_objection_recall_low`). The database size
+the last facts run measured at or over `HUB_DB_SIZE_WARN_PCT` of `HUB_DB_SIZE_LIMIT_MB`
+(`db_size_high`) or at or over `HUB_DB_SIZE_CRIT_PCT` (`db_size_critical`, which replaces the
+first); no measurement, or a limit of 0, warns nothing (`hub_worker.db_size`). A paused model
   is information (`info`: `model_paused`, with `model_paused_until`), not a failure. A stale facts
   lane or a locked model subscription must never get the worker killed in a loop, which a 503
   would do.
@@ -32,14 +35,17 @@ import json
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+from hub_worker.db_size import MB, DbSizeSettings, size_level, size_pct
 
 HEALTH_PATH = "/healthz"
 WARNINGS = (
     "facts_stale", "queue_waiting", "model_health_failing", "monitor_stale", "quote_pass_low",
     "lead_open_burst", "access_check_failed", "quality_persona_low", "quality_objection_recall_low",
+    "db_size_high", "db_size_critical",
 )  # fmt: skip
 INFO = ("model_paused",)
 
@@ -73,6 +79,10 @@ class MonitorReading:
     # design 7.8: the weekly quality audit's rolling measures under their limits (flags it wrote)
     quality_persona_low: bool = False
     quality_recall_low: bool = False
+    # the database size the last facts run measured (hub_worker.db_size), and its age; None when
+    # never measured
+    db_size_bytes: int | None = None
+    db_size_age_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +92,8 @@ class MonitorLimits:
     reading_max_age_s: float = 300.0  # the monitor loop reads every minute
     quote_pass_min: float = 0.97  # design 7.8: alert if the daily quote pass rate is under 97%
     quote_min_calls: int = 20  # no alert on a sample smaller than this many calls
+    # the hosted plan's size limit and the warning lines (HUB_DB_SIZE_*); limit 0: watch off
+    db_size: DbSizeSettings = field(default_factory=DbSizeSettings)
 
 
 def _age(value: float | None, elapsed: float) -> int | None:
@@ -120,6 +132,13 @@ def conditions(reading: MonitorReading | None, now: float, limits: MonitorLimits
         warnings.append("quality_persona_low")
     if reading.quality_recall_low:
         warnings.append("quality_objection_recall_low")
+    size_bytes = reading.db_size_bytes if limits.db_size.on else None
+    level = size_level(size_bytes, limits.db_size)
+    if level == "critical":
+        warnings.append("db_size_critical")
+    elif level == "high":
+        warnings.append("db_size_high")
+    pct = size_pct(size_bytes, limits.db_size)
     if reading.model_paused:
         info.append("model_paused")
     return {
@@ -138,6 +157,10 @@ def conditions(reading: MonitorReading | None, now: float, limits: MonitorLimits
         "lead_open_max": reading.lead_open_max,
         "access_check": reading.access_check_status,
         "access_check_differences": reading.access_check_differences,
+        "db_size_mb": None if size_bytes is None else round(size_bytes / MB, 1),
+        "db_size_limit_mb": limits.db_size.limit_mb,
+        "db_size_pct": None if pct is None else round(pct, 1),
+        "db_size_age_s": _age(reading.db_size_age_s, elapsed) if size_bytes is not None else None,
     }
 
 
