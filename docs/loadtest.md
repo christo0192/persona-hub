@@ -359,7 +359,7 @@ there).
 
 ## Options (decisions for the owner)
 
-None of these is built. What the numbers now say about each, in the order they argue for building them:
+The first two are built (migration `20261208001500_read_single_pass`); the others are not. Both rewrites return exactly the same results: a test calls the old and the new body in one transaction for every kind of caller and compares the output byte for byte. They have not been re-measured at full volume. On a one-tenth-volume database on a development PC, with `work_mem` lowered to stand in for full volume, the leadership p95 went from 61 to 50 ms for `lead_filter_options`, from 59 to 28 ms for `home_breakdown`, and from 61 to 15 ms for `admin_ops_status`; advisors were unchanged. What the numbers say about each option, in the order they argue for building them:
 
 | Option | What the numbers say | Expected gain | Cost |
 |---|---|---|---|
