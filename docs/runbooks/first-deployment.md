@@ -141,8 +141,13 @@ Parts that are already done are marked; check them, do not redo them.
    - `fly tokens create deploy --app <FLY_APP> --expiry 2160h`, copy it, then
      `npx wrangler secret put FLY_API_TOKEN` and paste it at the prompt.
    - `npx wrangler secret put ALERT_WEBHOOK_URL` and paste the webhook URL.
-3. Cloudflare dashboard, the Worker `persona-hub-cron`, Settings, Triggers: three cron
-   triggers. On the next :05 (IST) during working hours nothing should arrive when all is well.
+3. Cloudflare dashboard, the Worker `persona-hub-cron`, Settings, Triggers: exactly one cron
+   trigger, `25,35 2-17 * * *` (UTC). It uses one of the account's cron triggers (the free plan
+   has only a few for all its Workers, so one must be free before step 1). It fires at :25 and
+   :35 of each hour from 07:55 to 23:05 IST; the Worker runs its task only at 07:55, at :05 from
+   08:05 to 21:05 and at 22:55 IST, and the other runs do nothing (in the Worker's logs they say
+   "no task at this time"). On the next :05 (IST) during working hours nothing should arrive
+   when all is well.
    To see an alert once, stop the machine (`fly machine stop --app <FLY_APP>`) during working
    hours: within the hour an alert says it was stopped and has been started.
 

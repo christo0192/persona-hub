@@ -1,7 +1,21 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import wranglerToml from "../wrangler.toml?raw";
 import { FlyApi, alertBody, sendAlert } from "../src/clients";
-import { run, type Env } from "../src/index";
-import { CRONS, checkProblems, clockMinutes, healthBody, healthWarnings, inWorkingHours, istMinutes, pickMachine, taskFor } from "../src/monitor";
+import worker, { NO_TASK, run, type Env } from "../src/index";
+import {
+  CRON,
+  SCHEDULE,
+  checkProblems,
+  clockMinutes,
+  healthBody,
+  healthWarnings,
+  inWorkingHours,
+  istMinutes,
+  pickMachine,
+  taskAt,
+  utcClock,
+  type Task,
+} from "../src/monitor";
 
 const TOKEN = "FlyV1 fm2_secret-token-value";
 const WEBHOOK = "https://chat.example.test/hook?key=webhook-secret";
@@ -50,18 +64,131 @@ describe("time rules", () => {
     expect(() => clockMinutes("8 am")).toThrow();
   });
 
-  it("maps each cron expression to its task and matches wrangler.toml's times", () => {
-    expect(CRONS["25 2 * * *"]).toBe("start-day");
-    expect(CRONS["35 2-15 * * *"]).toBe("check");
-    expect(CRONS["25 17 * * *"]).toBe("start-housekeeping");
+  it("puts the three tasks at the same India times as before", () => {
     // 02:25 UTC is 07:55 IST; 02:35-15:35 UTC are 08:05-21:05 IST; 17:25 UTC is 22:55 IST
-    expect(istMinutes(new Date(Date.UTC(2026, 11, 2, 2, 25)))).toBe(7 * 60 + 55);
-    expect(istMinutes(new Date(Date.UTC(2026, 11, 2, 2, 35)))).toBe(8 * 60 + 5);
-    expect(istMinutes(new Date(Date.UTC(2026, 11, 2, 15, 35)))).toBe(21 * 60 + 5);
-    expect(istMinutes(new Date(Date.UTC(2026, 11, 2, 17, 25)))).toBe(22 * 60 + 55);
-    expect(taskFor("unknown", ist("07:55"), "08:00", "22:00")).toBe("start-day");
-    expect(taskFor("unknown", ist("12:05"), "08:00", "22:00")).toBe("check");
-    expect(taskFor("unknown", ist("22:55"), "08:00", "22:00")).toBe("start-housekeeping");
+    expect(istMinutes(utc(2, 25))).toBe(7 * 60 + 55);
+    expect(istMinutes(utc(2, 35))).toBe(8 * 60 + 5);
+    expect(istMinutes(utc(15, 35))).toBe(21 * 60 + 5);
+    expect(istMinutes(utc(17, 25))).toBe(22 * 60 + 55);
+    expect(taskAt(ist("07:55"))).toBe("start-day");
+    expect(taskAt(ist("12:05"))).toBe("check");
+    expect(taskAt(ist("22:55"))).toBe("start-housekeeping");
+  });
+});
+
+/** A moment on 2 Dec 2026 (or on another day), in UTC. */
+function utc(h: number, m: number, day: number = Date.UTC(2026, 11, 2)): Date {
+  return new Date(day + (h * 60 + m) * 60000);
+}
+
+/** The 1,440 minutes of a UTC day. */
+function dayMinutes(day: number = Date.UTC(2026, 11, 2)): Date[] {
+  return Array.from({ length: 1440 }, (_, i) => new Date(day + i * 60000));
+}
+
+/** Does a five-field cron expression (numbers, lists and ranges in minute and hour; "*" elsewhere) fire at this moment? */
+function fires(expr: string, at: Date): boolean {
+  const [min, hour, ...rest] = expr.trim().split(/\s+/);
+  if (!min || !hour || rest.length !== 3 || rest.some((f) => f !== "*")) throw new Error(`unsupported cron: ${expr}`);
+  const has = (field: string, v: number) =>
+    field === "*" ||
+    field.split(",").some((part) => {
+      const [a, b] = part.split("-").map(Number) as [number, number | undefined];
+      return b === undefined ? v === a : v >= a && v <= b;
+    });
+  return has(min, at.getUTCMinutes()) && has(hour, at.getUTCHours());
+}
+
+/** The three expressions the Worker had before it shared one trigger, with their tasks. */
+const OLD_CRONS: [string, Task][] = [
+  ["25 2 * * *", "start-day"],
+  ["35 2-15 * * *", "check"],
+  ["25 17 * * *", "start-housekeeping"],
+];
+
+/** Every moment of a UTC day the one expression fires, and the task then (null: none). */
+const FIRING: [string, Task | null][] = [
+  ["02:25", "start-day"],
+  ["02:35", "check"],
+  ["03:25", null],
+  ["03:35", "check"],
+  ["04:25", null],
+  ["04:35", "check"],
+  ["05:25", null],
+  ["05:35", "check"],
+  ["06:25", null],
+  ["06:35", "check"],
+  ["07:25", null],
+  ["07:35", "check"],
+  ["08:25", null],
+  ["08:35", "check"],
+  ["09:25", null],
+  ["09:35", "check"],
+  ["10:25", null],
+  ["10:35", "check"],
+  ["11:25", null],
+  ["11:35", "check"],
+  ["12:25", null],
+  ["12:35", "check"],
+  ["13:25", null],
+  ["13:35", "check"],
+  ["14:25", null],
+  ["14:35", "check"],
+  ["15:25", null],
+  ["15:35", "check"],
+  ["16:25", null],
+  ["16:35", null],
+  ["17:25", "start-housekeeping"],
+  ["17:35", null],
+];
+
+describe("one cron trigger", () => {
+  it("is the only one wrangler.toml declares, and the one the code expects", () => {
+    expect(wranglerToml.match(/^\s*crons\s*=/gm)).toHaveLength(1);
+    const line = /^\s*crons\s*=\s*\[(.*)\]\s*$/m.exec(wranglerToml);
+    expect(line).not.toBeNull();
+    const declared = [...line![1]!.matchAll(/"([^"]*)"/g)].map((m) => m[1]);
+    expect(declared).toEqual([CRON]);
+    expect(CRON).toBe("25,35 2-17 * * *");
+  });
+
+  it("gives every moment of a day the expression fires its task, or none", () => {
+    const fired = dayMinutes().filter((at) => fires(CRON, at));
+    expect(fired.map((at) => [utcClock(at), taskAt(at)])).toEqual(FIRING);
+    expect(FIRING.filter(([, t]) => t === null)).toHaveLength(16);
+    // and no task falls at a moment the expression does not fire
+    for (const at of dayMinutes()) if (!fires(CRON, at)) expect(taskAt(at)).toBeNull();
+    expect(Object.keys(SCHEDULE).sort()).toEqual(FIRING.filter(([, t]) => t !== null).map(([hhmm]) => hhmm));
+  });
+
+  it("keeps each old expression's moments, and only those, for its task", () => {
+    for (const at of dayMinutes()) {
+      const old = OLD_CRONS.find(([expr]) => fires(expr, at));
+      expect(taskAt(at)).toBe(old ? old[1] : null);
+      if (old) expect(fires(CRON, at)).toBe(true);
+    }
+  });
+
+  it("has no task at a moment outside the expression, or a minute off a task's moment", () => {
+    for (const [h, m] of [[12, 0], [0, 25], [2, 24], [2, 26], [2, 36], [15, 34], [17, 26], [18, 35], [23, 59]] as const) {
+      expect(taskAt(utc(h, m))).toBeNull();
+    }
+    expect(fires(CRON, utc(12, 0))).toBe(false);
+  });
+
+  it("matches the scheduled time to the minute, whatever its seconds", () => {
+    const at = utc(2, 25).getTime();
+    expect(taskAt(new Date(at))).toBe("start-day");
+    expect(taskAt(new Date(at + 59_999))).toBe("start-day");
+    expect(taskAt(new Date(at + 60_000))).toBeNull();
+  });
+
+  it("is the same on every day of the year: UTC has no daylight saving", () => {
+    const base = dayMinutes().map(taskAt);
+    // days around the European and American clock changes, midsummer and new year
+    for (const day of [Date.UTC(2026, 2, 8), Date.UTC(2026, 2, 29), Date.UTC(2026, 5, 21), Date.UTC(2026, 9, 25), Date.UTC(2026, 10, 1), Date.UTC(2027, 0, 1)]) {
+      expect(dayMinutes(day).map(taskAt)).toEqual(base);
+    }
   });
 
 });
@@ -242,7 +369,7 @@ describe("clients", () => {
 describe("a whole run", () => {
   it("starts a stopped machine at 07:55 without an alert", async () => {
     const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}) });
-    const r = await run(ENV, "25 2 * * *", ist("07:55"), f.fn);
+    const r = await run(ENV, ist("07:55"), f.fn);
     expect(r).toEqual({ task: "start-day", problems: [], started: true });
     expect(f.calls.map((c) => c.method + " " + c.url)).toEqual([
       MACHINES,
@@ -252,14 +379,14 @@ describe("a whole run", () => {
 
   it("is quiet when the worker runs and its check passes", async () => {
     const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "passing" }] }]) });
-    const r = await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn);
+    const r = await run(ENV, ist("12:05"), f.fn);
     expect(r.problems).toEqual([]);
     expect(f.calls.some((c) => c.url.startsWith("https://chat.example.test"))).toBe(false);
   });
 
   it("starts a machine that should be up, and alerts without leaking the token", async () => {
     const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}), [HOOK]: json({}) });
-    const r = await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn);
+    const r = await run(ENV, ist("12:05"), f.fn);
     expect(r.started).toBe(true);
     expect(r.problems).toEqual(["the worker was stopped during working hours; it has been started"]);
     const hook = f.calls.find((c) => c.url.startsWith("https://chat.example.test"))!;
@@ -272,13 +399,13 @@ describe("a whole run", () => {
       [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "critical", output: "stale_loops" }] }]),
       [HOOK]: json({}),
     });
-    const r = await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn);
+    const r = await run(ENV, ist("12:05"), f.fn);
     expect(r.problems).toEqual(['health check "healthz" is critical']);
   });
 
   it("alerts when the Fly API refuses, with the status only", async () => {
     const f = fakeFetch({ [MACHINES]: json({ error: `bad token ${TOKEN}` }, 401), [HOOK]: json({}) });
-    const r = await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn);
+    const r = await run(ENV, ist("12:05"), f.fn);
     expect(r.problems).toEqual(["cannot manage the worker: the Fly API answered 401 when listing machines"]);
     expect(f.calls.find((c) => c.url.startsWith("https://chat"))!.body).not.toContain("secret-token-value");
   });
@@ -288,7 +415,7 @@ describe("a whole run", () => {
       [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "passing", output: JSON.stringify({ ...BODY_OK, status: "warn", warnings: ["facts_stale"], facts_age_s: 12000 }) }] }]),
       [HOOK]: json({}),
     });
-    const r = await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn);
+    const r = await run(ENV, ist("12:05"), f.fn);
     expect(r.problems).toEqual(["no successful facts sync for 200 minutes"]);
     expect(f.calls.filter((c) => c.url.includes("supabase"))).toHaveLength(0); // no database call at all
     const hook = f.calls.find((c) => c.url.startsWith("https://chat.example.test"))!;
@@ -297,19 +424,68 @@ describe("a whole run", () => {
 
   it("is quiet when the check output carries no body (the documented limit)", async () => {
     const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started", checks: [{ name: "healthz", status: "passing", output: "Success" }] }]) });
-    expect((await run(ENV, "35 2-15 * * *", ist("12:05"), f.fn)).problems).toEqual([]);
+    expect((await run(ENV, ist("12:05"), f.fn)).problems).toEqual([]);
   });
 
   it("starts the housekeeping at 22:55, and alerts if the worker is still running then", async () => {
     const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}) });
-    expect((await run(ENV, "25 17 * * *", ist("22:55"), f.fn)).started).toBe(true);
+    expect((await run(ENV, ist("22:55"), f.fn)).started).toBe(true);
     const g = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "started" }]), [HOOK]: json({}) });
-    expect((await run(ENV, "25 17 * * *", ist("22:55"), g.fn)).problems[0]).toMatch(/still running/);
+    expect((await run(ENV, ist("22:55"), g.fn)).problems[0]).toMatch(/still running/);
   });
 
   it("refuses to run without a webhook", async () => {
-    await expect(run({ ...ENV, ALERT_WEBHOOK_URL: "" }, "35 2-15 * * *", ist("12:05"), fakeFetch({}).fn)).rejects.toThrow(
+    await expect(run({ ...ENV, ALERT_WEBHOOK_URL: "" }, ist("12:05"), fakeFetch({}).fn)).rejects.toThrow(
       /ALERT_WEBHOOK_URL/,
     );
+  });
+
+  it("does nothing at a moment with no task: no Fly call, no alert", async () => {
+    for (const at of [utc(3, 25), utc(16, 35), utc(17, 35), utc(12, 0)]) {
+      const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}), [HOOK]: json({}) });
+      expect(await run(ENV, at, f.fn)).toEqual({ task: "none", problems: [], started: false, note: NO_TASK });
+      expect(f.calls).toHaveLength(0);
+    }
+    // a clean no-op, even where a task's run would refuse to start
+    await expect(run({ ...ENV, ALERT_WEBHOOK_URL: "" }, utc(3, 25), fakeFetch({}).fn)).resolves.toMatchObject({ task: "none" });
+  });
+
+  it("keeps WORK_START and WORK_STOP deciding whether a check moment is in working hours", async () => {
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}), [HOOK]: json({}) });
+    const r = await run({ ...ENV, WORK_START: "09:00" }, ist("08:05"), f.fn);
+    expect(r).toEqual({ task: "check", problems: [], started: false });
+    expect(f.calls.map((c) => c.method + " " + c.url)).toEqual([MACHINES]);
+  });
+
+  it("is safe when the same moment is delivered twice: the second start finds the machine starting", async () => {
+    let state = "stopped";
+    const machines = () => new Response(JSON.stringify([{ id: "a1b2c3d4e5f607", state }]));
+    const start = () => {
+      state = "starting";
+      return new Response("{}");
+    };
+    const f = fakeFetch({ [MACHINES]: machines, [START]: start, [HOOK]: json({}) });
+    expect(await run(ENV, ist("07:55"), f.fn)).toEqual({ task: "start-day", problems: [], started: true });
+    expect(await run(ENV, ist("07:55"), f.fn)).toEqual({ task: "start-day", problems: [], started: false });
+    expect(f.calls.filter((c) => c.method === "POST")).toHaveLength(1);
+  });
+
+  it("takes the task from the event's scheduled time, never from its cron string", async () => {
+    const results: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => results.push(p), passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const event = (at: Date, cron: string) => ({ scheduledTime: at.getTime(), cron, noRetry: () => {} }) as unknown as ScheduledController;
+    const f = fakeFetch({ [MACHINES]: json([{ id: "a1b2c3d4e5f607", state: "stopped" }]), [START]: json({}) });
+    vi.stubGlobal("fetch", f.fn);
+    try {
+      // an old start-day string at a moment with no task, then an old check string at 07:55 IST
+      await worker.scheduled(event(utc(12, 0), "25 2 * * *"), ENV, ctx);
+      await worker.scheduled(event(new Date(utc(2, 25).getTime() + 42_000), "35 2-15 * * *"), ENV, ctx);
+      expect(await Promise.all(results)).toEqual([
+        { task: "none", problems: [], started: false, note: NO_TASK },
+        { task: "start-day", problems: [], started: true },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

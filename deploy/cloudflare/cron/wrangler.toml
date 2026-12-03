@@ -13,11 +13,15 @@ workers_dev = false
 preview_urls = false
 
 [triggers]
-# Times are UTC. India is UTC+5:30, so:
-#   "25 2 * * *"     07:55 IST  start the machine for the working day
-#   "35 2-15 * * *"  08:05 to 21:05 IST, hourly at :05  health check (with the worker's data warnings)
-#   "25 17 * * *"    22:55 IST  start the machine for the nightly housekeeping
-crons = ["25 2 * * *", "35 2-15 * * *", "25 17 * * *"]
+# ONE cron trigger on purpose: the account's free plan has only a few for all its Workers, and
+# each expression is one. It fires at :25 and :35 of every hour from 02 to 17 UTC (32 runs a
+# day); the Worker picks the task from the run's scheduled time (SCHEDULE in src/monitor.ts),
+# never from this string. Times are UTC. India is UTC+5:30, so:
+#   02:25 UTC                     07:55 IST  start the machine for the working day
+#   02:35 to 15:35 UTC, at :35    08:05 to 21:05 IST, hourly at :05  health check (with the worker's data warnings)
+#   17:25 UTC                     22:55 IST  start the machine for the nightly housekeeping
+#   the other 16 (03:25 to 16:25 at :25, 16:35, 17:35 UTC)  nothing: the run says "no task at this time"
+crons = ["25,35 2-17 * * *"]
 
 [vars]
 FLY_APP = "persona-hub-worker"

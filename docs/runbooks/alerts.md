@@ -3,8 +3,11 @@
 ## From the cron (Cloudflare Worker `persona-hub-cron`, to the alert webhook)
 
 The cron runs at 07:55 IST (start the worker), hourly at :05 from 08:05 to 21:05 IST (check),
-and at 22:55 IST (start the nightly housekeeping). It sends one message per run, only when
-something is wrong, starting "Persona Hub worker (<task>, <time>)".
+and at 22:55 IST (start the nightly housekeeping). All three come from its one cron trigger,
+`25,35 2-17 * * *` UTC, which also fires at :25 and :35 of other hours; those runs do nothing
+and send nothing (its logs say "no task at this time"). It sends one message per run, only when
+something is wrong, starting "Persona Hub worker (<task>, <time>)"; the time is the run's
+scheduled time, even if Cloudflare delivered the run a little late.
 
 | Message | Means | Do |
 |---|---|---|

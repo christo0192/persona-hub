@@ -13,11 +13,15 @@
  *                                  the database no function for anonymous callers
  *   22:55 IST  start-housekeeping  start the machine; it runs the nightly housekeeping and stops
  *
+ * All three come from one cron trigger (`CRON` in monitor.ts, "25,35 2-17 * * *" UTC). The task
+ * is chosen from the event's scheduled time (`taskAt`), never from the expression; at the other
+ * moments the expression fires, a run does nothing at all and says "no task at this time".
+ *
  * It holds only a Fly token for the one app and the webhook URL; never a database credential.
  * It has no fetch handler and no public URL.
  */
 import { FlyApi, sendAlert, type AlertFormat, type FetchFn } from "./clients";
-import { STOPPED_STATES, checkProblems, inWorkingHours, pickMachine, taskFor, type Task } from "./monitor";
+import { STOPPED_STATES, checkProblems, inWorkingHours, pickMachine, taskAt, type Task } from "./monitor";
 
 export interface Env {
   FLY_APP: string;
@@ -31,16 +35,28 @@ export interface Env {
 }
 
 export interface RunResult {
-  task: Task;
+  /** "none" when no task is due at the scheduled time. */
+  task: Task | "none";
   problems: string[];
   started: boolean;
+  /** Set only when there was no task: "no task at this time". */
+  note?: string;
 }
 
-/** One cron run. Returns what it found; sends one alert when there is any problem. */
-export async function run(env: Env, cron: string, now: Date, fetchFn: FetchFn = fetch): Promise<RunResult> {
+export const NO_TASK = "no task at this time";
+
+/**
+ * One cron run, for the event's scheduled time. Returns what it found; sends one alert when
+ * there is any problem. At a moment with no task it returns at once: no Fly call, no alert.
+ */
+export async function run(env: Env, now: Date, fetchFn: FetchFn = fetch): Promise<RunResult> {
+  const task = taskAt(now);
+  if (!task) {
+    console.log(JSON.stringify({ task: "none", at: now.toISOString(), note: NO_TASK }));
+    return { task: "none", problems: [], started: false, note: NO_TASK };
+  }
   const start = env.WORK_START || "08:00";
   const stop = env.WORK_STOP || "22:00";
-  const task = taskFor(cron, now, start, stop);
   const problems: string[] = [];
   let started = false;
 
@@ -81,6 +97,7 @@ export async function run(env: Env, cron: string, now: Date, fetchFn: FetchFn = 
 
 export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(run(env, controller.cron, new Date(controller.scheduledTime)));
+    // scheduledTime is the planned moment, also when the event is delivered late
+    ctx.waitUntil(run(env, new Date(controller.scheduledTime)));
   },
 } satisfies ExportedHandler<Env>;
