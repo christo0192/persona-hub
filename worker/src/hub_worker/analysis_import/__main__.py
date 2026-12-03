@@ -4,20 +4,27 @@
     python -m hub_worker.analysis_import reference                write them (administrator connection)
     python -m hub_worker.analysis_import leads --dry-run          reconcile, map and count; writes nothing
     python -m hub_worker.analysis_import leads [--limit N]        write the per-lead results (worker role)
+    python -m hub_worker.analysis_import pull-leads --dry-run     count the skipped leads to look up and
+                                                                  the bytes the queries would scan
+    python -m hub_worker.analysis_import pull-leads               look them up in one facts run
 
 Settings: HUB_PRIVATE_DIR (holds analysis_import.json, see `config`; `--config` names another
-file), HUB_DATABASE_URL (the worker's connection, for `leads`), HUB_ADMIN_DATABASE_URL or
-`--admin-url` (an administrator connection, for `reference` only). A `leads --dry-run` without
+file), HUB_DATABASE_URL (the worker's connection, for `leads` and `pull-leads`), HUB_ADMIN_DATABASE_URL
+or `--admin-url` (an administrator connection, for `reference` only). A `leads --dry-run` without
 HUB_DATABASE_URL checks the files only; with it, it also counts the leads it would skip.
+`pull-leads` also needs the facts source (`sources.json` and the BigQuery settings of the worker).
 
-Order: `reference` first (persona statistics need the personas), then `leads`. Before anything is
-written, `leads` counts the input's totals and compares them with the expected totals file; any
-difference stops it, naming the measure. After writing it counts again from the database.
+Order: `reference` first (persona statistics need the personas), then `leads`; optionally
+`pull-leads` (see `pull`) and `leads` again. Before anything is written, `leads` counts the
+input's totals and compares them with the expected totals file; any difference stops it, naming
+the measure. After writing it counts again from the database, and on a full run writes
+`persona_stat` for the as-of day with the approved figures of the input (see `writer`).
 
 Everything printed is a count, a code or a measure name: never a lead id, a name or a text.
-Exit codes: 0 done, 1 the reconciliation found a difference, 2 a setting, the configuration or an
-input file is missing or wrong, 3 the database cannot be reached or a batch failed (rolled back;
-run again to resume).
+Exit codes: 0 done, 1 the reconciliation found a difference (or a dry run was refused), 2 a
+setting, the configuration or an input file is missing or wrong, 3 the database cannot be reached,
+a batch failed (rolled back; run again to resume) or the pull's facts run failed (rolled back),
+4 `pull-leads` found another worker process holding the single-instance lock and ran nothing.
 """
 
 from __future__ import annotations
@@ -27,10 +34,11 @@ import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import psycopg
 
-from hub_worker.analysis_import import reconcile, reference, writer
+from hub_worker.analysis_import import pull, reconcile, reference, writer
 from hub_worker.analysis_import.config import (
     CONFIG_FILE,
     ImportConfig,
@@ -40,11 +48,19 @@ from hub_worker.analysis_import.config import (
 )
 from hub_worker.analysis_import.inputs import InputError, read_analysis
 from hub_worker.analysis_import.mapping import LeadRows, Mapper
-from hub_worker.config import DEFAULT_PRIVATE_DIR
+from hub_worker.config import DEFAULT_PRIVATE_DIR, ConfigError, load_settings
+from hub_worker.db import SingleInstanceLock, Timeouts, connect_from, load_db_settings
+from hub_worker.db.bookkeeping import describe_exception
 from hub_worker.db.connection import connect, transaction
 from hub_worker.persona import PERSONA_CODE_RE
+from hub_worker.private_content import PrivateContentError
+from hub_worker.status_map import StatusMap
+from hub_worker.sync.facts import run_facts_sync
+from hub_worker.sync.settings import load_facts_settings
 
 Out = Callable[[str], None]
+SourceFactory = Callable[[Mapping[str, str]], Any]
+EXIT_BUSY = 4  # pull-leads: another worker process holds the single-instance lock
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -66,6 +82,12 @@ def _parser() -> argparse.ArgumentParser:
         "--limit", type=int, default=None, help="only the first N leads (by lead id), for trials"
     )
     leads.add_argument("--batch-size", type=int, default=200, help="leads per transaction (default 200)")
+    pulling = sub.add_parser(
+        "pull-leads", help="look up the input's skipped leads in one facts run (worker connection)"
+    )
+    pulling.add_argument(
+        "--dry-run", action="store_true", help="count the leads and the bytes it would scan; run nothing"
+    )
     return p
 
 
@@ -240,20 +262,120 @@ def _write(
         verdict = "every measure matches"
     out(f"all of the import's rows in the database against the expected totals: {verdict}")
     if args.limit is None:
-        n = writer.write_persona_stats(conn, stamp)
-        out(f"persona_stat: {n} rows written or changed for {stamp.as_of.isoformat()}")
+        stat_lines = writer.write_persona_stats(conn, stamp, placed)
+        n = sum(1 for x in stat_lines if x.written)
+        out(f"persona_stat: {n} rows written or changed for {stamp.as_of.isoformat()},"
+            " with the approved figures of the input")  # fmt: skip
+        _stat_table(stat_lines, out)
     else:
         out("persona_stat: not written on a --limit run")
     return 0
 
 
-def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None, out: Out = print) -> int:
+def _stat_table(lines: Sequence[writer.StatLine], out: Out) -> None:
+    """Per persona: the approved figures, how many of those leads are in the lead list now, and
+    the difference (counts and codes only)."""
+    out(f"  {'persona':<8} {'leads':>7} {'loaded':>7} {'missing':>7}"
+        f" {'prov':>6} {'loaded':>7} {'missing':>7}  row")  # fmt: skip
+    for x in lines:
+        s = x.stats
+        out(f"  {x.pid:<8} {s['leads']:>7} {s['loaded']:>7} {s['leads'] - s['loaded']:>7}"
+            f" {s['provisional']:>6} {s['provisional_loaded']:>7}"
+            f" {s['provisional'] - s['provisional_loaded']:>7}  {x.state}")  # fmt: skip
+
+
+def _real_facts_source(env: Mapping[str, str]) -> Any | None:
+    """The worker's own facts source (BigQuery, from `sources.json` in the private directory), its
+    bytes counted per process against `HUB_BQ_TOTAL_MAX_BYTES` like every one-shot command."""
+    from hub_worker.__main__ import build_facts_source, use_process_cap
+    from hub_worker.sources.settings import load_facts_query_settings
+
+    source = build_facts_source(load_settings(env), env)
+    if source is not None:
+        use_process_cap(source, load_facts_query_settings(env).max_bytes_total)
+    return source
+
+
+def _pull(
+    cfg: ImportConfig, args: argparse.Namespace, env: Mapping[str, str], out: Out, facts_source: SourceFactory
+) -> int:
+    data = read_analysis(cfg.app_data, cfg.lead_profiles)
+    input_ids = [lead.lead_id for lead in data.leads]
+    try:
+        db = load_db_settings(env)
+        settings = load_settings(env)
+        facts_settings = load_facts_settings(env)
+        status_map = StatusMap.load(settings.private_dir)
+    except (ConfigError, PrivateContentError) as e:
+        out(f"pull-leads: {e}")
+        return 2
+    try:
+        with connect_from(db) as conn:
+            todo = pull.plan(conn, input_ids)
+    except psycopg.OperationalError as e:
+        out(f"pull-leads: the database cannot be reached ({type(e).__name__})")
+        return 3
+    for line in todo.lines("pull-leads"):
+        out(line)
+    try:
+        source = facts_source(env)
+    except (ConfigError, PrivateContentError) as e:
+        out(f"pull-leads: {e}")
+        return 2
+    if source is None:
+        out("pull-leads: the facts source is not configured (no sources.json in HUB_PRIVATE_DIR)")
+        return 2
+    if args.dry_run:
+        out(f"pull-leads dry run: {len(todo.to_look_up)} leads would be looked up")
+        return pull.dry_run(source, len(todo.to_look_up), out)
+    if not todo.to_look_up:
+        out("pull-leads: nothing to look up; nothing run")
+        return 0
+
+    lock = SingleInstanceLock(db.session_url, application_name="hub-analysis-import-pull")
+    try:
+        if not lock.acquire():
+            out("pull-leads: another worker process holds the single-instance lock; stop it first")
+            return EXIT_BUSY
+    except psycopg.Error as e:
+        out(f"pull-leads: the database cannot be reached for the lock ({type(e).__name__})")
+        return 3
+    try:
+        with connect_from(db) as conn:
+            report = run_facts_sync(
+                conn,
+                source,
+                status_map,
+                facts_settings,
+                timeouts=Timeouts.from_settings(db, facts=True),
+                pull_ids=todo.to_look_up,
+            )
+            now_stored = pull.stored_now(conn, todo.to_look_up)
+    except Exception as e:  # the run rolled back as a whole and is logged as failed in sync_run
+        out(f"pull-leads: the facts run failed and was rolled back: {describe_exception(e)}")
+        return 3
+    finally:
+        lock.release()
+    for line in pull.report_lines(report.run_id, report.counts, len(todo.to_look_up), now_stored):
+        out(line)
+    return 0
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    out: Out = print,
+    *,
+    facts_source: SourceFactory = _real_facts_source,
+) -> int:
     args = _parser().parse_args(argv)
     env = os.environ if env is None else env
     try:
         cfg = load_config(_config_path(args.config, env))
         if args.part == "reference":
             return _reference(cfg, args, env, out)
+        if args.part == "pull-leads":
+            return _pull(cfg, args, env, out, facts_source)
         return _leads(cfg, args, env, out)
     except (ImportConfigError, InputError, reference.ReferenceError) as e:
         out(f"analysis import: {e}")

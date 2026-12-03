@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from extraction_fixtures import CALL_1, CALL_1_START, answer, section_1
+from extraction_fixtures import CALL_1, CALL_1_START, answer, gap, section_1
 from pipeline_fixtures import (
     LEAD,
     NOW,
@@ -128,7 +128,7 @@ class TestReadyCall:
         assert ws.lead_insight.placement["reason"].startswith("pain: pain PAIN_E01")
         (ca,) = ws.call_analysis
         assert (ca.version, ca.persona_before, ca.persona_after) == (1, None, "P91")
-        assert ca.prompt_version.startswith("v6@") and ca.transcript_source == "bq_transcript"
+        assert ca.prompt_version.startswith("v6.1@") and ca.transcript_source == "bq_transcript"
         assert ca.checks["quote_pass_rate"] == 1.0 and ca.timings["batch_size"] == 1
         assert set(ca.card["item_ids"]) == {it.item_id for it in ws.lead_items}
         assert ca.card["next_step"]["callback_on"] == "2026-12-05"
@@ -573,4 +573,73 @@ def test_a_repeated_item_is_kept_once_with_its_primary_flag(example_dir: Path) -
     res = one(example_dir, "callB", runner=StubRunner(answers))
     pains = [it for it in res.write_set.lead_items if it.kind == "pain"]
     assert len(pains) == 1 and pains[0].is_primary is True
+    assert res.write_set.call_analysis[0].checks["duplicate_items_dropped"] == 1
+
+
+# ------------------------------------------------------------------ skill gaps the model assessed
+def _with_assessed(block: str) -> dict[str, Any] | None:
+    """The default answers, plus a skill gap the model assessed on calls A and B (lead lines)."""
+    s = default_answer(block)
+    if s is not None and "reference alpha" in block:
+        s["skill_gaps"] = [gap("it worries me a lot", "ai_assessed", primary=True)]
+    if s is not None and "reference bravo" in block:
+        s["skill_gaps"] = [
+            gap("there is no ladder above me", "ai_assessed"),
+            gap("there is no ladder above me", "ai_assessed", "medium", category="none"),
+        ]
+    return s
+
+
+def _all_four(example_dir: Path, answer_for: Any) -> tuple[MemoryStore, StubRunner]:
+    store = MemoryStore()
+    runner = StubRunner(answer_for)
+    deps = make_deps(example_dir, runner)
+    for name in ORDER:
+        store.apply(analyse_batch([call(name)], store.lead_state(), deps).write_set)
+    return store, runner
+
+
+def test_an_assessed_gap_is_its_own_source_with_its_confidence(example_dir: Path) -> None:
+    res = one(example_dir, "callB", runner=StubRunner(_with_assessed))
+    (g,) = [it for it in res.write_set.lead_items if it.kind == "gap"]
+    assert g.source == "ai_assessed" and g.category == "GAP_E01" and g.quote == "there is no ladder above me"
+    assert g.detail == {"speaker": "lead", "gap_source": "ai_assessed", "confidence": "high"}
+    assert g.item_id.startswith("callB:gap:")
+    checks = res.write_set.call_analysis[0].checks
+    assert checks["gap_ai_kept"] == 1 and checks["gap_ai_dropped_medium"] == 1
+    assert res.write_set.lead_insight is not None and res.write_set.lead_insight.card["gaps"] == []
+
+
+def test_assessed_gaps_change_nothing_but_their_own_rows(example_dir: Path) -> None:
+    plain, plain_runner = _all_four(example_dir, default_answer)
+    assessed, assessed_runner = _all_four(example_dir, _with_assessed)
+    assert plain.persona is not None and assessed.persona is not None
+    assert assessed.persona.persona_code == plain.persona.persona_code == "P93"
+    assert assessed.persona.placement == plain.persona.placement  # the persona rule never saw them
+    assert plain.insight is not None and assessed.insight is not None
+    assert assessed.insight.card == plain.insight.card  # nor the card's lists of what the lead said
+    assert assessed.exchanges == plain.exchanges
+    assert assessed_runner.prompts == plain_runner.prompts  # nor the lead digest sent to the model
+    extra = [it for key, it in assessed.items.items() if key not in plain.items]
+    assert sorted((it.call_id, it.source, it.is_primary) for it in extra) == [
+        ("callA", "ai_assessed", True),
+        ("callB", "ai_assessed", False),
+    ]
+    assert {k: v for k, v in assessed.items.items() if k in plain.items} == plain.items
+
+
+@pytest.mark.parametrize("assessed_first", [True, False])
+def test_the_same_gap_said_and_assessed_is_kept_once_as_said(example_dir: Path, assessed_first: bool) -> None:
+    def answers(block: str) -> dict[str, Any] | None:
+        s = default_answer(block)
+        if s is not None:
+            said = gap("there is no ladder above me", "self_stated")
+            guessed = gap("there is no ladder above me", "ai_assessed", primary=True)
+            s["skill_gaps"] = [guessed, said] if assessed_first else [said, guessed]
+        return s
+
+    res = one(example_dir, "callB", runner=StubRunner(answers))
+    (g,) = [it for it in res.write_set.lead_items if it.kind == "gap"]
+    assert (g.source, g.detail["gap_source"], g.is_primary) == ("stated", "self_stated", True)
+    assert "confidence" not in g.detail
     assert res.write_set.call_analysis[0].checks["duplicate_items_dropped"] == 1

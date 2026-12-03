@@ -270,8 +270,42 @@ export interface LeadItem {
   method: string | null;
   provisional: boolean;
   what: string | null;
-  source: "stated" | "confirmed_summary" | "advisor_turn" | null;
+  /** ai_assessed: a skill gap the AI worked out from the lead's words (never what the lead said). */
+  source: "stated" | "confirmed_summary" | "advisor_turn" | "ai_assessed" | null;
   detail: Record<string, Json> | null;
+}
+
+/** Where a skill gap comes from: the lead said it, the AI assessed it from the lead's words, or
+ * the advisor named it (docs/api.md "Skill gaps"). */
+export type GapSource = "self_stated" | "ai_assessed" | "advisor_diagnosed";
+
+export interface GapItem {
+  item_id: string;
+  source: GapSource;
+  call_id: string | null;
+  call_started_at: IsoTime | null;
+  minute: number | null;
+  category: string | null;
+  what: string | null;
+  quote: string | null;
+  is_primary: boolean;
+}
+
+/** One skill gap category (or one uncoded gap). On a match `item` is the advisor's and
+ * `lead_item` the lead side's; otherwise `lead_item` is null. */
+export interface GapEntry {
+  category: string | null;
+  status: "match" | "ai_only" | "advisor_only";
+  item: GapItem;
+  lead_item: GapItem | null;
+}
+
+/** open_lead.skill_gaps: decided by the database (private.gap_agreement), never by the page. */
+export interface SkillGaps {
+  agreement: "match" | "does_not_match" | "ai_only" | "advisor_only" | "none";
+  lead_gaps: number;
+  advisor_gaps: number;
+  gaps: GapEntry[];
 }
 
 export interface ObjectionExchange {
@@ -411,6 +445,8 @@ export interface OpenLead {
     calls_since_analysis: number;
   } | null;
   items: LeadItem[];
+  /** Absent from a server older than migration 20261206001200. */
+  skill_gaps?: SkillGaps | null;
   exchanges: ObjectionExchange[];
   promises: LeadPromise[];
   calls: LeadCall[];

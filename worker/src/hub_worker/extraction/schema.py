@@ -12,7 +12,8 @@ best-fit persona hint):
     logistics_only      the call held no career talk from the lead at all
     persona_hint        an approved persona code, "NONE", or null
     pain_points, motivations, target_outcomes      [{what, quote, minute, category, is_primary}]
-    skill_gaps          the same plus source (self_stated | advisor_diagnosed)
+    skill_gaps          the same plus source (self_stated | advisor_diagnosed | ai_assessed) and
+                        confidence (high | medium), see "Skill gaps" below
     objections          the same plus outcome and reply_start_minute / reply_end_minute
     questions           [{what, quote, minute, answered}]
     confirmed_summaries [{kind, what, category, advisor_quote, advisor_minute, lead_quote, lead_minute}]
@@ -30,6 +31,18 @@ without rejecting the rest of the call. BATCH_OUTPUT documents the whole shape, 
 
 Category codes look like PAIN_X01 (letters, underscore, a letter and two digits) or "none"; the
 validator checks each against the taxonomy of its list.
+
+Skill gaps (owner decision of 3 December 2026). Three sources, each with its own quote:
+  self_stated        the lead names the gap; the quote is the lead's
+  advisor_diagnosed  the advisor names it and the lead does not dispute it; the quote is the advisor's
+  ai_assessed        the lead never names it outright, but the lead's own words in this call make it
+                     highly likely; the quote is the one line of the lead that supports it most
+`confidence` (high | medium) is required on every skill gap. Code keeps an ai_assessed gap only at
+high confidence and only when its quote sits on one line that is not the advisor's; every other
+one is dropped and counted by reason, never an error. self_stated and advisor_diagnosed ignore
+`confidence`. An ai_assessed gap is the model's judgement, not the lead's words: it is stored
+apart (lead_item.source = ai_assessed), is never counted as stated and never feeds the persona
+rule. Changing this shape changes the prompt version (extraction.prompt hashes this schema).
 """
 
 from __future__ import annotations
@@ -74,7 +87,22 @@ PERSONA_ITEM_FIELDS = {
 }
 
 ITEM = _obj(PERSONA_ITEM_FIELDS)
-GAP_ITEM = _obj({**PERSONA_ITEM_FIELDS, "source": {"enum": ["self_stated", "advisor_diagnosed"]}})
+
+# skill-gap sources and confidence levels (see "Skill gaps" above)
+SELF_STATED = "self_stated"
+ADVISOR_DIAGNOSED = "advisor_diagnosed"
+AI_ASSESSED = "ai_assessed"
+GAP_SOURCES = (SELF_STATED, ADVISOR_DIAGNOSED, AI_ASSESSED)
+CONFIDENCES = ("high", "medium")
+KEEP_AI_ASSESSED_AT = "high"
+
+GAP_ITEM = _obj(
+    {
+        **PERSONA_ITEM_FIELDS,
+        "source": {"enum": list(GAP_SOURCES)},
+        "confidence": {"enum": list(CONFIDENCES)},
+    }
+)
 OBJECTION_ITEM = _obj(
     {
         **PERSONA_ITEM_FIELDS,

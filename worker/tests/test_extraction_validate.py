@@ -6,7 +6,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from extraction_fixtures import CALL_1, CALL_1_START, CALL_2, CALL_2_START, answer, item, section_1, section_2
+from extraction_fixtures import (
+    CALL_1,
+    CALL_1_START,
+    CALL_2,
+    CALL_2_START,
+    answer,
+    gap,
+    item,
+    section_1,
+    section_2,
+)
 
 from hub_worker.extraction.prompt import CallInput, LeadContext, OpenPromise, Prompt, PromptBuilder
 from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
@@ -227,6 +237,139 @@ class TestBatches:
     def test_unusable_answers_reject_every_call(self, env: dict[str, Any], text: str | None) -> None:
         r = run(env, text, "two")  # type: ignore[arg-type]
         assert set(r.rejected) == {"call-1", "call-2"}
+
+
+LEAD_LINE = "I lost my job last month and I am still at home"
+ADVISOR_LINE = "Many people in your place joined and found roles."
+SAID = ("self_stated", "GAP_E01", False, None)
+ASSESSED = ("ai_assessed", "GAP_E01", False, "high")
+
+
+def gaps_of(a: CallAnalysis) -> list[tuple[str | None, str | None, bool, str | None]]:
+    """(source, category, primary, confidence) of each kept skill gap, in order."""
+    return [(x.source, x.category, x.is_primary, x.confidence) for x in a.items if x.kind == "gap"]
+
+
+class TestSkillGapSources:
+    """Prompt v6.1: skill gaps carry a source of three and a confidence (schema "Skill gaps")."""
+
+    @pytest.mark.parametrize(
+        ("change", "error"),
+        [
+            (lambda g: g.pop("confidence"), "missing confidence"),
+            (lambda g: g.update(confidence="low"), "skill_gaps[0].confidence: not one of the allowed values"),
+            (lambda g: g.update(source="model_guess"), "skill_gaps[0].source: not one of the allowed values"),
+        ],
+    )
+    def test_confidence_is_required_and_both_enums_are_closed(
+        self, env: dict[str, Any], change: Any, error: str
+    ) -> None:
+        s = section_1()
+        change(s["skill_gaps"][0])
+        r = run(env, answer(s)).results["call-1"]
+        assert isinstance(r, CallRejected) and any(error in e for e in r.errors), r
+
+    def test_the_list_limit_is_unchanged(self, env: dict[str, Any]) -> None:
+        s = section_1()
+        s["skill_gaps"] = [gap(LEAD_LINE, "ai_assessed") for _ in range(16)]
+        r = run(env, answer(s)).results["call-1"]
+        assert isinstance(r, CallRejected) and any("more than 15 items" in e for e in r.errors)
+
+    def test_the_lead_said_and_the_advisor_named_ignore_confidence(self, env: dict[str, Any]) -> None:
+        s = section_1()
+        s["skill_gaps"] = [
+            gap("I am weak at puzzles honestly", "self_stated", "medium"),
+            gap(ADVISOR_LINE, "advisor_diagnosed", "medium"),
+        ]
+        a = one(env, s)
+        assert gaps_of(a) == [SAID, ("advisor_diagnosed", "GAP_E01", False, None)]
+        said, named = (x for x in a.items if x.kind == "gap")
+        assert said.speaker == "lead" and not said.in_advisor_turn
+        assert named.speaker == "advisor" and named.in_advisor_turn  # quoted from the advisor, as before
+        assert not any(k.startswith("gap_ai_") for k in a.checks)
+
+    def test_an_assessed_gap_on_a_lead_line_at_high_confidence_is_kept(self, env: dict[str, Any]) -> None:
+        s = section_1()
+        s["skill_gaps"].append(gap(LEAD_LINE, "ai_assessed", "high", minute=0.1))
+        a = one(env, s)
+        assert gaps_of(a) == [SAID, ASSESSED]
+        kept = next(x for x in a.items if x.source == "ai_assessed")
+        assert kept.speaker == "lead" and not kept.in_advisor_turn and kept.quote == LEAD_LINE
+        assert a.checks["gap_ai_kept"] == 1
+
+    def test_a_medium_assessed_gap_is_dropped_and_counted(self, env: dict[str, Any]) -> None:
+        s = section_1()
+        s["skill_gaps"].append(gap(LEAD_LINE, "ai_assessed", "medium"))
+        a = one(env, s)
+        assert gaps_of(a) == [SAID]
+        assert a.checks["gap_ai_dropped_medium"] == 1 and "gap_ai_kept" not in a.checks
+        assert a.quote_pass_rate == 1.0  # a drop for confidence is not a quote failure
+
+    def test_an_assessed_gap_quoting_the_advisor_is_dropped(self, env: dict[str, Any]) -> None:
+        s = section_1()
+        s["skill_gaps"].append(gap(ADVISOR_LINE, "ai_assessed"))
+        a = one(env, s)
+        assert [x.source for x in a.items if x.kind == "gap"] == ["self_stated"]
+        assert a.checks["gap_ai_dropped_advisor_line"] == 1
+
+    def test_an_assessed_gap_whose_quote_spans_two_lines_is_dropped(self, env: dict[str, Any]) -> None:
+        lines = env["one"].keys["C1"].transcript.text.splitlines()
+        i = next(n for n, line in enumerate(lines) if "weak at puzzles" in line)
+        spanning = "found roles. " + lines[i][:40]  # end of the advisor's line, start of the lead's
+        assert Transcript.parse(env["one"].keys["C1"].transcript.text).contains(spanning)
+        s = section_1()
+        s["skill_gaps"].append(gap(spanning, "ai_assessed"))
+        a = one(env, s)
+        assert [x.source for x in a.items if x.kind == "gap"] == ["self_stated"]
+        assert a.checks["gap_ai_dropped_not_one_line"] == 1
+
+    def test_an_invented_quote_fails_the_quote_check_first(self, env: dict[str, Any]) -> None:
+        s = section_1()
+        s["skill_gaps"].append(gap("I can never solve a puzzle", "ai_assessed"))
+        a = one(env, s)
+        assert a.checks["dropped_quote_skill_gaps"] == 1
+        assert not any(k.startswith("gap_ai_") for k in a.checks)
+
+    def test_generic_speaker_labels_are_accepted_as_for_the_lead_said(self, env: dict[str, Any]) -> None:
+        s2 = section_2()
+        s2["skill_gaps"] = [gap("My commute is three hours a day", "ai_assessed")]
+        a2 = run(env, answer(section_1(), s2), "two").results["call-2"]
+        assert isinstance(a2, CallAnalysis)
+        assert gaps_of(a2) == [ASSESSED]
+        assert a2.items[-1].speaker == "generic"
+
+    def test_a_dropped_assessed_gap_does_not_take_the_primary_flag(self, env: dict[str, Any]) -> None:
+        s = section_1()
+        s["skill_gaps"] = [
+            gap(LEAD_LINE, "ai_assessed", "medium", primary=True),
+            gap("I am weak at puzzles honestly", "self_stated", primary=True),
+        ]
+        a = one(env, s)
+        assert gaps_of(a) == [("self_stated", "GAP_E01", True, None)]
+        assert "extra_primary" not in a.checks
+
+    def test_a_kept_assessed_gap_follows_the_primary_rule_as_any_item(self, env: dict[str, Any]) -> None:
+        s = section_1()
+        s["skill_gaps"] = [
+            gap(LEAD_LINE, "ai_assessed", primary=True),
+            gap("I am weak at puzzles honestly", "self_stated", primary=True),
+        ]
+        a = one(env, s)
+        assert gaps_of(a) == [("ai_assessed", "GAP_E01", True, "high"), SAID]
+        assert a.checks["extra_primary"] == 1
+
+    def test_assessed_gaps_never_reach_the_persona_rule(self, env: dict[str, Any]) -> None:
+        plain = one(env, section_1())
+        s = section_1()
+        s["skill_gaps"].append(gap(LEAD_LINE, "ai_assessed"))
+        with_assessed = one(env, s)
+        items = with_assessed.persona_items("lead-1", CALL_1_START)
+        assert items == plain.persona_items("lead-1", CALL_1_START)
+        assert [i.source for i in items if i.kind == "gap"] == ["stated"]
+        signal = [with_assessed.call_signal(CALL_1_START)]
+        assert assign_persona(items, env["rules"], calls=signal) == assign_persona(
+            plain.persona_items("lead-1", CALL_1_START), env["rules"], calls=signal
+        )
 
 
 def test_parse_json_answer() -> None:

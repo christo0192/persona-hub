@@ -11,7 +11,9 @@ call_summaries, pay_quotes, and `story` when there is one (design 7.6).
   carried over with `stale` true (a call was analysed after it and did not replace it); absent
   when there was never one. Display only: nothing else reads it.
 - Item lists hold the lead's own items only; lead-confirmed advisor summaries stay out (they are
-  the advisor's words and only feed the persona rule under owner decision O3).
+  the advisor's words and only feed the persona rule under owner decision O3), and so do skill
+  gaps the model assessed (`ai_assessed`: its judgement, not the lead's words; the lead page reads
+  them from lead_item beside the advisor's gaps).
 """
 
 from __future__ import annotations

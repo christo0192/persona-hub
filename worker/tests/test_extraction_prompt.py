@@ -59,7 +59,7 @@ def test_one_call(builder: PromptBuilder, masker: Masker) -> None:
     assert "- PAIN_E01 — Out of work: has no job now INCLUDES: lost a job EXCLUDES:" in p.text
     assert "- P93 — Example Explorer: Curious about a new field." in p.text
     assert "{{" not in p.text and "00T000000000001AAA" not in p.text
-    assert p.version.startswith("v6@") and len(p.version) == len("v6@") + 12
+    assert p.version.startswith("v6.1@") and len(p.version) == len("v6.1@") + 12
 
 
 def test_empty_context(builder: PromptBuilder, masker: Masker) -> None:

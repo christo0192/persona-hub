@@ -13,7 +13,7 @@ import { GROUP_SHORT, PersonaChip } from "../../components/PersonaMark";
 import { EmptyState, ErrorBlock, LoadingBlock } from "../../components/States";
 import { fmt, shortDay } from "../../lib/format";
 import { useCurrentUser } from "../../shell/MeContext";
-import { ratePct, readStats } from "./personaStats";
+import { approvedLineAll, ratePct, readStats } from "./personaStats";
 import "../../styles/lists.css";
 
 type SortKey = "code" | "placed" | "provisional" | "leads" | "rate";
@@ -84,6 +84,8 @@ function PersonasBody({ me, data }: { me: Me; data: PersonasResult }) {
   const withStats = data.personas.some((p) => p.stats);
   const asOf = data.personas.map((p) => p.stats?.as_of).filter((d): d is string => !!d).sort().pop();
   const maxPlaced = Math.max(1, ...data.personas.map((p) => p.in_scope.placed));
+  // the importer's rows for the as-of day: say so when fewer of their leads are in the lead list
+  const approved = approvedLineAll(data.personas.map((p) => p.stats));
 
   if (!data.personas.length) {
     return <EmptyState page icon="info" title="No personas yet" body="Personas appear here once they are approved and loaded." />;
@@ -167,6 +169,11 @@ function PersonasBody({ me, data }: { me: Me; data: PersonasResult }) {
           onSort={(k) => setSort(k as SortKey)}
           testId="personas-table"
         />
+        {approved ? (
+          <p className="note" data-testid="approved-note">
+            {approved}
+          </p>
+        ) : null}
         <p className="note" data-testid="personas-groups">
           {notPlaced ? `Not placed in a persona: ${groupWords}.` : "No lead with a reading is left outside a persona."}
         </p>

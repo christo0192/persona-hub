@@ -33,6 +33,13 @@
 .dt.lx th,.dt.lx td,.dt.lc th,.dt.lc td{overflow-wrap:anywhere}
 .lc+.cs,.tw>.cs{margin-top:8px}
 
+/* skill gaps: the lead's side against the advisor's; the state is words beside a dot */
+.gp-state{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;margin-bottom:8px}
+.gp-state .sm{color:var(--tx2)}
+.gp-h{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px}
+.gp-s{display:flex;flex-direction:column;margin-top:6px;padding-left:12px;border-left:2px solid var(--line)}
+.gp-t{font-size:12px;line-height:16px;font-weight:500;color:var(--tx2)}
+
 /* activity */
 .act-s{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:12px;line-height:16px;color:var(--mut)}
 .act-src{color:var(--tx2);font-weight:500}

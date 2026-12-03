@@ -13,6 +13,9 @@ Definitions (written for this code, see the runbook for what each one decides):
   category on that call (by minute, then item id) on each side; agreement over the pairs where
   both sides carry a label.
 - quote pass: quotes that passed the verbatim check / quotes checked, over analysed calls.
+- skill gaps the model assessed (`ai_assessed`, prompt v6.1): reported on their own line, never
+  compared with the stored read (which never had them, so they are not disagreements): the gaps
+  kept, the share of the arm's lead-side gaps they make up, and the ones code dropped by reason.
 - batches against single calls: on the calls analysed in both the batch run and arm A, the quote
   pass rate and the objection recall of each, and the quotes the batch run kept under a call
   whose masked text does not hold them (wrong call; must be none).
@@ -238,6 +241,48 @@ def quote_counts(records: Iterable[Mapping[str, Any]], only_calls: set[str] | No
             out.calls += 1
             out.checked += int(checks.get("quotes_checked", 0) or 0)
             out.passed += int(checks.get("quotes_passed", 0) or 0)
+    return out
+
+
+# ------------------------------------------------------------------ skill gaps the model assessed
+AI_ASSESSED = "ai_assessed"
+_ASSESSED_DROPS = ("gap_ai_dropped_medium", "gap_ai_dropped_not_one_line", "gap_ai_dropped_advisor_line")
+
+
+@dataclass
+class AssessedGaps:
+    calls: int = 0
+    kept: int = 0  # ai_assessed gap items written
+    lead_side: int = 0  # gap items on the lead's side: said by the lead (stated) or ai_assessed
+    calls_with_one: int = 0
+    dropped: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def share(self) -> float | None:
+        """The share of the lead-side gaps that the model assessed rather than the lead said."""
+        return rate(self.kept, self.lead_side)
+
+
+def assessed_gaps(records: Iterable[Mapping[str, Any]]) -> AssessedGaps:
+    """Skill gaps the model assessed, over the analysed calls of an arm. The stored read never had
+    this source, so nothing here is set against it."""
+    out = AssessedGaps(dropped=dict.fromkeys(_ASSESSED_DROPS, 0))
+    for r in records:
+        for call in ready_calls(r):
+            out.calls += 1
+            gaps = [it for it in call.get("items", []) if it.get("kind") == "gap"]
+            mine = [it for it in gaps if it.get("source") == AI_ASSESSED]
+            out.kept += len(mine)
+            out.lead_side += len(mine) + sum(
+                1
+                for it in gaps
+                if it.get("source") == "stated"
+                and (it.get("detail") or {}).get("gap_source", "self_stated") == "self_stated"
+            )
+            out.calls_with_one += bool(mine)
+            checks = call.get("checks") or {}
+            for key in _ASSESSED_DROPS:
+                out.dropped[key] += int(checks.get(key, 0) or 0)
     return out
 
 

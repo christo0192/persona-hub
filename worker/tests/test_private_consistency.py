@@ -12,7 +12,16 @@ import pytest
 
 from hub_worker.config import DEFAULT_PRIVATE_DIR
 from hub_worker.extraction.prompt import PromptBuilder
-from hub_worker.extraction.schema import CALL_OUTPUT, LEAD_STORY, PRICE, QUANTITY, STORY_FIELD
+from hub_worker.extraction.schema import (
+    CALL_OUTPUT,
+    CONFIDENCES,
+    GAP_ITEM,
+    GAP_SOURCES,
+    LEAD_STORY,
+    PRICE,
+    QUANTITY,
+    STORY_FIELD,
+)
 from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
 from hub_worker.masking import MaskWords
 from hub_worker.persona import PersonaRules
@@ -55,6 +64,17 @@ def test_rule_categories_exist_in_the_taxonomy(private_dir: Path) -> None:
     for rule in rules.pain_by_motivation.values():
         assert set(rule.by_motivation) <= mots
     assert rules.form_laid_off_category in pains
+
+
+@pytest.mark.parametrize("private_dir", DIRS)
+def test_prompt_names_every_skill_gap_source_and_confidence(private_dir: Path) -> None:
+    """Prompt v6.1: the template must explain every value the schema accepts for a skill gap, so the
+    schema and the prompt cannot drift apart (the example mirrors the real wording)."""
+    text = PrivateDir(private_dir).text(PROMPT_V6)
+    values = [*GAP_SOURCES, *CONFIDENCES, "confidence"]
+    assert [v for v in values if f'"{v}"' not in text] == []
+    assert GAP_ITEM["properties"]["source"]["enum"] == list(GAP_SOURCES)
+    assert GAP_ITEM["properties"]["confidence"]["enum"] == list(CONFIDENCES)
 
 
 def test_real_prompt_names_every_output_field() -> None:

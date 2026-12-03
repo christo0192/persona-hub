@@ -9,7 +9,7 @@ already exists is never overwritten (it may hold a person's verdicts).
 |---|---|---|
 | promises.csv | promises found | is_promise; due_date_right (n/a when no date was stated) |
 | promise_updates.csv | updates of earlier promises | right_promise_and_status |
-| speakers.csv | quoted lines given as the lead's | said_by_lead |
+| speakers.csv | quoted lines given as the lead's (stated items, AI-assessed gaps) | said_by_lead |
 | confirmed_summaries.csv | lead-confirmed advisor summaries | genuinely_confirmed |
 | stories.csv | stories of leads with 3+ analysed calls | no_unsupported_statement; what_changed_right |
 
@@ -33,6 +33,11 @@ from hub_worker.quality.sample import rank
 from hub_worker.quality.settings import SheetSizes
 
 EVIDENCE_CHARS = 600  # masked text kept on each side of a quote
+# item sources whose quote is given as the lead's line (speakers.csv): the lead's own words, and
+# skill gaps the model assessed from one line of the lead's
+SPEAKER_SOURCES = ("stated", "ai_assessed")
+# stories.csv lists every item; a gap the model assessed is marked so it is not read as said
+ASSESSED_MARK = " (AI assessed)"
 YES = {"y", "yes", "1", "true"}
 NO = {"n", "no", "0", "false"}
 NOT_APPLICABLE = {"na", "n/a", "-"}
@@ -152,7 +157,9 @@ def speaker_rows(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     for r in records:
         for c in ready_calls(r):
             for it in c.get("items", []):
-                if it.get("source") != "stated" or (it.get("detail") or {}).get("speaker") != "lead":
+                # a gap the model assessed also rests on one line it gives as the lead's
+                speaker = (it.get("detail") or {}).get("speaker")
+                if it.get("source") not in SPEAKER_SOURCES or speaker != "lead":
                     continue
                 out.append(
                     {
@@ -161,6 +168,7 @@ def speaker_rows(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
                         "call_id": c["call_id"],
                         "call_no": c.get("call_no"),
                         "kind": it.get("kind"),
+                        "source": it.get("source"),
                         "category": it.get("category"),
                         "quote": it.get("quote"),
                         "minute": it.get("minute"),
@@ -194,6 +202,10 @@ def confirmed_rows(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]
     return out
 
 
+def _kind_label(item: Mapping[str, Any]) -> str:
+    return f"{item.get('kind')}{ASSESSED_MARK if item.get('source') == 'ai_assessed' else ''}"
+
+
 def story_rows(records: Iterable[Mapping[str, Any]], min_calls: int) -> list[dict[str, Any]]:
     out = []
     for r in records:
@@ -208,7 +220,7 @@ def story_rows(records: Iterable[Mapping[str, Any]], min_calls: int) -> list[dic
             for c in ready
         )
         items = "\n".join(
-            f"call {c.get('call_no')} {it.get('kind')} {it.get('category') or '-'}: {it.get('what')} "
+            f"call {c.get('call_no')} {_kind_label(it)} {it.get('category') or '-'}: {it.get('what')} "
             f'| "{it.get("quote")}"'
             for c in ready
             for it in c.get("items", [])

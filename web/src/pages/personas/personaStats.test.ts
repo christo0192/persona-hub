@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PersonaSummary } from "../../api/types";
-import { allLeadsSub, keyWords, ratePct, readStats } from "./personaStats";
+import { allLeadsSub, approvedLine, approvedLineAll, keyWords, ratePct, readStats } from "./personaStats";
 import { scopeWords, sortPersonas } from "./PersonasPage";
 
 describe("readStats", () => {
@@ -10,6 +10,8 @@ describe("readStats", () => {
       enrolled: 25,
       provisional: 31,
       newMethod: null,
+      loaded: null,
+      provisionalLoaded: null,
       rate: 0.0625,
       other: [["Quote pass rate", 0.9]],
     });
@@ -25,13 +27,58 @@ describe("readStats", () => {
 
   it("has no rate without leads", () => {
     expect(readStats({ leads: 0, enrolled: 0 }).rate).toBeNull();
-    expect(readStats(null)).toEqual({ leads: null, enrolled: null, provisional: null, newMethod: null, rate: null, other: [] });
+    expect(readStats(null)).toEqual({
+      leads: null,
+      enrolled: null,
+      provisional: null,
+      newMethod: null,
+      loaded: null,
+      provisionalLoaded: null,
+      rate: null,
+      other: [],
+    });
+  });
+
+  it("reads the importer's loaded counts as known figures, not as other numbers", () => {
+    const s = readStats({ leads: 1200, enrolled: 60, provisional: 40, loaded: 1150, provisional_loaded: 38, source: "earlier_run" });
+    expect([s.loaded, s.provisionalLoaded]).toEqual([1150, 38]);
+    expect(s.other).toEqual([]);
   });
 
   it("formats keys and rates", () => {
     expect(keyWords("median_minutes")).toBe("Median minutes");
     expect(ratePct(0.0625)).toBe("6.3%");
     expect(ratePct(null)).toBe("No rate");
+  });
+});
+
+describe("approvedLine", () => {
+  const base = { leads: 1200, loaded: 1200, provisional: 40, provisionalLoaded: 40 };
+
+  it("says nothing when every approved lead is in the lead list, or on a nightly row", () => {
+    expect(approvedLine("2026-11-30", base)).toBeNull();
+    expect(approvedLine("2026-11-30", { leads: 400, loaded: null, provisional: 30, provisionalLoaded: null })).toBeNull();
+  });
+
+  it("names the approved figure and how many are in the lead list when fewer are", () => {
+    expect(approvedLine("2026-11-30", { ...base, loaded: 1150 })).toBe(
+      "1,200 leads as approved on 30 Nov; 1,150 of them are in the current lead list.",
+    );
+    expect(approvedLine("2026-11-30", { ...base, loaded: 1150, provisionalLoaded: 39 })).toBe(
+      "1,200 leads as approved on 30 Nov; 1,150 of them are in the current lead list. Provisional: 40; 39 of them are in the current lead list.",
+    );
+    expect(approvedLine("2026-11-30", { ...base, provisionalLoaded: 1 })).toBe(
+      "Provisional leads as approved on 30 Nov: 40; 1 of them is in the current lead list.",
+    );
+  });
+
+  it("adds up the importer's rows for the personas list and ignores nightly rows", () => {
+    const row = (leads: number, loaded: number) => ({ as_of: "2026-11-30", stats: { leads, loaded, provisional: 0, provisional_loaded: 0 } });
+    expect(approvedLineAll([row(10, 9), row(5, 5), null, { as_of: "2026-12-01", stats: { leads: 7 } }])).toBe(
+      "15 leads as approved on 30 Nov; 14 of them are in the current lead list.",
+    );
+    expect(approvedLineAll([row(10, 10), null])).toBeNull();
+    expect(approvedLineAll([])).toBeNull();
   });
 });
 

@@ -1,15 +1,17 @@
 import { describe, expect, it } from "vitest";
-import type { LeadCall, LeadCard, LeadPromise, LeadStory } from "../../api/types";
+import type { GapItem, LeadCall, LeadCard, LeadItem, LeadPromise, LeadStory, SkillGaps } from "../../api/types";
 import {
   anchorCallWords,
   canMarkPromises,
   duration,
+  GAP_SOURCE,
   isOpenPromise,
   itemWhere,
   madeByWords,
   placementAnchor,
   promiseSource,
   promiseView,
+  skillGapsView,
   sortPromises,
   storyView,
 } from "./logic";
@@ -210,6 +212,105 @@ describe("placementAnchor", () => {
     expect(placementAnchor({ anchor: "  " })).toBeNull();
     expect(placementAnchor({ anchor: { kind: "pain", category: "", call_id: "C-SYN-1-2" } })).toBeNull();
     expect(placementAnchor({ anchor: ["PAIN_C02"] } as never)).toBeNull();
+  });
+});
+
+const gapItem = (item_id: string, source: GapItem["source"], category: string | null = "GAP_C01"): GapItem => ({
+  item_id,
+  source,
+  call_id: "C-SYN-1-2",
+  call_started_at: "2026-11-20T06:00:00+00:00",
+  minute: 4,
+  category,
+  what: `Synthetic gap ${item_id}`,
+  quote: `Synthetic quote ${item_id}`,
+  is_primary: false,
+});
+
+const leadItem = (item_id: string, source: LeadItem["source"], detail: LeadItem["detail"]): LeadItem => ({
+  item_id,
+  call_id: "C-SYN-1-2",
+  call_started_at: "2026-11-20T06:00:00+00:00",
+  kind: "gap",
+  category: "GAP_C01",
+  quote: `Synthetic quote ${item_id}`,
+  minute: 4,
+  is_primary: false,
+  method: "synthetic",
+  provisional: false,
+  what: null,
+  source,
+  detail,
+});
+
+describe("skillGapsView: the server's comparison in words", () => {
+  it("puts each agreement into a label, a tone and a sentence", () => {
+    const words = (agreement: SkillGaps["agreement"]) =>
+      skillGapsView({ agreement, lead_gaps: 1, advisor_gaps: 1, gaps: [] }, []).state;
+    expect(words("match")).toMatchObject({ label: "Matches", tone: "ok" });
+    expect(words("does_not_match")).toMatchObject({ label: "Does not match", tone: "warn" });
+    expect(words("does_not_match")?.line).toContain("Both are shown");
+    expect(words("ai_only")).toMatchObject({ label: "Advisor named none" });
+    expect(words("advisor_only")).toMatchObject({ label: "Advisor only" });
+    expect(words("none")).toMatchObject({ label: "None found" });
+  });
+
+  it("shows the advisor's gap first and the lead side's beside it on a match, in the server's order", () => {
+    const v = skillGapsView(
+      {
+        agreement: "match",
+        lead_gaps: 2,
+        advisor_gaps: 1,
+        gaps: [
+          { category: "GAP_C01", status: "match", item: gapItem("a1", "advisor_diagnosed"), lead_item: gapItem("g1", "ai_assessed") },
+          { category: null, status: "ai_only", item: gapItem("g2", "self_stated", null), lead_item: null },
+        ],
+      },
+      [],
+    );
+    expect(v.rows.map((r) => [r.status, r.category, r.sides.map((s) => GAP_SOURCE[s.source])])).toEqual([
+      ["Matches", "GAP_C01", ["Advisor named", "AI assessed"]],
+      ["Lead's side only", null, ["Lead said"]],
+    ]);
+  });
+
+  it("lists both sides on a mismatch", () => {
+    const v = skillGapsView(
+      {
+        agreement: "does_not_match",
+        lead_gaps: 1,
+        advisor_gaps: 1,
+        gaps: [
+          { category: "GAP_C01", status: "ai_only", item: gapItem("g1", "ai_assessed"), lead_item: null },
+          { category: "GAP_C02", status: "advisor_only", item: gapItem("a1", "advisor_diagnosed", "GAP_C02"), lead_item: null },
+        ],
+      },
+      [],
+    );
+    expect(v.state?.label).toBe("Does not match");
+    expect(v.rows.map((r) => [r.status, r.sides[0]?.source])).toEqual([
+      ["Lead's side only", "ai_assessed"],
+      ["Advisor only", "advisor_diagnosed"],
+    ]);
+  });
+
+  it("without a comparison from the server, lists the stored gaps by source and nothing else", () => {
+    const v = skillGapsView(undefined, [
+      leadItem("s1", "stated", { gap_source: "self_stated" }),
+      leadItem("s2", "stated", {}),
+      leadItem("x1", "ai_assessed", { gap_source: "ai_assessed", confidence: "high" }),
+      leadItem("a1", "advisor_turn", { gap_source: "advisor_diagnosed" }),
+      leadItem("a2", "stated", { gap_source: "advisor_diagnosed" }),
+      leadItem("n1", "advisor_turn", { gap_source: "self_stated" }),
+    ]);
+    expect(v.state).toBeNull();
+    expect(v.rows.map((r) => [r.sides[0]?.item_id, r.sides[0]?.source, r.status])).toEqual([
+      ["s1", "self_stated", null],
+      ["s2", "self_stated", null],
+      ["x1", "ai_assessed", null],
+      ["a1", "advisor_diagnosed", null],
+      ["a2", "advisor_diagnosed", null],
+    ]);
   });
 });
 

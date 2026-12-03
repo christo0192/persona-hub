@@ -25,7 +25,7 @@ import { leadsHref } from "../../lib/leadsLink";
 import { useCurrentUser } from "../../shell/MeContext";
 import { leadHref } from "../leads/cells";
 import { leadColumns } from "../leads/LeadsList";
-import { allLeadsSub, ratePct, readStats } from "./personaStats";
+import { allLeadsSub, approvedLine, ratePct, readStats } from "./personaStats";
 import { scopeWords } from "./PersonasPage";
 import "../../styles/lists.css";
 
@@ -126,6 +126,8 @@ function PersonaBody({ me, data }: { me: Me; data: PersonaPageData }) {
   const tab = TABS.some((t) => t.id === params.get("tab")) ? (params.get("tab") as string) : "overview";
   const words = scopeWords(me.role);
   const s = readStats(data.stats?.stats);
+  // the importer's row for the as-of day: say so when fewer of its leads are in the lead list
+  const approved = data.stats ? approvedLine(data.stats.as_of, s) : null;
 
   return (
     <div data-testid="persona-page">
@@ -182,6 +184,11 @@ function PersonaBody({ me, data }: { me: Me; data: PersonaPageData }) {
           <Spot data={data} />
         </TabPanel>
         <TabPanel id="leads" selected={tab}>
+          {approved ? (
+            <p className="sm muted mb8" data-testid="approved-note">
+              {approved}
+            </p>
+          ) : null}
           <PersonaLeads me={me} pid={p.pid} />
         </TabPanel>
       </section>

@@ -244,6 +244,38 @@ def test_approach_stat_gate_passes_with_enough_evidence(su, wconn, personas):
     assert float(got["APP_A"][3]) < 0.5 < float(got["APP_A"][4])
 
 
+def test_gaps_the_model_assessed_change_neither_statistic(su, wconn, personas):
+    """Skill gaps stored as `ai_assessed` (migration 20261206001200) are the model's judgement: the
+    nightly persona_stat and approach_stat come out the same with or without them."""
+    raised = DAY - timedelta(days=90)
+    lead(su, "AG-1", code="P71", sale=raised + timedelta(days=5))
+    lead(su, "AG-2", code="PROV", suggested="P71")
+    call(su, "AG-1-c1", "AG-1", at(raised))
+    exchange(su, "AG-1-x1", "AG-1", "AG-1-c1", approach="APP_A", outcome="advanced")
+
+    def snapshot() -> tuple:
+        write_persona_stats(wconn, NEW, as_of=DAY)
+        write_approach_stats(wconn, as_of=DAY)
+        rows = su.execute(
+            "select approach_code, leads, enrolled, rate, gate_passed, example_exchange_ids"
+            " from app.approach_stat where pid = 'P71' and as_of = %s order by approach_code", [DAY]
+        ).fetchall()  # fmt: skip
+        return stat(su, "P71"), rows
+
+    before = snapshot()
+    assert before[0]["leads"] == 1 and before[0]["provisional"] == 1 and len(before[1]) == 1
+    detail = Jsonb({"gap_source": "ai_assessed", "confidence": "high"})
+    for n, lead_id in enumerate(("AG-1", "AG-2", "AG-1")):
+        su.execute(
+            "insert into private.lead_item (item_id, lead_id, call_id, call_started_at, kind, category,"
+            " quote, method, source, detail)"
+            " values (%s, %s, 'AG-1-c1', %s, 'gap', 'GAP_E01', 'Invented line of the lead', %s,"
+            " 'ai_assessed', %s)",
+            [f"AG-g{n}", lead_id, at(raised), NEW, detail],
+        )
+    assert snapshot() == before
+
+
 # ------------------------------------------------------------------ the access check
 @pytest.fixture
 def access_world(su):

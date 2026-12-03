@@ -700,6 +700,57 @@ def test_an_old_lead_named_by_a_transcript_is_pulled_in_and_its_transcript_queue
     assert lead(su, "400001")["missing_runs"] == 0
 
 
+def test_leads_an_operator_names_are_looked_up_once_then_kept_like_any_lead_outside_the_working_set(
+    wconn, su, status_map
+):
+    """`pull_ids` (analysis_import pull-leads): India leads outside the working set, named for one
+    run, are looked up in the same direct lookup as a transcript's lead, stored with their calls,
+    and from then on never marked missing or removed while the source still lists their id."""
+    old = LeadRow("400002", cycle_created_at=NOW - 300 * DAY, owner_name="Advisor One", lead_status="chasing")
+    old_calls = [CallRow("00T000000000411", "400002", NOW - 200 * DAY, 900_000, True, True)]
+    ids = {r.lead_id for r in leads()} | {"400002"}
+    source = make_source(india_ids=ids, archive_rows=[old], call_rows=[*calls(), *old_calls])
+    run_facts_sync(wconn, source, status_map, now=NOW - DAY)
+    assert su.execute("select count(*) from private.lead where lead_id = '400002'").fetchone()[0] == 0
+
+    source.lookups.clear()
+    # 400002: to pull; 100001: in the working set (loaded by the full read); 999998: not an India id
+    report = run_facts_sync(wconn, source, status_map, now=NOW, pull_ids=["400002", "100001", "999998"])
+    assert source.lookups == [("400002",)]  # one lookup, only the id the rules allow
+    assert (report.counts["leads_pull_asked"], report.counts["leads_pull_looked_up"]) == (3, 1)
+    assert report.counts["leads_pull_found"] == 1 and report.counts["leads_pulled"] == 1
+    assert lead(su, "400002")["owner_person_id"] == pid(su, "advisor.one@example.test")
+    assert su.execute("select count(*) from private.call where lead_id = '400002'").fetchone()[0] == 1
+    assert su.execute("select count(*) from private.lead where lead_id = '999998'").fetchone()[0] == 0
+    assert (
+        dict(su.execute("select lead_id, in_working_set from private.india_lead_id").fetchall())["400002"]
+        is False
+    )
+    rows = su.execute("select rows from private.sync_run where run_id = %s", [report.run_id]).fetchone()[0]
+    assert rows["leads_pull_found"] == 1
+
+    # the hourly runs after it, without the list: outside the working set, never missing or removed
+    for n in range(1, FactsSettings().missing_runs_to_remove + 2):
+        source.lookups.clear()
+        later = run_facts_sync(wconn, source, status_map, now=NOW + n * HOUR)
+        assert source.lookups == [] and "leads_pull_asked" not in later.counts
+        row = lead(su, "400002")
+        assert (row["missing_since"], row["missing_runs"], row["removed_at"]) == (None, 0, None)
+
+
+def test_an_empty_pull_list_is_the_ordinary_run(wconn, su, status_map):
+    """The seam changes nothing when it is not used: the same rows and the same counts."""
+    run_facts_sync(wconn, make_source(), status_map, now=NOW)
+    tables = facts_tables(su)
+    source = make_source()
+    second = run_facts_sync(wconn, source, status_map, now=NOW + HOUR, pull_ids=())
+    assert facts_tables(su) == tables  # nothing written the second time, as always
+    assert source.lookups == []
+    third = run_facts_sync(wconn, make_source(), status_map, now=NOW + HOUR)
+    assert dict(second.counts) == dict(third.counts)
+    assert not any(k.startswith("leads_pull_") for k in second.counts)
+
+
 def test_a_transcript_of_a_dial_that_was_not_kept_waits_counted_then_closes(wconn, su, status_map):
     """A transcript can arrive for a call the facts sync did not keep (here the 20-second dial
     00T000000000002). It is recorded, waits as call_not_loaded, is counted on every pass, never
