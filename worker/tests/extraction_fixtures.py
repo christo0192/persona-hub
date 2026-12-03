@@ -45,6 +45,20 @@ def item(
     return {"what": what, "quote": quote, "minute": minute, "category": category, "is_primary": primary}
 
 
+def gap(
+    quote: str,
+    source: str,
+    confidence: str = "high",
+    *,
+    category: str = "GAP_E01",
+    minute: float = 1.0,
+    primary: bool = False,
+) -> dict[str, Any]:
+    """One skill-gap item as the model returns it (prompt v6.1)."""
+    base = item(f"gap: {quote[:20]}", quote, minute, category, primary)
+    return dict(base, source=source, confidence=confidence)
+
+
 def section_1() -> dict[str, Any]:
     """A fully valid answer section for CALL_1 under key C1."""
     return {
@@ -66,7 +80,9 @@ def section_1() -> dict[str, Any]:
         "target_outcomes": [],
         "skill_gaps": [
             dict(
-                item("weak at puzzles", "I am weak at puzzles honestly", 4.0, "GAP_E01"), source="self_stated"
+                item("weak at puzzles", "I am weak at puzzles honestly", 4.0, "GAP_E01"),
+                source="self_stated",
+                confidence="high",
             )
         ],
         "objections": [

@@ -32,6 +32,9 @@ Rules applied here (design 4.1, 4.5):
   working set); a lead missing from both gets `missing_since` and one more `missing_runs`; after
   `missing_runs_to_remove` runs, and only if a direct lookup by id also misses it, it gets
   `removed_at` (soft delete; nothing is hard-deleted, so its analysis survives);
+- an India lead outside the working set is looked up directly and stored when a pending
+  transcript names it, or when an operator names it for one run (`pull_ids`, used by
+  `analysis_import pull-leads`); from then on it is a lead outside the working set like any other;
 - leads under erasure suppression are never loaded;
 - people absent from HR, or marked inactive there, are set inactive (leavers);
 - a change of lead status or owner on a lead that already exists writes an `activity_event`.
@@ -481,11 +484,18 @@ def run_facts_sync(
     now: datetime | None = None,
     timeouts: Timeouts | None = None,
     allow_shrink: bool = False,
+    pull_ids: Iterable[str] = (),
 ) -> FactsReport:
     """One facts run. Returns the report of a successful run; on failure the run is logged as
     failed in `sync_run` and the exception is raised again (the caller decides on retries with
-    `hub_worker.db.is_transient`). `allow_shrink` lets an operator accept a smaller source once."""
+    `hub_worker.db.is_transient`). `allow_shrink` lets an operator accept a smaller source once.
+
+    `pull_ids`: lead ids an operator asks to have looked up directly in this run, exactly like the
+    ids a pending transcript names (`analysis_import pull-leads`): only those in this run's India
+    id list, outside the working set, not yet stored and not erased are looked up. Empty (the
+    ordinary run): nothing changes, not even the counts."""
     settings = settings or FactsSettings()
+    asked = {(i or "").strip() for i in pull_ids} - {""}
     write_timeouts = timeouts or Timeouts(
         statement_ms=300_000, lock_ms=30_000, idle_in_transaction_ms=600_000
     )
@@ -532,7 +542,8 @@ def run_facts_sync(
             )
 
         # Leads outside the working set that need a direct lookup: India leads named by a pending
-        # transcript, and leads about to be removed (the lookup must confirm they are gone).
+        # transcript (or asked for by an operator, `pull_ids`), and leads about to be removed (the
+        # lookup must confirm they are gone).
         working = {r.lead_id for r in leads if _LEAD_ID_RE.fullmatch(r.lead_id)}
         with transaction(conn, DEFAULT_TIMEOUTS):
             existing_rows = conn.execute(
@@ -540,7 +551,7 @@ def run_facts_sync(
             ).fetchall()
             pending = {r[0] for r in conn.execute(_PENDING_LEAD_IDS).fetchall()}
         existing_ids = {r[0] for r in existing_rows}
-        to_pull = sorted((pending & india_ids) - working - existing_ids - suppressed)
+        to_pull = sorted(((pending | asked) & india_ids) - working - existing_ids - suppressed)
         to_confirm = sorted(
             lead_id
             for lead_id, runs, removed in existing_rows
@@ -596,6 +607,10 @@ def run_facts_sync(
                 report,
             )
             report.counts["leads_pulled"] = len(pulled_ids - working)
+            if asked:
+                report.counts["leads_pull_asked"] = len(asked)
+                report.counts["leads_pull_looked_up"] = len(asked.intersection(to_pull))
+                report.counts["leads_pull_found"] = len(asked.intersection(to_pull) & pulled_ids)
             _write_india_ids(conn, india_ids, working, now, settings, report)
             _write_calls(
                 conn,

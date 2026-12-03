@@ -236,9 +236,13 @@ The lead page. Logged (`open_lead`), `open` limit. Returns:
   written before this shape may hold the category code as plain text; read both.
 - `items` (up to 500, oldest call first): `item_id, call_id, call_started_at, kind (pain |
   motivation | gap | outcome | objection | question), category, quote, minute, is_primary,
-  method, provisional, what, source (stated | confirmed_summary | advisor_turn), detail`.
-  `detail` holds small facts by kind, for example `{"answered": false}` on a question or
-  `{"speaker": "lead"}`; unknown keys may appear and should be ignored.
+  method, provisional, what, source (stated | confirmed_summary | advisor_turn | ai_assessed),
+  detail`. `detail` holds small facts by kind, for example `{"answered": false}` on a question or
+  `{"speaker": "lead"}`; a skill gap carries `gap_source` (self_stated | advisor_diagnosed |
+  ai_assessed) and, when the AI assessed it, `confidence` ("high"); unknown keys may appear and
+  should be ignored. `ai_assessed` (skill gaps only) is the AI's judgement from one line of the
+  lead's, never what the lead said: it is never counted as stated. Show gaps from `skill_gaps`.
+- `skill_gaps` (skill gaps, below): `{agreement, lead_gaps, advisor_gaps, gaps}`
 - `exchanges` (up to 200, oldest call first; the "Objections so far" table):
   `exchange_id, call_id, call_no, call_started_at, persona_code, objection_theme, lead_quote,
   advisor_reply_summary, advisor_turn, outcome (advanced | pushback | neutral | unanswered),
@@ -302,6 +306,39 @@ neither, the per-call one-line timeline from `call_summaries`. `situation` is a 
 The story is display only: it is not searched (`search_leads` and the `search_tsv` column
 leave it out), not counted, and never feeds personas, to-do states or statistics.
 
+#### Skill gaps (`skill_gaps`)
+
+Owner decision of 3 December 2026 (migration `20261206001200_gap_assessed`, prompt v6.1). A skill
+gap has one of three sources: the lead said it (`self_stated`, quoting the lead), the AI assessed
+it from the lead's own words in the call (`ai_assessed`, quoting the lead's line; kept only at
+high confidence), or the advisor named it and the lead did not dispute it (`advisor_diagnosed`,
+quoting the advisor). The database compares the two sides for every reader
+(`private.gap_agreement`): the lead side is what the lead said plus what the AI assessed, the
+advisor side is what the advisor named. Two gaps match when they carry the same category code; a
+gap without a code never matches. When a side has several gaps in one category, the newest call
+wins (then, on one call, what the lead said over what the AI assessed, the primary, the earliest
+minute, the item id). The earlier imported analysis is read the same way (it has no
+`ai_assessed` gaps). A self-stated gap whose quote lies in an advisor's turn is on neither side.
+
+- `agreement`: `match` (at least one category on both sides), `does_not_match` (both sides have
+  gaps, none in common), `ai_only` (the lead side only; the advisor named none), `advisor_only`,
+  or `none`.
+- `lead_gaps`, `advisor_gaps`: how many gap items each side has (all of them, not one per
+  category).
+- `gaps`: one entry per category, and one per uncoded gap: `{category, status (match | ai_only |
+  advisor_only), item, lead_item}`. On a match `item` is the advisor's gap and `lead_item` the
+  lead side's beside it; otherwise `item` is that side's gap and `lead_item` is null. Each gap:
+  `{item_id, source, call_id, call_started_at, minute, category, what, quote, is_primary}`.
+  Order: matches, then lead side only, then advisor only; by category (uncoded last), newest call
+  first.
+
+On screen: the "Skill gaps" section of the overview labels every gap "Lead said", "AI assessed"
+or "Advisor named" with its quote and call, and states the agreement in words beside its dot
+("Matches", "Does not match", "Advisor named none", "Advisor only"). An AI-assessed gap says that
+the lead did not say it outright. On a mismatch both sides are listed. Gaps are not shown under
+"What they said". No list, filter or statistic counts skill gaps today (leadership lists and
+filters use objections only), so nothing else changes.
+
 ### `lead_activity(p_lead_id text, p_cursor text default null)`
 
 The Activity tab after the first page. Logged, `open` limit. `{rows, next_cursor}`, 50 a page,
@@ -338,15 +375,24 @@ The lead's owner or the owner's manager marks an open promise `sent` or `not_nee
 The personas page. Not logged.
 `{today, personas: [{pid, name, one_liner, portrait, tier, stats: {as_of, stats} | null,
 in_scope: {placed, provisional}}], groups: [{code, leads}]}`. `stats` is the latest
-`app.persona_stat` row (a free-form object from the nightly job); `in_scope` counts the caller's
-leads placed on the persona and provisional leads suggested for it.
+`app.persona_stat` row (a free-form object from the nightly job, or for the earlier analysis's
+as-of day from its importer); `in_scope` counts the caller's leads placed on the persona and
+provisional leads suggested for it.
 
 The nightly job's `stats` object: `{leads, enrolled, provisional, source: "nightly",
 by_method: {<method>: {leads, enrolled, provisional}}, new_method, new_method_leads}`, counted
 over every lead (not the caller's scope), removed and erased leads left out; `enrolled` is
 enrolled and not a prior customer; `new_method_leads` is how many of `leads` the per-call method
-placed (design 7.11). A row written by the earlier analysis's importer has `leads, enrolled,
-provisional, source, method` only. Read the figures by name and ignore keys you do not know.
+placed (design 7.11).
+
+A row written by the earlier analysis's importer (`source: "earlier_run"`) has `leads, enrolled,
+provisional, loaded, provisional_loaded, source, method`. `leads`, `enrolled` and `provisional`
+are the owner-approved figures of that analysis, exactly as approved: they are counted from its
+input, not from the leads that could be loaded, so they are not the number of rows in any list.
+`loaded` and `provisional_loaded` are how many of those leads (and of the provisional leads) are
+in the lead list now (stored, not removed, not erased). When `loaded < leads`, say so plainly
+("1,200 leads as approved on 30 Nov; 1,150 of them are in the current lead list."); say nothing
+when they are equal. Read the figures by name and ignore keys you do not know.
 
 ### `persona_page(p_pid text)`
 

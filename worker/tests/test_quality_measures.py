@@ -153,6 +153,54 @@ def test_no_objections_anywhere_is_not_measured():
     assert m.Measure("x", "x", 0, o.recall, 0.85, m.AT_LEAST).result == "not measured"
 
 
+# ------------------------------------------------------------------ skill gaps the model assessed
+def gap_item(call_id, category, source, gap_source, *, item_id):
+    it = item(call_id, "gap", category, item_id=item_id, source=source)
+    it["detail"] = {"gap_source": gap_source}
+    return it
+
+
+def assessed_records():
+    c1 = call(
+        "c1",
+        items=[
+            gap_item("c1", "GAP_E01", "ai_assessed", "ai_assessed", item_id="g1"),
+            gap_item("c1", "GAP_E02", "stated", "self_stated", item_id="g2"),
+            gap_item("c1", "GAP_E03", "advisor_turn", "advisor_diagnosed", item_id="g3"),
+            item("c1", "objection", "OBJ_E01", outcome="neutral"),
+        ],
+    )
+    c1["checks"].update(gap_ai_kept=1, gap_ai_dropped_medium=2, gap_ai_dropped_advisor_line=1)
+    c2 = call("c2", items=[gap_item("c2", None, "ai_assessed", "ai_assessed", item_id="g4")])
+    unread = gap_item("c3", "GAP_E01", "ai_assessed", "ai_assessed", item_id="g5")
+    c3 = call("c3", outcome="failed", items=[unread])
+    return [lead("L1", "P91", [c1, c2, c3])]
+
+
+def test_assessed_gaps_are_counted_on_their_own():
+    g = m.assessed_gaps(assessed_records())
+    assert (g.calls, g.kept, g.lead_side, g.calls_with_one) == (2, 2, 3, 2)
+    assert g.share == pytest.approx(2 / 3)
+    assert g.dropped == {
+        "gap_ai_dropped_medium": 2,
+        "gap_ai_dropped_not_one_line": 0,
+        "gap_ai_dropped_advisor_line": 1,
+    }
+    assert m.assessed_gaps([]).share is None
+
+
+def test_assessed_gaps_are_never_disagreements_with_the_stored_read():
+    baseline = {"L1": {"items": [base_item("c1", "objection", "OBJ_E01", outcome="neutral")]}}
+    records = assessed_records()
+    without = [
+        lead("L1", "P91", [dict(c, items=[i for i in c["items"] if i["kind"] != "gap"]) for c in r["calls"]])
+        for r in records
+    ]
+    for o in (m.objection_counts(records, baseline), m.objection_counts(without, baseline)):
+        assert (o.stored, o.found, o.matched, o.recall, o.precision) == (1, 1, 1, 1.0, 1.0)
+    assert m.persona_pairs(records, {"L1": "P91"}) == m.persona_pairs(without, {"L1": "P91"})
+
+
 # ------------------------------------------------------------------ quotes and batches
 def test_quote_pass_counts_only_analysed_calls():
     records = [
@@ -284,6 +332,9 @@ def test_report_computes_every_code_measure_with_marks_and_consequences(tmp_path
     assert x["batch_quote_pass"]["value"] == pytest.approx(-0.1) and x["batch_quote_pass"]["result"] == "fail"
     assert x["batch_objection_recall"]["value"] == 0.0 and x["batch_objection_recall"]["result"] == "pass"
     assert x["batch_wrong_call"]["value"] == 0.0 and x["batch_wrong_call"]["result"] == "pass"
+    # its own line, reported only: the stored read never had skill gaps the model assessed
+    assert x["ai_assessed_gaps_a"]["result"] == "reported" and x["ai_assessed_gaps_a"]["n"] == 0
+    assert x["ai_assessed_gaps_a"]["mark"] is None and x["ai_assessed_gaps_a"]["if_fails"] == ""
     assert report["coverage"]["A"]["leads_with_results"] == 3
     md = folder.report_md.read_text(encoding="utf-8")
     assert "Arm A persona same as stored" in md and "FAILED: " in md and "- L2: P92 -> P93" in md

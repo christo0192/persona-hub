@@ -1,8 +1,9 @@
 /**
  * The Overview tab. Top: the lead story (design 7.6), or the earlier `situation` paragraph, or
  * the per-call one-line timeline. Below: the quoted items by kind with the call they came
- * from, the objection exchanges ("Objections so far"), pay quotes when the card has them, and
- * the lead's latest calls with their analysis state.
+ * from, the skill gaps (the lead's side set against the advisor's), the objection exchanges
+ * ("Objections so far"), pay quotes when the card has them, and the lead's latest calls with
+ * their analysis state.
  */
 import { useTaxonomyLabels } from "../../api/queries";
 import type { CardQuote, LeadItem, OpenLead } from "../../api/types";
@@ -10,7 +11,19 @@ import { Icon } from "../../components/Icon";
 import { StatusDot } from "../../components/StatusDot";
 import { StoryBlock } from "../../components/StoryBlock";
 import { fmt, pl, shortDay, shortDayOf, timeIst } from "../../lib/format";
-import { ANALYSIS_STATE, CALL_LIST_LIMIT, callsNote, duration, ITEM_KINDS, itemWhere, OUTCOME, storyView } from "./logic";
+import {
+  AI_ASSESSED_NOTE,
+  ANALYSIS_STATE,
+  CALL_LIST_LIMIT,
+  callsNote,
+  duration,
+  GAP_SOURCE,
+  ITEM_KINDS,
+  itemWhere,
+  OUTCOME,
+  skillGapsView,
+  storyView,
+} from "./logic";
 
 export function LeadOverview({ data }: { data: OpenLead }) {
   const { labels } = useTaxonomyLabels();
@@ -19,6 +32,8 @@ export function LeadOverview({ data }: { data: OpenLead }) {
   const card = data.insight?.card ?? null;
   const since = data.insight?.calls_since_analysis ?? 0;
   const pay = Array.isArray(card?.pay_quotes) ? card.pay_quotes.filter((q): q is CardQuote => !!q && typeof q.quote === "string") : [];
+  // skill gaps have their own section, where the AI's assessments stay apart from what was said
+  const said = data.items.filter((i) => i.kind !== "gap");
 
   return (
     <div className="lov" data-testid="lead-overview">
@@ -36,10 +51,10 @@ export function LeadOverview({ data }: { data: OpenLead }) {
 
       <div className="sect" data-testid="lead-items">
         <h3>What they said</h3>
-        {data.items.length ? (
+        {said.length ? (
           <div className="lq-grid">
             {ITEM_KINDS.map((k) => {
-              const rows = data.items.filter((i) => i.kind === k.kind);
+              const rows = said.filter((i) => i.kind === k.kind);
               return (
                 <div key={k.kind} className="lq-k" data-testid={`items-${k.kind}`}>
                   <h4>{k.title}</h4>
@@ -60,6 +75,8 @@ export function LeadOverview({ data }: { data: OpenLead }) {
           <p className="muted">{data.insight ? "No quoted items yet" : "No call has been analysed yet"}</p>
         )}
       </div>
+
+      <SkillGapsSection data={data} label={label} callNo={callNo} />
 
       <div className="sect" data-testid="lead-exchanges">
         <h3>Objections so far</h3>
@@ -229,6 +246,58 @@ function StoryTop({ data }: { data: OpenLead }) {
 /** "12 Aug 2026" */
 function longDate(iso: string): string {
   return `${shortDay(iso)} ${iso.slice(0, 4)}`;
+}
+
+/**
+ * Skill gaps: the lead's side (what the lead said, and what the AI assessed from the lead's words)
+ * set against what the advisor named. The agreement comes from the server; every gap carries its
+ * label, its quote and its call, and the state is in words beside its dot.
+ */
+function SkillGapsSection({
+  data,
+  label,
+  callNo,
+}: {
+  data: OpenLead;
+  label: (code: string | null | undefined) => string;
+  callNo: Map<string, number | null>;
+}) {
+  const v = skillGapsView(data.skill_gaps, data.items);
+  return (
+    <section className="sect" aria-labelledby="gaps-h" data-testid="lead-gaps">
+      <h3 id="gaps-h">Skill gaps</h3>
+      {v.state && v.rows.length ? (
+        <div className="gp-state" data-testid="gaps-state">
+          <StatusDot label={v.state.label} tone={v.state.tone} />
+          <p className="sm">{v.state.line}</p>
+        </div>
+      ) : null}
+      {v.rows.length ? (
+        <ul className="lq gp" data-testid="gaps-list">
+          {v.rows.map((r) => (
+            <li key={r.key} data-testid="gap">
+              <div className="gp-h">
+                <span className="lq-c">{label(r.category)}</span>
+                {r.status ? <span className="cs" data-testid="gap-status">{r.status}</span> : null}
+              </div>
+              {r.sides.map((g) => (
+                <div key={g.item_id} className="gp-s" data-testid="gap-side">
+                  <span className="gp-t">{GAP_SOURCE[g.source]}</span>
+                  {g.quote ? <span className="lq-q">&ldquo;{g.quote}&rdquo;</span> : g.what ? <span className="lq-q">{g.what}</span> : null}
+                  <span className="cs">{itemWhere(g, callNo)}</span>
+                  {g.source === "ai_assessed" ? <span className="cs">{AI_ASSESSED_NOTE}</span> : null}
+                </div>
+              ))}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="muted" data-testid="gaps-empty">
+          {data.insight ? "No skill gap found on the calls yet" : "No call has been analysed yet"}
+        </p>
+      )}
+    </section>
+  );
 }
 
 function ItemRow({ item, label, where }: { item: LeadItem; label: string; where: string }) {

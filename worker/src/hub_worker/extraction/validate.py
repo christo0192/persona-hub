@@ -10,6 +10,12 @@ Two levels:
      counted, so a quote attributed to the wrong call in a batch is caught;
    - a category code that is not in the approved taxonomy for its list becomes "none" (counted);
    - at most one primary per list: later flags are cleared (counted);
+   - a skill gap the model assessed (`ai_assessed`, schema "Skill gaps") is kept only at high
+     confidence and only when its verbatim quote sits on one line that is not the advisor's
+     (one line of the lead's; generic labels are accepted as for `self_stated`). Otherwise it
+     is dropped and counted by reason: `gap_ai_dropped_medium`, `gap_ai_dropped_not_one_line`,
+     `gap_ai_dropped_advisor_line`; kept ones are counted as `gap_ai_kept`. `self_stated` and
+     `advisor_diagnosed` gaps are checked as before and their `confidence` is ignored;
    - a lead-confirmed summary needs both quotes verbatim and the lead's turn directly after the
      advisor's, else it is dropped;
    - the advisor's reply to an objection is cut from the transcript by code from the minutes the
@@ -41,7 +47,15 @@ from typing import Any
 
 from hub_worker.extraction.dates import resolve_due
 from hub_worker.extraction.prompt import CallInput, Prompt
-from hub_worker.extraction.schema import CALL_OUTPUT, CODED_LISTS, KIND_OF, LEAD_STORY, STORY_FIELD
+from hub_worker.extraction.schema import (
+    AI_ASSESSED,
+    CALL_OUTPUT,
+    CODED_LISTS,
+    KEEP_AI_ASSESSED_AT,
+    KIND_OF,
+    LEAD_STORY,
+    STORY_FIELD,
+)
 from hub_worker.extraction.schema_check import validate as schema_validate
 from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
 from hub_worker.extraction.transcript import Transcript, norm
@@ -112,7 +126,8 @@ class ExtractedItem:
     category: str | None  # None for questions and for "none"
     is_primary: bool
     speaker: str | None  # lead | advisor | generic | unknown, or None when not on one line
-    source: str | None = None  # skill gaps
+    source: str | None = None  # skill gaps: self_stated | advisor_diagnosed | ai_assessed
+    confidence: str | None = None  # skill gaps: high | medium (kept ai_assessed gaps are high)
     # the quote lies only in advisor turns: not the lead's words, so never scored for a persona
     in_advisor_turn: bool = False
     outcome: str | None = None  # objections
@@ -189,6 +204,7 @@ class CallAnalysis:
         return None if not checked else self.checks.get("quotes_passed", 0) / checked
 
     def persona_items(self, lead_id: str, started_at: datetime) -> list[Item]:
+        # a gap the model assessed is its judgement, not the lead's words: it never feeds the rule
         out = [
             Item(
                 lead_id,
@@ -200,6 +216,7 @@ class CallAnalysis:
                 "advisor_turn" if x.in_advisor_turn else "stated",
             )
             for x in self.items
+            if x.source != AI_ASSESSED
         ]
         out += [
             Item(lead_id, self.call_id, started_at, c.kind, c.category, False, "confirmed_summary")
@@ -258,6 +275,22 @@ def _category(value: str, dimension: str, taxonomy: Taxonomy, chk: _Checker) -> 
     return None
 
 
+def _assessed_gap_kept(x: dict[str, Any], chk: _Checker) -> bool:
+    """An `ai_assessed` gap whose quote passed: kept only at high confidence and only when the quote
+    is one line that is not the advisor's (the lead's own words). Each drop is counted by reason."""
+    if x["confidence"] != KEEP_AI_ASSESSED_AT:
+        chk.counts["gap_ai_dropped_medium"] += 1
+        return False
+    if not chk.t.find(x["quote"]):
+        chk.counts["gap_ai_dropped_not_one_line"] += 1
+        return False
+    if chk.t.only_in_advisor_turns(x["quote"]):
+        chk.counts["gap_ai_dropped_advisor_line"] += 1
+        return False
+    chk.counts["gap_ai_kept"] += 1
+    return True
+
+
 def _items(section: dict[str, Any], taxonomy: Taxonomy, chk: _Checker) -> list[ExtractedItem]:
     out: list[ExtractedItem] = []
     for list_name, kind in KIND_OF.items():
@@ -266,6 +299,9 @@ def _items(section: dict[str, Any], taxonomy: Taxonomy, chk: _Checker) -> list[E
         for x in section[list_name]:
             if not chk.quote_ok(x["quote"]):
                 chk.counts[f"dropped_quote_{list_name}"] += 1
+                continue
+            assessed = list_name == "skill_gaps" and x["source"] == AI_ASSESSED
+            if assessed and not _assessed_gap_kept(x, chk):
                 continue
             minute = chk.minute(x["quote"], x["minute"])
             category = (
@@ -294,6 +330,8 @@ def _items(section: dict[str, Any], taxonomy: Taxonomy, chk: _Checker) -> list[E
                     speaker=chk.t.speaker_of(x["quote"]),
                     in_advisor_turn=chk.t.only_in_advisor_turns(x["quote"]),
                     source=x.get("source"),
+                    # kept only where it decided something: the other sources ignore it
+                    confidence=x["confidence"] if assessed else None,
                     outcome=x.get("outcome"),
                     advisor_turn=advisor_turn,
                     advisor_turn_check=check,

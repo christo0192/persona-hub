@@ -19,13 +19,19 @@ counted in `WriteReport.calls_not_stored`; it never fails a batch and never chan
 reconciliation, which counts persona placements, not calls. Running
 it again writes nothing; a batch that fails rolls back alone, so a rerun resumes where it stopped.
 
+`persona_stat` for the as-of day carries the APPROVED figures: it is computed from the input
+placements, which the importer reconciles with the approved totals before writing anything, not
+from the rows that could be loaded (a skipped lead must not lower a figure the owner approved).
+Beside them, `loaded` and `provisional_loaded` count how many of those leads are in the lead
+list now, so the app can say what is missing.
+
 Statements are constants; values are parameters only.
 """
 
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -35,6 +41,7 @@ from psycopg.types.json import Jsonb
 from hub_worker.analysis_import.config import Stamp
 from hub_worker.analysis_import.mapping import SOURCE, LeadRows, Placed
 from hub_worker.db.connection import transaction
+from hub_worker.persona import PROV
 
 _LEADS = "select lead_id, removed_at is not null from worker.lead where lead_id = any(%s)"
 _ERASED = "select lead_id from worker.erasure_suppression where lead_id = any(%s)"
@@ -129,7 +136,7 @@ on conflict (lead_id) do update
         excluded.source_calls, excluded.analysed_through, excluded.analysed_at)
 """
 
-# the import's own persona rows, for the re-count after writing and for persona_stat
+# the import's own persona rows, for the re-count after writing
 _LOADED = """
 select p.lead_id, p.persona_code, p.persona_suggested,
        coalesce((p.placement #>> '{earlier_run,enrolled}')::boolean, false)
@@ -137,6 +144,13 @@ select p.lead_id, p.persona_code, p.persona_suggested,
  where p.method = %s and p.placement ->> 'source' = %s
 """
 _PERSONAS = "select pid from worker.persona"
+# the input's leads that are in the lead list now: stored, not removed, not erased
+_IN_LEAD_LIST = """
+select l.lead_id from worker.lead l
+ where l.lead_id = any(%s) and l.removed_at is null
+   and not exists (select 1 from worker.erasure_suppression e where e.lead_id = l.lead_id)
+"""
+_STATS_OF_DAY = "select pid, stats from worker.persona_stat where as_of = %s"
 _UPSERT_STAT = """
 insert into worker.persona_stat as t (pid, as_of, stats) values (%s, %s, %s)
 on conflict (pid, as_of) do update set stats = excluded.stats where t.stats is distinct from excluded.stats
@@ -294,21 +308,63 @@ def personas_in_database(conn: psycopg.Connection) -> set[str]:
         return {r[0] for r in conn.execute(_PERSONAS).fetchall()}
 
 
-def write_persona_stats(conn: psycopg.Connection, stamp: Stamp) -> int:
-    """`app.persona_stat` for the as-of day, computed from the import's rows in the database: per
-    persona the leads placed on it, how many of them enrolled, and the provisional leads that suggest
-    it. Returns the rows written or changed."""
-    placed = loaded_placements(conn, stamp)
+def approved_stats(
+    placed: Mapping[str, Placed], pids: Iterable[str], in_list: set[str], method: str
+) -> dict[str, dict[str, Any]]:
+    """The `persona_stat` object per persona from the INPUT placements (lead id -> placement),
+    which the importer has reconciled with the approved totals before writing anything: `leads`,
+    `enrolled` and `provisional` are the approved figures, whatever could be loaded. `loaded` and
+    `provisional_loaded` say how many of those leads are in the lead list now (`in_list`: stored,
+    not removed, not erased). Pure, for the tests."""
+    out: dict[str, dict[str, Any]] = {}
+    for pid in pids:
+        mine = [i for i, p in placed.items() if p.code == pid]
+        prov = [i for i, p in placed.items() if p.code == PROV and p.suggested == pid]
+        out[pid] = {
+            "leads": len(mine),
+            "enrolled": sum(1 for i in mine if placed[i].enrolled),
+            "provisional": len(prov),
+            "loaded": sum(1 for i in mine if i in in_list),
+            "provisional_loaded": sum(1 for i in prov if i in in_list),
+            "source": SOURCE,
+            "method": method,
+        }
+    return out
+
+
+@dataclass(frozen=True)
+class StatLine:
+    """One persona's row as written, for the printed table (counts only)."""
+
+    pid: str
+    stats: dict[str, Any]
+    before: dict[str, Any] | None  # the row of the as-of day before this run, if any
+    written: bool  # inserted or changed
+
+    @property
+    def state(self) -> str:
+        if not self.written:
+            return "unchanged"
+        if self.before is None:
+            return "new"
+        was = self.before.get("leads")
+        return "changed" if was == self.stats["leads"] else f"changed (leads was {was})"
+
+
+def write_persona_stats(
+    conn: psycopg.Connection, stamp: Stamp, placed: Mapping[str, Placed]
+) -> list[StatLine]:
+    """`app.persona_stat` for the as-of day, one row per persona in the database, from the input
+    placements (`approved_stats`), never from the rows that happened to load. The upsert updates
+    a row that differs (a run on a database holding other figures corrects them) and leaves an
+    equal row alone (a rerun changes nothing)."""
     with transaction(conn), conn.cursor() as cur:
         pids = sorted(r[0] for r in conn.execute(_PERSONAS).fetchall())
-        rows = []
+        in_list = {r[0] for r in conn.execute(_IN_LEAD_LIST, [list(placed)]).fetchall()}
+        before = dict(conn.execute(_STATS_OF_DAY, [stamp.as_of]).fetchall())
+        stats = approved_stats(placed, pids, in_list, stamp.method)
+        lines = []
         for pid in pids:
-            mine = [p for p in placed if p.code == pid]
-            rows.append((pid, stamp.as_of, Jsonb({
-                "leads": len(mine),
-                "enrolled": sum(p.enrolled for p in mine),
-                "provisional": sum(1 for p in placed if p.code == "PROV" and p.suggested == pid),
-                "source": SOURCE,
-                "method": stamp.method,
-            })))  # fmt: skip
-        return _many(cur, _UPSERT_STAT, rows)
+            cur.execute(_UPSERT_STAT, [pid, stamp.as_of, Jsonb(stats[pid])])
+            lines.append(StatLine(pid, stats[pid], before.get(pid), cur.rowcount > 0))
+    return lines

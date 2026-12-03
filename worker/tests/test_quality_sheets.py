@@ -17,6 +17,7 @@ from hub_worker.quality.sheets import (
     promise_rows,
     read_sheet,
     score_sheets,
+    speaker_rows,
     story_rows,
     write_sheets,
 )
@@ -134,6 +135,28 @@ def test_evidence_is_the_masked_text_around_the_quote():
     assert "the   fee is\n high for me" in ev and ev.startswith("...") and ev.endswith("...")
     assert len(ev) < 1400
     assert evidence(None, "q") == "" and evidence("short text", "missing") == "short text"
+
+
+def test_a_gap_the_model_assessed_is_checked_as_a_lead_line_and_marked_in_the_story_sheet():
+    c = ready_call(1, "L9")
+    c["items"].append(
+        {
+            "item_id": "L9-c1:gap:1",
+            "kind": "gap",
+            "category": "GAP_E01",
+            "quote": "nothing moves there",
+            "what": "cannot plan a move",
+            "minute": 1.1,
+            "source": "ai_assessed",
+            "detail": {"speaker": "lead", "gap_source": "ai_assessed", "confidence": "high"},
+        }
+    )
+    record = {"lead_id": "L9", "ready_calls": 1, "calls": [c], "story": {"text": "Invented story."}}
+    rows = speaker_rows([record])
+    assert [(r["kind"], r["source"]) for r in rows] == [("pain", "stated"), ("gap", "ai_assessed")]
+    (story,) = story_rows([record], min_calls=1)
+    assert 'call 1 gap (AI assessed) GAP_E01: cannot plan a move | "nothing moves there"' in story["items"]
+    assert "call 1 pain PAIN_E03" in story["items"]
 
 
 def test_sheets_are_written_by_hash_with_the_wanted_sizes_and_never_overwritten(tmp_path):

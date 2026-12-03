@@ -36,8 +36,11 @@ TRANSCRIPT_SOURCE = "bq_transcript"
 EVENT_SOURCE = "persona_hub"
 # An activity kind added to the list of design 5.1 (private.activity_event.kind accepts it).
 EVENT_KIND_PERSONA_CHANGE = "persona_change"
-# lead_item.source: whose words an item rests on
-ITEM_SOURCES = ("stated", "confirmed_summary", "advisor_turn")
+# lead_item.source: whose words an item rests on. "ai_assessed" (skill gaps only) is the model's
+# judgement from the lead's own line, never the lead's words: it is never counted as stated and
+# never feeds the persona rule (migration 20261206001200_gap_assessed).
+AI_ASSESSED = "ai_assessed"
+ITEM_SOURCES = ("stated", "confirmed_summary", "advisor_turn", AI_ASSESSED)
 
 
 @dataclass(frozen=True)
@@ -93,7 +96,7 @@ class LeadItemRow:
     method: str
     provisional: bool = False
     what: str | None = None
-    source: str = "stated"  # stated | confirmed_summary
+    source: str = "stated"  # stated | confirmed_summary | advisor_turn | ai_assessed (gaps only)
     detail: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

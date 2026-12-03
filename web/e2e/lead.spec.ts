@@ -28,7 +28,8 @@ interface Lead {
   lead: { lead_id: string; lead_status: string | null; calls: number; owner_person_id: number | null; manager_person_id: number | null };
   persona: { persona_code: string | null; persona_suggested: string | null } | null;
   insight: { card: { story?: { stale: boolean } | null; situation?: string | null } } | null;
-  items: unknown[];
+  items: { kind: string }[];
+  skill_gaps: { agreement: string; gaps: unknown[] };
   exchanges: unknown[];
   promises: Promise_[];
   activity: { rows: Activity[]; next_cursor: string | null };
@@ -56,7 +57,9 @@ async function expectLeadPage(page: Page, email: string, leadId: string): Promis
   if (d.lead.lead_status) await expect(page.getByTestId("lf-status")).toContainText(d.lead.lead_status);
   await expect(page.getByTestId("lf-calls")).toContainText(fmt(d.lead.calls));
   await expect(page.getByTestId("promise")).toHaveCount(d.promises.length);
-  await expect(page.getByTestId("lead-items").locator("li")).toHaveCount(d.items.length);
+  // skill gaps have their own section, one entry per gap the server compared
+  await expect(page.getByTestId("lead-items").locator("li")).toHaveCount(d.items.filter((i) => i.kind !== "gap").length);
+  await expect(page.getByTestId("lead-gaps").getByTestId("gap")).toHaveCount(d.skill_gaps.gaps.length);
   await expect(page.getByTestId("lead-exchanges").locator("tbody tr")).toHaveCount(d.exchanges.length);
 
   const card = d.insight?.card;

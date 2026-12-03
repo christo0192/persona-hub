@@ -211,8 +211,8 @@ IST (`HUB_BQ_DAY_MAX_BYTES`, 110 GB by default): the count starts again at midni
 refusal says it is the day's cap and when it resets. The default is sized for the designed
 schedule: at most 15 facts runs a day (on the hour from 08:00 to 21:00, 14 runs, plus one
 catch-up run at start) of about 2.5 GB each is about 37.5 GB; 110 GB is about three times that,
-room for retries and a restart. One-shot commands (`hub_worker.checks`, `--backfill-facts`)
-keep a total per process (`HUB_BQ_TOTAL_MAX_BYTES`, 20 GB by default). The bytes of each query
+room for retries and a restart. One-shot commands (`hub_worker.checks`, `--backfill-facts`,
+`analysis_import pull-leads`) keep a total per process (`HUB_BQ_TOTAL_MAX_BYTES`, 20 GB by default). The bytes of each query
 go to the run's `sync_run` row under `bq`, with the bytes the day has used so far
 (`day_used_bytes`, `day_cap_bytes`). BigQuery 5xx, rate-limit and network errors are retried with the facts retry
 times; a query error (a renamed column, a refused query) fails the run at once. One run scans
@@ -292,7 +292,7 @@ V7, `HUB_BQ_TRANSCRIPT_TABLE`; a check whose settings are missing is skipped and
 
 `python -m hub_worker.analysis_import` (design 4.4 steps 5 and 6; not the facts backfill above)
 loads an earlier, approved whole-lead analysis from local files into the tables the app reads,
-in the same shapes the job runner writes. It has two parts, run in this order:
+in the same shapes the job runner writes. Run its parts in this order:
 
 ```powershell
 cd worker
@@ -302,6 +302,10 @@ cd worker
 # 2. per-lead results, as hub_worker (HUB_DATABASE_URL)
 .venv\Scripts\python -m hub_worker.analysis_import leads --dry-run
 .venv\Scripts\python -m hub_worker.analysis_import leads [--limit 50] [--batch-size 200]
+# 3. optional, with the worker stopped: pull in the skipped leads the source still has, then load them
+.venv\Scripts\python -m hub_worker.analysis_import pull-leads --dry-run   # counts and bytes, runs nothing
+.venv\Scripts\python -m hub_worker.analysis_import pull-leads
+.venv\Scripts\python -m hub_worker.analysis_import leads
 ```
 
 - `reference` is a provisioning step: the worker role cannot write those tables, so it takes an
@@ -320,6 +324,28 @@ cd worker
   counted and skipped. A lead with results from the live job (a `call_analysis` row, or a card,
   persona or item stamped by another model or method) is never overwritten. Running it again
   writes nothing; after a failed batch, run it again to resume.
+- The figures on the persona pages for the as-of day are the approved ones. `persona_stat`
+  (`leads`, `enrolled`, `provisional` per persona) is computed from the input placements, which
+  have just been reconciled with the approved totals, never from the rows that could be loaded,
+  so a skipped lead never lowers a figure. Beside them the row holds `loaded` and
+  `provisional_loaded`: how many of those leads are in the lead list now (stored, not removed,
+  not erased). The command prints, per persona, approved, loaded and missing; a run on a database
+  holding other figures for that day corrects them, and a rerun changes nothing. When fewer are
+  loaded than approved, the personas list and the persona's Leads tab say so in one line ("1,200
+  leads as approved on 30 Nov; 1,150 of them are in the current lead list."). The nightly
+  statistics job never changes the importer's rows; its own rows, from launch on, are newer and
+  are what the pages show from then.
+- `pull-leads` loads the skipped leads (`missing_lead`) that the source still lists: the input's
+  lead ids that are not in `worker.lead` but are in `worker.india_lead_id`. It names them for ONE
+  ordinary facts run (`run_facts_sync(..., pull_ids=...)`), which looks them up directly the way
+  it looks up a lead a pending transcript names: the same source, byte caps (per process, as for
+  the backfill), filters, shrink guard, one transaction and `sync_run` row, under the
+  single-instance lock (exit code 4 when the worker holds it, so stop the worker first). Ids not
+  in the India list have left the source and are only counted. `--dry-run` prints how many leads
+  it would look up and the bytes of the two lookup queries and of the facts run they ride on, and
+  runs nothing that reads data. Pulled leads are then leads outside the working set like any other:
+  the hourly sync never marks them missing while the source lists their id. Run `leads` again to
+  load their analysis.
 - The input file paths, the stamp and the expected totals are private: `analysis_import.json`
   and `analysis_import_expected.json` in the private directory (shapes in
   `worker/private.example/`, which holds an invented miniature run; format in
@@ -472,7 +498,7 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_MODEL` | the approved model | model name passed to the CLI |
 | `HUB_MODEL_EFFORT` | `low` | `minimal`, `low`, `medium`, `high` or `xhigh` |
 | `HUB_HEALTH_FRESH_S` | 900 | a real success this recent counts as a passed health check |
-| `HUB_PROMPT_VERSION` | `v6` | prompt version recorded with each analysis |
+| `HUB_PROMPT_VERSION` | `v6.1` | prompt version recorded with each analysis (v6.1: skill gaps carry `ai_assessed` and `confidence`; see docs/api.md "Skill gaps") |
 | `HUB_BATCH_MAX_CALLS` | 3 | calls of one lead per model run (1 to 3) |
 | `HUB_MIN_TRANSCRIPT_CHARS` | 300 | shorter masked text is not analysed (`not_eligible`) |
 | `HUB_ANALYSIS_MAX_ATTEMPTS` | 3 | attempts before a job is failed |

@@ -13,6 +13,16 @@ Lead story: when a call block says the lead story is asked, add "lead_story": {"
 and what this call changed in 1 or 2 sentences (null on the lead's first analysed call). Use only
 what the calls and the lead digest say; no names, call numbers or dates. Elsewhere use null.
 
+Skill gaps: give every item in "skill_gaps" a "source" and a "confidence".
+- "self_stated": the lead names the gap in their own words. Quote the lead.
+- "advisor_diagnosed": the advisor names the gap and the lead does not dispute it. Quote the advisor.
+- "ai_assessed": the lead never names the gap outright, but the lead's own words in THIS call make
+  it highly likely. Quote the one line of the lead that supports it most, word for word; never an
+  advisor line, never words from another call. Do not also list a gap the lead stated outright.
+"confidence" is "high" or "medium". An "ai_assessed" gap is kept only when it is "high"; give it
+only when the lead's words leave little doubt. For "self_stated" and "advisor_diagnosed" the
+confidence is not used, but it is still required.
+
 Return one JSON object: {"calls": [ ...one section per call... ]}
 
 {{CALLS}}

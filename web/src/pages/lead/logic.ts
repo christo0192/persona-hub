@@ -8,6 +8,9 @@ import type {
   ActivityRow,
   AnalysisState,
   CrmStage,
+  GapEntry,
+  GapItem,
+  GapSource,
   LeadCall,
   LeadCard,
   LeadItem,
@@ -17,6 +20,7 @@ import type {
   ObjectionExchange,
   OpenLead,
   Placement,
+  SkillGaps,
 } from "../../api/types";
 import { daysBetween, fmt, istDate, pl, shortDay, shortDayOf } from "../../lib/format";
 import type { Tone } from "../../lib/labels";
@@ -160,10 +164,10 @@ export const CRM_STAGE: Record<CrmStage, string> = {
   enrolled: "Enrolled",
 };
 
+/** The "What they said" grid. Skill gaps have their own section ("Skill gaps", below). */
 export const ITEM_KINDS: { kind: LeadItem["kind"]; title: string; empty: string }[] = [
   { kind: "pain", title: "Pains", empty: "No pain said yet" },
   { kind: "motivation", title: "Why now", empty: "No reason said yet" },
-  { kind: "gap", title: "Skill gaps", empty: "No skill gap said yet" },
   { kind: "outcome", title: "Outcomes they want", empty: "No outcome said yet" },
   { kind: "objection", title: "Objections", empty: "No objection raised yet" },
   { kind: "question", title: "Questions they asked", empty: "No question asked yet" },
@@ -245,6 +249,118 @@ export function placementAnchor(placement: Placement | null | undefined): Anchor
   const o = a as Record<string, unknown>;
   const category = trimmed(o.category);
   return category ? { category, kind: trimmed(o.kind), callId: trimmed(o.call_id) } : null;
+}
+
+// ---------------------------------------------------------------------------
+// Skill gaps: the lead's side set against the advisor's. The database decides the agreement
+// (private.gap_agreement, docs/api.md "Skill gaps"); the page only puts it into words.
+// ---------------------------------------------------------------------------
+
+/** Who a skill gap comes from, as a label on every gap. */
+export const GAP_SOURCE: Record<GapSource, string> = {
+  self_stated: "Lead said",
+  ai_assessed: "AI assessed",
+  advisor_diagnosed: "Advisor named",
+};
+
+/** A line under an AI-assessed gap, so it is never read as the lead's own words. */
+export const AI_ASSESSED_NOTE = "The lead did not say this outright. The AI worked it out from the lead's words quoted here.";
+
+/** The state of the whole section: a label (shown with a dot, never colour alone) and a sentence. */
+export const GAP_AGREEMENT: Record<SkillGaps["agreement"], { label: string; tone: Tone; line: string }> = {
+  match: {
+    label: "Matches",
+    tone: "ok",
+    line: "The advisor named at least one of the skill gaps found on the lead's side.",
+  },
+  does_not_match: {
+    label: "Does not match",
+    tone: "warn",
+    line: "The advisor named different skill gaps from the ones on the lead's side. Both are shown.",
+  },
+  ai_only: {
+    label: "Advisor named none",
+    tone: "neu",
+    line: "The advisor has not named a skill gap. These come from the lead's side only.",
+  },
+  advisor_only: {
+    label: "Advisor only",
+    tone: "neu",
+    line: "Only the advisor named a skill gap. Nothing on the lead's side points to one.",
+  },
+  none: { label: "None found", tone: "neu", line: "No skill gap found on the calls yet." },
+};
+
+/** Per gap: whether this one matches, or which side has it alone. */
+export const GAP_STATUS: Record<GapEntry["status"], string> = {
+  match: "Matches",
+  ai_only: "Lead's side only",
+  advisor_only: "Advisor only",
+};
+
+export interface GapRow {
+  key: string;
+  category: string | null;
+  status: string | null;
+  /** The gap shown first (the advisor's on a match), then the lead side's beside it. */
+  sides: GapItem[];
+}
+
+export interface SkillGapsView {
+  /** null when the server gave no comparison (a server older than the comparison). */
+  state: { label: string; tone: Tone; line: string } | null;
+  rows: GapRow[];
+}
+
+function isGapSource(v: unknown): v is GapSource {
+  return v === "self_stated" || v === "ai_assessed" || v === "advisor_diagnosed";
+}
+
+/**
+ * The section's words and rows. With `skill_gaps` from the server it shows the server's agreement
+ * and entries in the server's order. Without it (an older server) it lists the stored gap items
+ * by their source, with no agreement, and leaves out any it cannot place.
+ */
+export function skillGapsView(gaps: SkillGaps | null | undefined, items: LeadItem[]): SkillGapsView {
+  if (gaps && GAP_AGREEMENT[gaps.agreement] && Array.isArray(gaps.gaps)) {
+    const rows = gaps.gaps
+      .filter((g) => g && g.item && isGapSource(g.item.source))
+      .map((g) => ({
+        key: `${g.status}:${g.item.item_id}`,
+        category: g.category,
+        status: GAP_STATUS[g.status] ?? null,
+        sides: g.lead_item && isGapSource(g.lead_item.source) ? [g.item, g.lead_item] : [g.item],
+      }));
+    return { state: GAP_AGREEMENT[gaps.agreement], rows };
+  }
+  const rows: GapRow[] = [];
+  for (const i of items) {
+    if (i.kind !== "gap") continue;
+    const raw = i.detail?.gap_source;
+    // the same sides as the server's rule: a self-stated gap quoted from the advisor is neither
+    const source: GapSource | null =
+      i.source === "ai_assessed"
+        ? "ai_assessed"
+        : raw === "advisor_diagnosed"
+          ? "advisor_diagnosed"
+          : i.source === "stated" && (raw == null || raw === "self_stated")
+            ? "self_stated"
+            : null;
+    if (!source) continue;
+    const g: GapItem = {
+      item_id: i.item_id,
+      source,
+      call_id: i.call_id,
+      call_started_at: i.call_started_at,
+      minute: i.minute,
+      category: i.category,
+      what: i.what,
+      quote: i.quote,
+      is_primary: i.is_primary,
+    };
+    rows.push({ key: `item:${i.item_id}`, category: i.category, status: null, sides: [g] });
+  }
+  return { state: null, rows };
 }
 
 /** Which call the anchor came from: "From call 3, 28 Nov" for a call on the page, "From an

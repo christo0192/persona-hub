@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import psycopg
 import pytest
@@ -16,6 +17,7 @@ from psycopg.types.json import Jsonb
 
 from hub_worker.analysis_import import writer
 from hub_worker.analysis_import.__main__ import main
+from hub_worker.stats import write_persona_stats
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "db" / "tests"))
@@ -165,7 +167,8 @@ def test_the_load_end_to_end_and_read_back_through_the_api(world, su):
     by_pid = {p["pid"]: p for p in personas["personas"]}
     assert by_pid["P91"]["name"] == "Example Restarter"
     assert by_pid["P91"]["stats"]["stats"] == {
-        "leads": 8, "enrolled": 2, "provisional": 2, "source": "earlier_run", "method": "example_earlier_run",
+        "leads": 8, "enrolled": 2, "provisional": 2, "loaded": 8, "provisional_loaded": 2,
+        "source": "earlier_run", "method": "example_earlier_run",
     }  # fmt: skip
     assert by_pid["P91"]["in_scope"] == {"placed": 8, "provisional": 2}
     groups = {g["code"]: g["leads"] for g in personas["groups"]}
@@ -329,3 +332,225 @@ def test_a_limited_trial_writes_some_leads_and_no_statistics(world, su):
     assert counts(su)["lead_persona"] == 5
     assert line(out, "persona_stat:") == "persona_stat: not written on a --limit run"
     assert su.execute("select count(*) from app.persona_stat where pid like 'P9%'").fetchone()[0] == 0
+
+
+# ---------------------------------------------------------------- the approved figures
+AS_OF = date(2026, 9, 30)  # the stamp's as-of day in the example files
+
+
+def stat(su: psycopg.Connection, pid: str) -> dict[str, Any]:
+    return su.execute(
+        "select stats from app.persona_stat where pid = %s and as_of = %s", [pid, AS_OF]
+    ).fetchone()[0]
+
+
+def stat_line(out: list[str], pid: str) -> str:
+    """The persona's line of the persona_stat table, printed last (the reconciliation tables
+    before it also start with the persona code)."""
+    return [x for x in out if x.strip().startswith(f"{pid} ")][-1].strip()
+
+
+def test_the_stat_row_carries_the_approved_figures_when_leads_are_skipped(world, su):
+    """Two leads of P91 are not in the lead list (one placed and enrolled, one provisional): the
+    row still holds the approved figures of the input, and says how many are loaded."""
+    load_reference(world)
+    su.execute("delete from private.lead where lead_id in ('990001', '990025')")
+    code, out = world["run"]("leads")
+    assert code == 0, out
+    assert "missing_lead 4" in line(out, "written:")
+    assert not any("DIFFER" in x for x in out)  # the re-count of what was written still matches
+    assert stat(su, "P91") == {
+        "leads": 8, "enrolled": 2, "provisional": 2, "loaded": 7, "provisional_loaded": 1,
+        "source": "earlier_run", "method": "example_earlier_run",
+    }  # fmt: skip
+    assert stat(su, "P92") == {
+        "leads": 7, "enrolled": 1, "provisional": 1, "loaded": 7, "provisional_loaded": 1,
+        "source": "earlier_run", "method": "example_earlier_run",
+    }  # fmt: skip
+    # the per-persona difference is printed as counts: approved, loaded, missing
+    assert stat_line(out, "P91").split() == ["P91", "8", "7", "1", "2", "1", "1", "new"]
+    assert stat_line(out, "P92").split() == ["P92", "7", "7", "0", "1", "1", "0", "new"]
+    # what the app reads is the approved figure; the caller's own placed count is what loaded
+    p91 = next(p for p in Api(su, world["leader"]).call("personas")["personas"] if p["pid"] == "P91")
+    assert p91["stats"]["stats"]["leads"] == 8 and p91["in_scope"] == {"placed": 7, "provisional": 1}
+
+
+def test_a_rerun_corrects_a_lower_row_and_a_third_run_changes_nothing(world, su):
+    load_reference(world)
+    assert world["run"]("leads")[0] == 0
+    approved = stat(su, "P91")
+    # a database holding the figures of the rows that loaded (the earlier rule)
+    lower = {
+        "leads": 7,
+        "enrolled": 1,
+        "provisional": 1,
+        "source": "earlier_run",
+        "method": "example_earlier_run",
+    }
+    su.execute(
+        "update app.persona_stat set stats = %s where pid = 'P91' and as_of = %s", [Jsonb(lower), AS_OF]
+    )
+
+    code, out = world["run"]("leads")
+    assert code == 0
+    assert line(out, "persona_stat:").startswith("persona_stat: 1 rows written or changed for 2026-09-30")
+    assert stat_line(out, "P91").endswith("changed (leads was 7)")
+    assert stat_line(out, "P92").endswith("unchanged")
+    assert stat(su, "P91") == approved
+
+    code, out = world["run"]("leads")
+    assert code == 0 and line(out, "persona_stat:").startswith("persona_stat: 0 rows")
+    assert stat(su, "P91") == approved
+
+
+def test_the_nightly_statistics_job_leaves_the_import_row_alone(world, su, wconn):
+    load_reference(world)
+    assert world["run"]("leads")[0] == 0
+    before = {pid: stat(su, pid) for pid in ("P91", "P92", "P93", "P94")}
+    report = write_persona_stats(wconn, "per_call_example", as_of=AS_OF)  # the same day, on purpose
+    assert report.kept_import_rows == 4
+    assert {pid: stat(su, pid) for pid in before} == before
+
+
+# ---------------------------------------------------------------- pull-leads
+T0 = datetime(2026, 10, 1, 4, 30, tzinfo=UTC)
+
+
+class DryRunOnly:
+    """A facts source whose dry runs answer with invented byte counts and whose every data read
+    fails the test: `pull-leads --dry-run` must read no data."""
+
+    def __init__(self) -> None:
+        self.dry: list[str] = []
+        self.runner = self
+
+    max_bytes_total = 20_000_000_000
+    BYTES: ClassVar[dict[str, int]] = {
+        "people": 10, "leads": 2_000, "india_ids": 7, "calls": 300, "calls_joined": 5,
+        "calls_backfill_batch": 5, "lookup_leads": 1_000, "lookup_calls": 500, "activity_tasks": 40,
+    }  # fmt: skip
+
+    def planned_queries(self) -> list[tuple[str, str, list]]:
+        return [(name, "select 1", []) for name in self.BYTES]
+
+    def dry_run(self, name: str, sql: str, params: list) -> int:
+        self.dry.append(name)
+        return self.BYTES[name]
+
+    def _read(self, *args: object) -> None:
+        raise AssertionError("a dry run read data")
+
+    people = leads = india_lead_ids = calls = activity = lookup_leads = lookup_calls = query = _read
+
+
+def pull_source(present: list[str]):
+    from hub_worker.sources import CallRow, InMemoryFactsSource, LeadRow
+
+    def row(lead_id: str) -> LeadRow:
+        return LeadRow(lead_id, cycle_created_at=T0 - timedelta(days=40), lead_status="chasing")
+
+    return InMemoryFactsSource(
+        lead_rows=[row(i) for i in present],
+        india_ids={*present, "990035"},  # 990035: outside the working set; 990036 has left the source
+        archive_rows=[row("990035")],
+        call_rows=[CallRow("EXC-990035-1", "990035", T0 - timedelta(days=30), 600_000, True, True)],
+    )
+
+
+def pull(w, source, *args: str) -> tuple[int, list[str]]:
+    out: list[str] = []
+    env = {"HUB_DATABASE_URL": w["worker_url"], "HUB_PRIVATE_DIR": str(w["example_dir"])}
+    code = main(["--config", str(w["cfg"]), "pull-leads", *args], env=env, out=out.append,
+                facts_source=lambda _env: source)  # fmt: skip
+    return code, out
+
+
+@pytest.fixture
+def pulling(world, su, worker_url, example_dir):
+    load_reference(world)
+    assert world["run"]("leads")[0] == 0
+    su.execute(
+        "insert into private.india_lead_id (lead_id, in_working_set, seen_at) values ('990035', false, now())"
+    )
+    present = [i for i in ids(world["files"]) if i not in MISSING]
+    return {**world, "worker_url": worker_url, "example_dir": example_dir, "present": present}
+
+
+PLAN_LINE = (
+    "pull-leads: 36 leads in the input; 34 already in the lead table; 1 not loaded and still in the"
+    " India lead-id list (to look up); 1 not loaded and not in that list (cannot be pulled); 0 erased"
+    " (never loaded)"
+)
+
+
+def test_pull_leads_dry_run_counts_and_runs_no_query_that_reads_data(pulling, su):
+    source = DryRunOnly()
+    code, out = pull(pulling, source, "--dry-run")
+    assert code == 0, out
+    assert out[0] == PLAN_LINE
+    assert "pull-leads dry run: 1 leads would be looked up" in out
+    assert sorted(source.dry) == [
+        "activity_tasks",
+        "calls",
+        "leads",
+        "lookup_calls",
+        "lookup_leads",
+        "people",
+    ]
+    assert line(out, "pull-leads dry run: the two lookup") == (
+        "pull-leads dry run: the two lookup queries would scan 1,500 bytes"
+    )
+    assert line(out, "pull-leads dry run: estimated scan").startswith(
+        "pull-leads dry run: estimated scan 3,850 bytes"
+    )
+    assert su.execute("select count(*) from private.sync_run").fetchone()[0] == 0
+    assert su.execute("select count(*) from private.lead where lead_id = '990035'").fetchone()[0] == 0
+
+
+def test_pull_leads_refuses_while_another_worker_holds_the_lock(pulling, su):
+    from hub_worker.db import SingleInstanceLock
+
+    held = SingleInstanceLock(pulling["worker_url"], application_name="hub-worker-test-holder")
+    assert held.acquire()
+    try:
+        source = pull_source(pulling["present"])
+        code, out = pull(pulling, source)
+    finally:
+        held.release()
+    assert code == 4 and "holds the single-instance lock" in out[-1]
+    assert source.lookups == [] and su.execute("select count(*) from private.sync_run").fetchone()[0] == 0
+
+
+def test_pull_leads_loads_the_skipped_lead_and_the_import_then_loads_its_analysis(pulling, su, wconn):
+    from hub_worker.status_map import StatusMap
+    from hub_worker.sync.facts import run_facts_sync
+
+    source = pull_source(pulling["present"])
+    code, out = pull(pulling, source)
+    assert code == 0, out
+    assert out[0] == PLAN_LINE
+    assert source.lookups == [("990035",)]  # one direct lookup, through the facts sync
+    assert line(out, "pull-leads: facts run").endswith("1 asked, 1 looked up, 1 found and stored")
+    assert line(out, "pull-leads: 1 of the 1").startswith("pull-leads: 1 of the 1 are in the lead table now")
+    status, rows = su.execute("select status, rows from private.sync_run where lane = 'facts'").fetchone()
+    assert status == "ok" and rows["leads_pull_found"] == 1
+    assert su.execute("select count(*) from private.call where lead_id = '990035'").fetchone()[0] == 1
+
+    # the import run again loads its analysis; the stat row's loaded count follows
+    code, out = pulling["run"]("leads")
+    assert code == 0 and "missing_lead 1" in line(out, "written:")
+    assert su.execute("select count(*) from private.lead_persona where lead_id = '990035'").fetchone()[0] == 1
+
+    # the hourly runs after it: a lead outside the working set like any other, never missing
+    status_map = StatusMap.load(pulling["example_dir"])
+    for n in range(1, 5):
+        run_facts_sync(wconn, pull_source(pulling["present"]), status_map, now=T0 + n * timedelta(hours=1))
+        missing_since, missing_runs, removed_at = su.execute(
+            "select missing_since, missing_runs, removed_at from private.lead where lead_id = '990035'"
+        ).fetchone()
+        assert (missing_since, missing_runs, removed_at) == (None, 0, None)
+    assert su.execute("select count(*) from private.lead_persona where lead_id = '990035'").fetchone()[0] == 1
+
+    # nothing left to pull: a second pull runs nothing
+    code, out = pull(pulling, pull_source(pulling["present"]))
+    assert code == 0 and out[-1] == "pull-leads: nothing to look up; nothing run"

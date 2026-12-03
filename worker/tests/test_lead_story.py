@@ -422,7 +422,7 @@ def test_the_story_never_changes_the_persona_or_anything_else(
 def test_the_prompt_version_covers_the_code_framing(example_dir: Path) -> None:
     builder = PromptBuilder.from_dir(example_dir, require_ner=False)
     template_only = hashlib.sha256(builder.template.encode("utf-8")).hexdigest()[:12]
-    assert builder.version.startswith("v6@") and builder.version != f"v6@{template_only}"
+    assert builder.version.startswith("v6.1@") and builder.version != f"v6.1@{template_only}"
 
 
 # ------------------------------------------------------------------ through the fake model CLI

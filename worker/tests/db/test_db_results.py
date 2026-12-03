@@ -12,6 +12,7 @@ from typing import Any
 import psycopg
 import pytest
 from analysis_world import ORDER, WORKER, hold, lead_tables, order_free, reset, setup_lead
+from extraction_fixtures import gap
 from factories import call_state, job_rows
 from pipeline_fixtures import (
     LEAD,
@@ -180,6 +181,38 @@ def test_every_order_of_single_calls_gives_the_same_rows(wconn, su, example_dir)
         reference = reference or got
         assert got == reference, order
     assert reference is not None and reference["persona"][0][0] == "P93"
+
+
+def test_gaps_the_model_assessed_are_stored_apart_and_change_nothing_else(wconn, su, example_dir):
+    """Prompt v6.1 through the worker's own role and views: an `ai_assessed` gap is written with its
+    own source, comes back in the lead state, and the persona and objections stay as without it."""
+
+    def with_gap(block: str) -> dict[str, Any] | None:
+        s = default_answer(block)
+        if s is not None and "reference bravo" in block:
+            s["skill_gaps"] = [gap("there is no ladder above me", "ai_assessed")]
+        return s
+
+    setup_lead(su)
+    for i, name in enumerate(ORDER):
+        run(wconn, su, example_dir, [name], f"ref{i}")
+    reference = order_free(su)
+    reset(su)
+    setup_lead(su)
+    for i, name in enumerate(ORDER):
+        run(wconn, su, example_dir, [name], f"b{i}", runner=StubRunner(with_gap))
+    got = order_free(su)
+    assert got["persona"] == reference["persona"] and got["persona"][0][0] == "P93"
+    assert got["exchange"] == reference["exchange"] and got["insight"] == reference["insight"]
+    rows = su.execute(
+        "select call_id, kind, category, source, detail from private.lead_item where source = 'ai_assessed'"
+    ).fetchall()
+    detail = {"speaker": "lead", "gap_source": "ai_assessed", "confidence": "high"}
+    assert rows == [("callB", "gap", "GAP_E01", "ai_assessed", detail)]
+    loaded = results.load_lead_state(wconn, LEAD)
+    assert [it.source for it in loaded.items if it.kind == "gap"] == ["ai_assessed"]
+    agreement = su.execute("select private.gap_agreement(%s)", [LEAD]).fetchone()[0]
+    assert agreement["agreement"] == "ai_only" and agreement["gaps"][0]["item"]["source"] == "ai_assessed"
 
 
 def test_a_persona_change_and_a_promise_closed_in_a_later_call(wconn, su, example_dir):

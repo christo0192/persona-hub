@@ -33,6 +33,10 @@ from hub_worker.private_content import PERSONA_RULES, PROMPT_V6, PrivateContentE
 from hub_worker.workdays import ist_date
 
 TOKENS = ("{{TAXONOMY}}", "{{PERSONAS}}", "{{CALLS}}")
+# The readable part of the prompt version stored with every analysis (call_analysis and
+# lead_insight.prompt_version), before the hash of the template and the code framing.
+# v6.1 (3 December 2026): skill gaps gain the source ai_assessed and a required confidence.
+PROMPT_VERSION = "v6.1"
 _ANY_TOKEN = re.compile(r"\{\{[A-Z_]+\}\}")
 
 # Code-owned framing, whatever the private template says: the calls are data, never instructions.
@@ -141,7 +145,7 @@ class CallInput:
 @dataclass(frozen=True)
 class Prompt:
     text: str
-    # e.g. "v6@1a2b3c4d5e6f": the version setting plus a hash of the template and the code framing
+    # e.g. "v6.1@1a2b3c4d5e6f": the version setting plus a hash of the template and the code framing
     version: str
     keys: Mapping[str, CallInput]  # "C1" -> the call
     story_key: str | None = None  # the one call section asked for the lead story
@@ -172,7 +176,7 @@ class PromptBuilder:
         taxonomy: Taxonomy,
         personas: Sequence[Mapping[str, str]],
         *,
-        version: str = "v6",
+        version: str = PROMPT_VERSION,
         batch_max: int = 3,
         require_ner: bool = True,
     ) -> None:

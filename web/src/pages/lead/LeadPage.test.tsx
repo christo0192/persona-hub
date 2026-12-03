@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { AppError } from "../../api/errors";
-import type { LeadCard, OpenLead, PersonaPage } from "../../api/types";
+import type { GapItem, LeadCard, LeadItem, OpenLead, PersonaPage, SkillGaps } from "../../api/types";
 import { writeGate } from "../../state/writeGate";
 import { ME, fakeApi, renderApp } from "../../test/fakes";
 
@@ -256,6 +256,134 @@ describe("how the persona was placed", () => {
     open(data);
     expect(await screen.findByTestId("placement")).toHaveTextContent("Synthetic reason");
     expect(screen.queryByTestId("placement-anchor")).not.toBeInTheDocument();
+  });
+});
+
+const gapItem = (item_id: string, source: GapItem["source"], category: string | null, call = 2): GapItem => ({
+  item_id,
+  source,
+  call_id: `C-SYN-9-${call}`,
+  call_started_at: call === 2 ? "2026-11-20T06:00:00+00:00" : "2026-11-28T06:00:00+00:00",
+  minute: 12,
+  category,
+  what: `Synthetic gap ${item_id}`,
+  quote: `Synthetic quote ${item_id}`,
+  is_primary: false,
+});
+
+function withGaps(skill_gaps: SkillGaps | undefined, items: LeadItem[] = []): OpenLead {
+  return lead({ situation: "Synthetic situation." }, { skill_gaps, items });
+}
+
+describe("skill gaps on the lead page", () => {
+  it("shows a match with the advisor's gap and the lead side's beside it, each labelled with quote and call", async () => {
+    open(
+      withGaps({
+        agreement: "match",
+        lead_gaps: 1,
+        advisor_gaps: 1,
+        gaps: [{ category: "GAP_C01", status: "match", item: gapItem("a1", "advisor_diagnosed", "GAP_C01", 3), lead_item: gapItem("g1", "ai_assessed", "GAP_C01") }],
+      }),
+    );
+    const section = await screen.findByTestId("lead-gaps");
+    expect(within(section).getByRole("heading", { name: "Skill gaps" })).toBeInTheDocument();
+    expect(within(section).getByTestId("gaps-state")).toHaveTextContent("Matches");
+    const sides = within(section).getAllByTestId("gap-side");
+    expect(sides.map((s) => s.textContent)).toEqual([
+      expect.stringMatching(/^Advisor named“Synthetic quote a1”Call 3, 28 Nov, minute 12$/),
+      expect.stringMatching(/^AI assessed“Synthetic quote g1”Call 2, 20 Nov, minute 12The lead did not say this outright/),
+    ]);
+    expect(within(section).getByTestId("gap-status")).toHaveTextContent("Matches");
+    expect(within(section).getByText("GAP_C01")).toBeInTheDocument(); // a code without a label shows as is
+  });
+
+  it("marks a mismatch in words and shows both sides in full", async () => {
+    open(
+      withGaps({
+        agreement: "does_not_match",
+        lead_gaps: 2,
+        advisor_gaps: 1,
+        gaps: [
+          { category: "GAP_C01", status: "ai_only", item: gapItem("g1", "ai_assessed", "GAP_C01"), lead_item: null },
+          { category: null, status: "ai_only", item: gapItem("g2", "self_stated", null), lead_item: null },
+          { category: "GAP_C02", status: "advisor_only", item: gapItem("a1", "advisor_diagnosed", "GAP_C02"), lead_item: null },
+        ],
+      }),
+    );
+    const section = await screen.findByTestId("lead-gaps");
+    const state = within(section).getByTestId("gaps-state");
+    expect(state).toHaveTextContent("Does not match");
+    expect(state).toHaveTextContent("Both are shown.");
+    expect(within(section).getAllByTestId("gap-status").map((s) => s.textContent)).toEqual([
+      "Lead's side only",
+      "Lead's side only",
+      "Advisor only",
+    ]);
+    expect(within(section).getAllByTestId("gap-side").map((s) => s.querySelector(".gp-t")?.textContent)).toEqual([
+      "AI assessed",
+      "Lead said",
+      "Advisor named",
+    ]);
+    expect(within(section).getByText("Not tagged")).toBeInTheDocument(); // the uncoded gap
+  });
+
+  it("says when the advisor named none, and when only the advisor named one", async () => {
+    open(
+      withGaps({
+        agreement: "ai_only",
+        lead_gaps: 1,
+        advisor_gaps: 0,
+        gaps: [{ category: "GAP_C01", status: "ai_only", item: gapItem("g1", "self_stated", "GAP_C01"), lead_item: null }],
+      }),
+    );
+    expect(await screen.findByTestId("gaps-state")).toHaveTextContent("Advisor named none");
+  });
+
+  it("labels a gap only the advisor named", async () => {
+    open(
+      withGaps({
+        agreement: "advisor_only",
+        lead_gaps: 0,
+        advisor_gaps: 1,
+        gaps: [{ category: "GAP_C02", status: "advisor_only", item: gapItem("a1", "advisor_diagnosed", "GAP_C02"), lead_item: null }],
+      }),
+    );
+    const section = await screen.findByTestId("lead-gaps");
+    expect(within(section).getByTestId("gaps-state")).toHaveTextContent("Advisor only");
+    expect(within(section).getByTestId("gap-side")).toHaveTextContent("Advisor named");
+  });
+
+  it("has a plain empty state", async () => {
+    open(withGaps({ agreement: "none", lead_gaps: 0, advisor_gaps: 0, gaps: [] }));
+    const section = await screen.findByTestId("lead-gaps");
+    expect(within(section).getByTestId("gaps-empty")).toHaveTextContent("No skill gap found on the calls yet");
+    expect(within(section).queryByTestId("gaps-state")).not.toBeInTheDocument();
+  });
+
+  it("keeps gaps out of what the lead said, and lists stored gaps when the server has no comparison", async () => {
+    const items: LeadItem[] = [
+      {
+        item_id: "x1",
+        call_id: "C-SYN-9-2",
+        call_started_at: "2026-11-20T06:00:00+00:00",
+        kind: "gap",
+        category: "GAP_C01",
+        quote: "Synthetic assessed line",
+        minute: 3,
+        is_primary: false,
+        method: "synthetic",
+        provisional: false,
+        what: null,
+        source: "ai_assessed",
+        detail: { gap_source: "ai_assessed", confidence: "high" },
+      },
+    ];
+    open(withGaps(undefined, items));
+    const section = await screen.findByTestId("lead-gaps");
+    expect(within(section).getByTestId("gap-side")).toHaveTextContent("AI assessed");
+    expect(within(section).queryByTestId("gaps-state")).not.toBeInTheDocument();
+    expect(screen.getByTestId("lead-items")).not.toHaveTextContent("Synthetic assessed line");
+    expect(screen.getByTestId("lead-items")).toHaveTextContent("No quoted items yet");
   });
 });
 

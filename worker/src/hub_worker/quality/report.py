@@ -176,6 +176,23 @@ def code_measures(
         )
     )
 
+    # its own line: the stored read never had this source, so it is not set against the baseline
+    g = m.assessed_gaps(a)
+    out.append(
+        m.Measure(
+            "ai_assessed_gaps_a",
+            "Skill gaps the AI assessed from the lead's words (arm A; new, not in the stored read)",
+            g.kept,
+            g.share,
+            detail={
+                "calls": g.calls,
+                "calls_with_one": g.calls_with_one,
+                "lead_side_gaps": g.lead_side,
+                "dropped": dict(g.dropped),
+            },
+        )
+    )
+
     obj = m.objection_counts(a, baseline)
     detail = {"calls": obj.calls, "stored": obj.stored, "found": obj.found, "matched": obj.matched}
     out.append(

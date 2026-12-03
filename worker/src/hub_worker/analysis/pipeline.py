@@ -27,7 +27,9 @@ Steps, per call and then for the batch:
     resolutions of earlier promises by key, objection exchanges, the call's analysis card.
  6. the persona rule (R-call, options off) over all of the lead's items, old and new, where a
     re-read call's old items are replaced by its new ones; a change of persona from a stored one
-    writes an activity event.
+    writes an activity event. Skill gaps the model assessed (`ai_assessed`) are left out: they
+    are stored with their own source and never feed the rule, the lead digest or the card's
+    item lists (the lead page compares them with the advisor's gaps, migration 20261206001200).
  7. the lead card rebuilt from all items, call summaries and pay quotes, with the lead story: the
     new one when the asked section returned one that passed every check (the validator's, then
     the masking check here: masking the story again must change nothing), else the previous one
@@ -50,6 +52,7 @@ from typing import Any, Protocol
 
 from hub_worker.analysis.card import CallSummary, PayQuote, build_lead_card
 from hub_worker.analysis.rows import (
+    AI_ASSESSED,
     EVENT_KIND_PERSONA_CHANGE,
     EVENT_SOURCE,
     TRANSCRIPT_SOURCE,
@@ -365,10 +368,22 @@ def _digest(
 
 
 # ------------------------------------------------------------------ step 5: rows of one call
+def _item_source(x: ExtractedItem) -> str:
+    """lead_item.source: whose words the item rests on. A gap the model assessed is its own
+    source (the validator kept it only on a line of the lead's), so it is never `stated`."""
+    if x.source == AI_ASSESSED:
+        return AI_ASSESSED
+    # personas come only from what the lead says: a quote that lies in an advisor's turn is kept
+    # and marked, and the persona rule never scores it
+    return "advisor_turn" if x.in_advisor_turn else "stated"
+
+
 def _item_row(lead_id: str, call: CallToAnalyse, x: ExtractedItem, method: str) -> tuple[str, LeadItemRow]:
     detail: dict[str, Any] = {"speaker": x.speaker}
     if x.source is not None:
         detail["gap_source"] = x.source
+    if x.confidence is not None:
+        detail["confidence"] = x.confidence
     if x.outcome is not None:
         detail["outcome"] = x.outcome
     if x.answered is not None:
@@ -390,9 +405,7 @@ def _item_row(lead_id: str, call: CallToAnalyse, x: ExtractedItem, method: str) 
         is_primary=x.is_primary,
         method=method,
         what=x.what,
-        # personas come only from what the lead says: a quote that lies in an advisor's turn is
-        # kept and marked, and the persona rule never scores it
-        source="advisor_turn" if x.in_advisor_turn else "stated",
+        source=_item_source(x),
         detail=detail,
     )
     return item_id, row
@@ -435,6 +448,11 @@ def _accept(p: _Prepared, a: CallAnalysis, lead: LeadState, deps: Deps) -> _Acce
         item_id, row = _item_row(lead.lead_id, call, x, deps.item_method)
         if item_id in items:
             counts["duplicate_items_dropped"] += 1
+            if items[item_id].source == AI_ASSESSED and row.source != AI_ASSESSED:
+                # the same gap and line given twice: what the lead said outright wins over the
+                # model's assessment of it
+                items[item_id] = replace(row, is_primary=row.is_primary or items[item_id].is_primary)
+                continue
             if row.is_primary and not items[item_id].is_primary:
                 # the same item said twice: keep one, and keep the primary flag either copy had
                 items[item_id] = replace(items[item_id], is_primary=True)
@@ -739,9 +757,11 @@ def _rows(
     kept = [it for it in lead.items if it.call_id not in new_ids]
     new_items = [it for acc in accepted for it in acc.items]
     all_items = kept + new_items
+    # a gap the model assessed is its judgement, not the lead's words: the rule never sees it
     persona_items = [
         Item(lead.lead_id, it.call_id, it.call_started_at, it.kind, it.category, it.is_primary, it.source)
         for it in all_items
+        if it.source != AI_ASSESSED
     ]
     # a stored hint the current rules no longer know is ignored rather than failing the lead
     known_hints = (*deps.rules.personas, HINT_NONE)
