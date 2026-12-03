@@ -6,6 +6,7 @@
  */
 import type {
   ActivityRow,
+  AdvisorFactor,
   AnalysisState,
   CrmStage,
   GapEntry,
@@ -17,9 +18,15 @@ import type {
   LeadPromise,
   LeadStory,
   Me,
+  NotEnrolled,
+  NotEnrolledAssessment,
+  NotEnrolledEvidence,
+  NotEnrolledReason,
+  NotEnrolledSide,
   ObjectionExchange,
   OpenLead,
   Placement,
+  QuoteSpeaker,
   SkillGaps,
 } from "../../api/types";
 import { daysBetween, fmt, istDate, pl, shortDay, shortDayOf } from "../../lib/format";
@@ -370,4 +377,119 @@ export function anchorCallWords(callId: string | null, calls: LeadCall[]): strin
   const c = calls.find((x) => x.call_id === callId);
   if (!c) return "From an earlier call";
   return `${c.call_no != null ? `From call ${c.call_no}` : "From a call"}, ${shortDayOf(c.started_at)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Why the lead has not enrolled (docs/api.md "Why not enrolled"): the AI's assessment, with the
+// evidence the database assembled. The server decides who sees it (the lead's own scope) and
+// sends nothing for an enrolled lead; the page only puts it into words.
+// ---------------------------------------------------------------------------
+
+export const NOT_ENROLLED_HEADING: Record<NotEnrolled["state"], string> = {
+  lost: "Why this lead was lost",
+  open: "What is holding this lead back",
+};
+
+export const NOT_ENROLLED_EMPTY = "No assessment yet. It is written when the next call is analysed.";
+
+/** Whose side, as a label (shown with a dot, never colour alone) and a sentence. */
+export const NOT_ENROLLED_SIDE: Record<NotEnrolledSide, { label: string; tone: Tone; line: string }> = {
+  lead: { label: "From the lead's side", tone: "neu", line: "What holds the lead back comes from the lead, not from how the calls went." },
+  advisor: { label: "From the advisor's side", tone: "warn", line: "What holds the lead back comes from something the advisor said or did not do." },
+  both: { label: "Both", tone: "warn", line: "Something on the lead's side and something the advisor said or did not do." },
+  unclear: { label: "Not clear from the calls", tone: "neu", line: "The calls do not show clearly what holds the lead back." },
+};
+
+const CONFIDENCE_WORDS: Record<NotEnrolledAssessment["confidence"], string> = {
+  high: "high confidence",
+  medium: "medium confidence",
+  low: "low confidence",
+};
+
+/** The words for a reason: its label, its code when it has no label, a plain phrase for "none". */
+export function reasonWords(r: NotEnrolledReason | null): string {
+  if (!r) return "Nothing named";
+  if (r.code === "none") return "A reason that fits no category";
+  return r.label ?? r.code;
+}
+
+/** Whose words a quote is. A lead line on the advisor's side is a concern that got no answer. */
+export function speakerWords(speaker: QuoteSpeaker, advisorSide: boolean): string {
+  if (speaker === "advisor") return "The advisor said";
+  return advisorSide ? "The lead said, and got no answer" : "The lead said";
+}
+
+/** "Call 2, 20 Nov, minute 12"; "On a call" when the call is not one of the stored ones. */
+export function evidenceWhere(e: Pick<NotEnrolledEvidence, "call_no" | "call_started_at" | "minute">): string {
+  const parts = [e.call_no != null ? `Call ${e.call_no}` : "On a call"];
+  if (e.call_started_at) parts.push(shortDayOf(e.call_started_at));
+  if (e.minute != null) parts.push(`minute ${e.minute}`);
+  return parts.join(", ");
+}
+
+export interface NotEnrolledView {
+  heading: string;
+  /** null: no assessment yet (the empty state) */
+  assessment: {
+    side: { label: string; tone: Tone; line: string };
+    leadReason: string;
+    advisorReason: string;
+    reasoning: string;
+    /** "AI assessment, medium confidence. Written on 28 Nov, after call 3." */
+    note: string;
+    stale: boolean;
+    leadEvidence: NotEnrolledEvidence[];
+    advisorEvidence: NotEnrolledEvidence[];
+  } | null;
+}
+
+/**
+ * The section's words, or null when nothing is to be shown: an enrolled lead (the server sends
+ * null, and the page checks the lead row too), or a server older than the note (no key).
+ */
+export function notEnrolledView(n: NotEnrolled | null | undefined, lead: Pick<OpenLead["lead"], "enrolled" | "stage">): NotEnrolledView | null {
+  if (!n || lead.enrolled || lead.stage === "enrolled") return null;
+  const heading = NOT_ENROLLED_HEADING[n.state] ?? NOT_ENROLLED_HEADING.open;
+  const a = n.assessment;
+  if (!a || !NOT_ENROLLED_SIDE[a.side]) return { heading, assessment: null };
+  const day = a.written_at ? shortDayOf(a.written_at) : null;
+  const call = a.call_no != null ? `after call ${a.call_no}` : null;
+  const written = day && call ? `Written on ${day}, ${call}.` : day ? `Written on ${day}.` : call ? `Written ${call}.` : null;
+  return {
+    heading,
+    assessment: {
+      side: NOT_ENROLLED_SIDE[a.side],
+      leadReason: reasonWords(a.lead_reason),
+      advisorReason: reasonWords(a.advisor_reason),
+      reasoning: a.reasoning,
+      note: [`AI assessment, ${CONFIDENCE_WORDS[a.confidence] ?? "confidence not known"}.`, written].filter(Boolean).join(" "),
+      stale: a.stale === true,
+      leadEvidence: Array.isArray(a.evidence?.lead) ? a.evidence.lead : [],
+      advisorEvidence: Array.isArray(a.evidence?.advisor) ? a.evidence.advisor : [],
+    },
+  };
+}
+
+export interface FactorCall {
+  call_id: string;
+  title: string;
+  rows: AdvisorFactor[];
+}
+
+/** The lead's advisor factors grouped by call, newest call first (the server's order), each
+ * call titled "Call 2, 20 Nov". */
+export function factorsByCall(factors: AdvisorFactor[] | null | undefined): FactorCall[] {
+  const out: FactorCall[] = [];
+  const byCall = new Map<string, FactorCall>();
+  for (const f of factors ?? []) {
+    let group = byCall.get(f.call_id);
+    if (!group) {
+      const title = [f.call_no != null ? `Call ${f.call_no}` : "A call", f.call_started_at ? shortDayOf(f.call_started_at) : null].filter(Boolean).join(", ");
+      group = { call_id: f.call_id, title, rows: [] };
+      byCall.set(f.call_id, group);
+      out.push(group);
+    }
+    group.rows.push(f);
+  }
+  return out;
 }

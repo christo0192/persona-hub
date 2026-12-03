@@ -169,6 +169,7 @@ def section_1() -> dict[str, Any]:
             ],
             "discount_asks": [{"quote": "Can you give some discount?", "minute": 7.0}],
         },
+        "advisor_factors": [],
     }
 
 

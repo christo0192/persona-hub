@@ -30,6 +30,7 @@ interface Lead {
   insight: { card: { story?: { stale: boolean } | null; situation?: string | null } } | null;
   items: { kind: string }[];
   skill_gaps: { agreement: string; gaps: unknown[] };
+  not_enrolled: { state: string; assessment: unknown; advisor_factors: unknown[] } | null;
   exchanges: unknown[];
   promises: Promise_[];
   activity: { rows: Activity[]; next_cursor: string | null };
@@ -61,6 +62,14 @@ async function expectLeadPage(page: Page, email: string, leadId: string): Promis
   await expect(page.getByTestId("lead-items").locator("li")).toHaveCount(d.items.filter((i) => i.kind !== "gap").length);
   await expect(page.getByTestId("lead-gaps").getByTestId("gap")).toHaveCount(d.skill_gaps.gaps.length);
   await expect(page.getByTestId("lead-exchanges").locator("tbody tr")).toHaveCount(d.exchanges.length);
+  // why the lead has not enrolled: nothing for an enrolled lead (null), else the section and the
+  // advisor's side call by call
+  if (d.not_enrolled) {
+    await expect(page.getByTestId("not-enrolled")).toBeVisible();
+    await expect(page.getByTestId("advisor-side").getByTestId("advisor-factor")).toHaveCount(d.not_enrolled.advisor_factors.length);
+  } else {
+    await expect(page.getByTestId("not-enrolled")).toHaveCount(0);
+  }
 
   const card = d.insight?.card;
   if (card?.story) {

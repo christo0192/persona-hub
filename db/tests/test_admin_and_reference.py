@@ -147,6 +147,8 @@ PRIVATE_TABLES = [
     "rate_limit", "rate_counter", "app_flag", "access_log", "sync_state", "sync_run", "erasure_suppression",
     # 20261204001000_quality: the weekly quality audit
     "quality_audit",
+    # 20261207001300_not_enrolled: what the advisor said or did not do
+    "advisor_factor",
 ]
 
 

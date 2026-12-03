@@ -193,6 +193,44 @@ def code_measures(
         )
     )
 
+    # their own lines (prompt v6.2): the stored read never had advisor factors or notes on why a
+    # lead has not enrolled, so they are reported, never set against the baseline
+    f = m.advisor_factors(a)
+    out.append(
+        m.Measure(
+            "advisor_factors_a",
+            "Advisor factors per analysed call (arm A; new, not in the stored read)",
+            f.kept,
+            f.per_call,
+            detail={
+                "calls": f.calls,
+                "calls_with_one": f.calls_with_one,
+                "by_code": dict(f.by_code),
+                "by_speaker": dict(f.by_speaker),
+                "dropped": dict(f.dropped),
+            },
+        )
+    )
+    ne = m.not_enrolled_notes(a)
+    out.append(
+        m.Measure(
+            "not_enrolled_a",
+            "Leads with a note on why they have not enrolled (arm A; new, not in the stored read)",
+            ne.leads_with_one,
+            ne.share,
+            detail={
+                "leads": ne.leads,
+                "written": ne.written,
+                "by_side": dict(ne.by_side),
+                "by_lead_reason": dict(ne.by_lead_reason),
+                "by_advisor_reason": dict(ne.by_advisor_reason),
+                "by_confidence": dict(ne.by_confidence),
+                "dropped": dict(ne.dropped),
+                "corrected": dict(ne.corrected),
+            },
+        )
+    )
+
     obj = m.objection_counts(a, baseline)
     detail = {"calls": obj.calls, "stored": obj.stored, "found": obj.found, "matched": obj.matched}
     out.append(

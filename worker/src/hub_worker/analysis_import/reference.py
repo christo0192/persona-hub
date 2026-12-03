@@ -15,8 +15,9 @@ Inputs:
                        portrait, rule, confirm_by_asking, mix_up_with, mix_up_note}}}; a value here
                        replaces the definitions file's value for that persona
   taxonomy             format taxonomy/1 (the worker's own taxonomy file): {"version", "dimensions":
-                       {pain_points | motivations | skill_gaps | target_outcomes | objections:
-                       {"categories": [{id, name, definition}]}}}
+                       {pain_points | motivations | skill_gaps | target_outcomes | objections |
+                       advisor_factors: {"categories": [{id, name, definition}]}}}; advisor_factors
+                       (prompt v6.2) become labels of kind advisor_factor
 Every text passes the leak scan and the table's length limits, or the load stops naming the
 persona or code and the field (never the text).
 """
@@ -48,6 +49,9 @@ TAXONOMY_KINDS = {
     "skill_gaps": "gap",
     "target_outcomes": "outcome",
     "objections": "objection",
+    # what the advisor said or did not do (prompt v6.2); app.taxonomy_label kind advisor_factor
+    # (migration 20261207001300_not_enrolled)
+    "advisor_factors": "advisor_factor",
 }
 # app.persona and app.taxonomy_label length limits (migrations 0200 and 0700)
 PERSONA_LIMITS = {"name": 200, "one_liner": 1000, "rule": 2000, "tier": 40, "portrait": 300,

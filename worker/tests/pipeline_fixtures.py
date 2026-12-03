@@ -20,6 +20,7 @@ from extraction_fixtures import item
 from hub_worker.analysis.pipeline import Deps
 from hub_worker.analysis.rows import (
     ActivityEventRow,
+    AdvisorFactorRow,
     CallAnalysisRow,
     LeadInsightRow,
     LeadItemRow,
@@ -107,6 +108,7 @@ def empty_section(summary: str = "Short call about the program.") -> dict[str, A
         "next_step": None,
         "ctc": {"current": None, "expected": None},
         "price": {"quoted": None, "monthly_emi": None, "discounts": [], "discount_asks": []},
+        "advisor_factors": [],
     }
 
 
@@ -236,6 +238,7 @@ class MemoryStore:
 
     lead_id: str = LEAD
     items: dict[str, LeadItemRow] = field(default_factory=dict)
+    factors: dict[str, AdvisorFactorRow] = field(default_factory=dict)
     promises: dict[str, PromiseRow] = field(default_factory=dict)
     marks: dict[str, str] = field(default_factory=dict)
     analyses: dict[tuple[str, int], CallAnalysisRow] = field(default_factory=dict)
@@ -251,6 +254,7 @@ class MemoryStore:
         for cid in ws.replace_call_ids:
             self.items = {k: v for k, v in self.items.items() if v.call_id != cid}
             self.exchanges = {k: v for k, v in self.exchanges.items() if v.call_id != cid}
+            self.factors = {k: v for k, v in self.factors.items() if v.call_id != cid}
             gone = [k for k, p in self.promises.items() if p.call_id == cid and k not in keep]
             for k in gone:
                 del self.promises[k]
@@ -261,6 +265,8 @@ class MemoryStore:
             self.items[it.item_id] = it
         for ex in ws.objection_exchanges:
             self.exchanges[ex.exchange_id] = ex
+        for f in ws.advisor_factors:
+            self.factors[f.factor_id] = f
         for p in ws.promises:
             old = self.promises.get(p.promise_key)
             if old is None:
@@ -319,6 +325,8 @@ class MemoryStore:
             anchor_category=anchor,
             persona_changed_at=None if persona is None else persona.changed_at,
             previous_card=None if self.insight is None else self.insight.card,
+            advisor_factors=tuple(self.factors[k] for k in sorted(self.factors)),
+            previous_not_enrolled=None if self.insight is None else self.insight.not_enrolled,
             **facts,
         )
 

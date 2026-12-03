@@ -23,6 +23,31 @@ Skill gaps: give every item in "skill_gaps" a "source" and a "confidence".
 only when the lead's words leave little doubt. For "self_stated" and "advisor_diagnosed" the
 confidence is not used, but it is still required.
 
+Advisor factors: in every call's section give "advisor_factors": a list of at most 3 things the
+ADVISOR said or failed to do in THIS call that made enrolling less likely, and that the transcript
+itself shows (the lead's reaction, or a concern plainly left without an answer). Each has "what"
+(short, plain), "category" (an advisor_factors code above, or "none"), "quote" and "minute", and
+"quote_speaker":
+- "advisor": the quote is the advisor's own line, word for word.
+- "lead": only when the factor is something the advisor did NOT do; the quote is the lead's line
+  that got no answer, word for word.
+Mark at most one "is_primary". Never list a factor only because the lead did not buy. Never judge
+the advisor's tone or character. An empty list [] is a correct answer, and the usual one.
+
+Why not enrolled: when a call block says it is asked, add "not_enrolled" to that call's section:
+why this lead has not enrolled so far, from the context of the lead and what the advisor said,
+across all of its calls. Consider whether the advisor said or did something that made us lose
+the lead, or whether it comes from the lead's side, and give the reasoning behind it.
+{"side": "lead" | "advisor" | "both" | "unclear",
+ "lead_reason": the objections code that most stands between the lead and enrolling, "none", or null,
+ "advisor_reason": the advisor_factors code that weighs most, "none", or null,
+ "reasoning": 2 to 4 plain sentences: what on the lead's side, what on the advisor's side, and why
+ you weigh them that way; no names, call numbers or dates,
+ "confidence": "high" | "medium" | "low"}
+Name a reason only when an objection the lead raised, or an advisor factor listed on a call, shows
+it. The reasoning may mention only the reasons given in "lead_reason" and "advisor_reason". Use
+null when the calls give too little to judge, and null in every other section.
+
 Return one JSON object: {"calls": [ ...one section per call... ]}
 
 {{CALLS}}

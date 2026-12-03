@@ -14,6 +14,7 @@ import {
   requestFilters,
   selectionFromFilters,
   statusLeaf,
+  statusWords,
   withStatusSelection,
 } from "./leadsFilters";
 
@@ -125,6 +126,15 @@ describe("the Lead status tree", () => {
     const f = filtersFromSelection(tree, sel);
     expect(f).not.toBe("none");
     if (f !== "none") expect(selectionFromFilters(tree, f)).toEqual(sel);
+  });
+
+  it("names the chosen status in plain words for the empty state", () => {
+    expect(statusWords({})).toBeNull();
+    expect(statusWords({ buckets: ["ni"] })).toBe("Not interested");
+    expect(statusWords({ buckets: ["fu", "int"] })).toBe("Follow up or Interested");
+    expect(statusWords({ buckets: ["dcd", "fu", "int"] })).toBe("Discovery call done, Follow up or Interested");
+    expect(statusWords({ statuses: ["Status C1"], buckets: ["int"] })).toBe("Status C1");
+    expect(statusWords({ statuses: ["S1", "S2", "S3", "S4", "S5"] })).toBe("S1, S2 or 3 other statuses");
   });
 
   it("replaces the status part of the filters and keeps the rest", () => {

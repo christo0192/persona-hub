@@ -22,7 +22,7 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
-from hub_worker.analysis.rows import LeadItemRow, WriteSet
+from hub_worker.analysis.rows import AdvisorFactorRow, LeadItemRow, WriteSet
 from hub_worker.analysis.types import CallOutcome, LeadState, Outcome, PriorCall, StoredPromise
 from hub_worker.db import queue
 from hub_worker.db.connection import DEFAULT_TIMEOUTS, Timeouts, transaction
@@ -101,6 +101,16 @@ select i.item_id, i.lead_id, i.call_id, coalesce(c.started_at, i.call_started_at
  order by i.item_id
 """
 
+# The lead's advisor factors (prompt v6.2), read the same way as its items.
+_FACTORS = """
+select f.factor_id, f.lead_id, f.call_id, coalesce(c.started_at, f.call_started_at), f.category, f.what,
+       f.quote, f.quote_speaker, f.minute, f.is_primary
+  from worker.advisor_factor f
+  left join worker.call c on c.call_id = f.call_id
+ where f.lead_id = %s
+ order by f.factor_id
+"""
+
 _OPEN_PROMISES = """
 select p.promise_key, p.made_by, p.what, p.made_on, p.due_on, c.started_at
   from worker.promise p
@@ -119,7 +129,7 @@ select distinct on (a.call_id) a.call_id, c.started_at, a.card
 """
 
 _PERSONA = "select persona_code, placement, changed_at from worker.lead_persona where lead_id = %s"
-_CARD = "select card from worker.lead_insight where lead_id = %s"
+_CARD = "select card, not_enrolled from worker.lead_insight where lead_id = %s"
 
 # design 7.4: a lead qualifies at its first call over 5 minutes made on or before any sale date
 _QUALIFIED_AT = """
@@ -184,12 +194,14 @@ def load_lead_state(
     """What the database holds about the lead before a run: stored items, open promises with
     their keys, the current persona and anchor, the signals and summaries of earlier analysed
     calls, the previous card, the lead-form laid-off flag, the sale date and when the lead
-    qualified. Raises LookupError when the lead is not in the database."""
+    qualified; and (prompt v6.2) its advisor factors and the stored note on why it has not
+    enrolled. Raises LookupError when the lead is not in the database."""
     with transaction(conn, timeouts):
         lead = conn.execute(_LEAD, [lead_id]).fetchone()
         if lead is None:
             raise LookupError("the lead is not in the database")
         item_rows = conn.execute(_ITEMS, [lead_id]).fetchall()
+        factor_rows = conn.execute(_FACTORS, [lead_id]).fetchall()
         promise_rows = conn.execute(_OPEN_PROMISES, [lead_id]).fetchall()
         prior_rows = conn.execute(_PRIOR, [lead_id]).fetchall()
         persona = conn.execute(_PERSONA, [lead_id]).fetchone()
@@ -224,6 +236,21 @@ def load_lead_state(
         log.warning(
             "lead state %s: %d stored items without a call time were left out", ref("lead", lead_id), skipped
         )
+    factors = tuple(
+        AdvisorFactorRow(
+            factor_id=r[0],
+            lead_id=r[1],
+            call_id=r[2],
+            call_started_at=r[3],
+            category=r[4],
+            what=r[5],
+            quote=r[6],
+            quote_speaker=r[7],
+            minute=_float(r[8]),
+            is_primary=bool(r[9]),
+        )
+        for r in factor_rows
+    )
 
     prior: list[PriorCall] = []
     for call_id, started_at, call_card in prior_rows:
@@ -259,6 +286,8 @@ def load_lead_state(
         qualified_at=None if qualified is None else qualified[0],
         sale_date=lead[1],
         previous_card=None if card is None else card[0],
+        advisor_factors=factors,
+        previous_not_enrolled=None if card is None else card[1],
     )
 
 
@@ -277,6 +306,7 @@ select j.call_id, j.transcript_id
 # 1. replace the rows of every call read successfully in this run
 _DELETE_ITEMS = "delete from worker.lead_item where lead_id = %s and call_id = any(%s)"
 _DELETE_EXCHANGES = "delete from worker.objection_exchange where lead_id = %s and call_id = any(%s)"
+_DELETE_FACTORS = "delete from worker.advisor_factor where lead_id = %s and call_id = any(%s)"
 # promise rows whose key is kept are not deleted: promise_mark cascades from them
 _DELETE_PROMISES = """
 delete from worker.promise
@@ -319,6 +349,17 @@ on conflict (exchange_id) do update
        advisor_reply_summary = excluded.advisor_reply_summary, advisor_turn = excluded.advisor_turn,
        outcome = excluded.outcome, approach_code = excluded.approach_code, before_sale = excluded.before_sale,
        lead_enrolled = excluded.lead_enrolled
+"""
+
+_UPSERT_FACTOR = """
+insert into worker.advisor_factor as t
+       (factor_id, lead_id, call_id, call_started_at, category, what, quote, quote_speaker, minute,
+        is_primary)
+values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+on conflict (factor_id) do update
+   set lead_id = excluded.lead_id, call_id = excluded.call_id, call_started_at = excluded.call_started_at,
+       category = excluded.category, what = excluded.what, quote = excluded.quote,
+       quote_speaker = excluded.quote_speaker, minute = excluded.minute, is_primary = excluded.is_primary
 """
 
 # 3. promises: content only on conflict, never state or resolved_by_call_id
@@ -364,13 +405,14 @@ on conflict (lead_id, analysed_at) do nothing
 _UPSERT_INSIGHT = """
 insert into worker.lead_insight as t
        (lead_id, card, placement, model, prompt_version, taxonomy_version, rules_version, source_calls,
-        analysed_through, analysed_at)
-values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        analysed_through, analysed_at, not_enrolled)
+values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 on conflict (lead_id) do update
    set card = excluded.card, placement = excluded.placement, model = excluded.model,
        prompt_version = excluded.prompt_version, taxonomy_version = excluded.taxonomy_version,
        rules_version = excluded.rules_version, source_calls = excluded.source_calls,
-       analysed_through = excluded.analysed_through, analysed_at = excluded.analysed_at
+       analysed_through = excluded.analysed_through, analysed_at = excluded.analysed_at,
+       not_enrolled = excluded.not_enrolled
 """
 
 # 6. activity
@@ -402,6 +444,7 @@ def _write(conn: psycopg.Connection, ws: WriteSet, transcripts: Mapping[str, str
         *ws.promises,
         *ws.promise_resolutions,
         *ws.objection_exchanges,
+        *ws.advisor_factors,
         *ws.call_analysis,
         *ws.activity_events,
     ):
@@ -414,6 +457,7 @@ def _write(conn: psycopg.Connection, ws: WriteSet, transcripts: Mapping[str, str
         keep = [p.promise_key for p in ws.promises]
         conn.execute(_DELETE_ITEMS, [lead, ids])
         conn.execute(_DELETE_EXCHANGES, [lead, ids])
+        conn.execute(_DELETE_FACTORS, [lead, ids])
         conn.execute(_DELETE_PROMISES, [lead, ids, keep])
     # 2
     with conn.cursor() as cur:
@@ -440,6 +484,14 @@ def _write(conn: psycopg.Connection, ws: WriteSet, transcripts: Mapping[str, str
                  r.advisor_reply_summary, r.advisor_turn, r.outcome, r.approach_code, r.before_sale,
                  r.lead_enrolled)
                 for r in ws.objection_exchanges
+            ],
+        )  # fmt: skip
+        cur.executemany(
+            _UPSERT_FACTOR,
+            [
+                (r.factor_id, r.lead_id, r.call_id, r.call_started_at, r.category, r.what, r.quote,
+                 r.quote_speaker, r.minute, r.is_primary)
+                for r in ws.advisor_factors
             ],
         )  # fmt: skip
         # 3
@@ -474,7 +526,8 @@ def _write(conn: psycopg.Connection, ws: WriteSet, transcripts: Mapping[str, str
         conn.execute(
             _UPSERT_INSIGHT,
             [i.lead_id, _json(i.card), _json(i.placement), i.model, i.prompt_version, i.taxonomy_version,
-             i.rules_version, list(i.source_calls), i.analysed_through, i.analysed_at],
+             i.rules_version, list(i.source_calls), i.analysed_through, i.analysed_at,
+             None if i.not_enrolled is None else _json(i.not_enrolled)],
         )  # fmt: skip
     # 6
     with conn.cursor() as cur:

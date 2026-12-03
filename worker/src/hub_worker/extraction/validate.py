@@ -32,6 +32,22 @@ Two levels:
      digest. It is dropped, never the call, when its shape or lengths are wrong or a fact is not
      found; a story in a section that was not asked for one is dropped. Each drop is counted.
      A missing story is not an error. Masking of the story is checked by the pipeline.
+   - advisor factors (prompt v6.2, schema "Advisor factors"): the quote must be verbatim and on
+     one line, and its speaker must agree with `quote_speaker` (an "advisor" quote only in the
+     advisor's turns; a "lead" quote on a line that is not the advisor's). Otherwise the factor is
+     dropped and counted: `advisor_factor_dropped_quote`, `advisor_factor_dropped_not_one_line`,
+     `advisor_factor_dropped_speaker`. A code outside the advisor dimension becomes "none"
+     (counted as `unknown_category`), later primary flags are cleared, and at most 3 are kept (the
+     primary first, then in the answer's order; the rest counted as
+     `advisor_factor_dropped_over_cap`). Kept ones are counted as `advisor_factor_kept`;
+   - why the lead has not enrolled (`not_enrolled`, schema "Why not enrolled"), asked in the story's
+     section only, is checked like the story: dropped, never the call, when its shape or length is
+     wrong, its reasoning holds a fact not found in what was sent, or it comes in a section that
+     was not asked for it (each counted as `not_enrolled_dropped_*`). A reason code that is not an
+     objection code (lead side) or an advisor-factor code (advisor side) of the taxonomy refuses
+     the whole note (`not_enrolled_<side>_reason_unknown` and
+     `not_enrolled_dropped_unknown_reason`): its reasoning was written for that reason. Grounding
+     the reasons in the lead's items and setting the side is the pipeline's job.
 Item minutes are taken from the transcript line that holds the quote where there is one.
 """
 
@@ -48,16 +64,20 @@ from typing import Any
 from hub_worker.extraction.dates import resolve_due
 from hub_worker.extraction.prompt import CallInput, Prompt
 from hub_worker.extraction.schema import (
+    ADVISOR_FACTORS_FIELD,
     AI_ASSESSED,
     CALL_OUTPUT,
     CODED_LISTS,
     KEEP_AI_ASSESSED_AT,
     KIND_OF,
     LEAD_STORY,
+    MAX_ADVISOR_FACTORS,
+    NOT_ENROLLED,
+    NOT_ENROLLED_FIELD,
     STORY_FIELD,
 )
 from hub_worker.extraction.schema_check import validate as schema_validate
-from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
+from hub_worker.extraction.taxonomy import ADVISOR_FACTORS, SummaryTerms, Taxonomy
 from hub_worker.extraction.transcript import Transcript, norm
 from hub_worker.persona import HINT_NONE, CallSignal, Item
 
@@ -181,6 +201,33 @@ class LeadStory:
 
 
 @dataclass(frozen=True)
+class AdvisorFactor:
+    """Something the advisor said or failed to do on the call that made enrolling less likely,
+    after the validator's checks (schema "Advisor factors"). Never an item of the lead."""
+
+    what: str
+    category: str | None  # an ADV code, or None for "none" and unknown codes
+    quote: str
+    minute: float | None
+    quote_speaker: str  # advisor | lead (the lead's line that got no answer)
+    is_primary: bool
+
+
+@dataclass(frozen=True)
+class NotEnrolled:
+    """The model's reading of why the lead has not enrolled, after the validator's checks. Each
+    reason is a taxonomy code of its side, "none" (a reason that fits no category) or None (no
+    reason on that side). `side` is as the model gave it: the pipeline grounds the reasons in the
+    lead's items and recomputes it."""
+
+    side: str
+    lead_reason: str | None
+    advisor_reason: str | None
+    reasoning: str
+    confidence: str
+
+
+@dataclass(frozen=True)
 class CallAnalysis:
     call_id: str
     call_key: str
@@ -197,6 +244,8 @@ class CallAnalysis:
     price: Mapping[str, Any]
     checks: Mapping[str, int] = field(default_factory=dict)
     lead_story: LeadStory | None = None
+    advisor_factors: tuple[AdvisorFactor, ...] = ()
+    not_enrolled: NotEnrolled | None = None
 
     @property
     def quote_pass_rate(self) -> float | None:
@@ -340,6 +389,52 @@ def _items(section: dict[str, Any], taxonomy: Taxonomy, chk: _Checker) -> list[E
             )
         out.extend(kept)
     return out
+
+
+def _speaker_agrees(quote: str, speaker: str, t: Transcript) -> bool:
+    """An "advisor" quote lies only in the advisor's turns; a "lead" quote lies on a line that is
+    not the advisor's (generic labels are accepted, as for a gap the model assessed)."""
+    if speaker == "advisor":
+        return t.only_in_advisor_turns(quote)
+    return not t.only_in_advisor_turns(quote)
+
+
+def _advisor_factors(section: dict[str, Any], taxonomy: Taxonomy, chk: _Checker) -> list[AdvisorFactor]:
+    kept: list[AdvisorFactor] = []
+    has_primary = False
+    for x in section[ADVISOR_FACTORS_FIELD]:
+        if not chk.quote_ok(x["quote"]):
+            chk.counts["advisor_factor_dropped_quote"] += 1
+            continue
+        if not chk.t.find(x["quote"]):
+            chk.counts["advisor_factor_dropped_not_one_line"] += 1
+            continue
+        if not _speaker_agrees(x["quote"], x["quote_speaker"], chk.t):
+            chk.counts["advisor_factor_dropped_speaker"] += 1
+            continue
+        primary = bool(x["is_primary"])
+        if primary and has_primary:
+            chk.counts["advisor_factor_extra_primary"] += 1
+            primary = False
+        has_primary = has_primary or primary
+        kept.append(
+            AdvisorFactor(
+                what=x["what"],
+                category=_category(x["category"], ADVISOR_FACTORS, taxonomy, chk),
+                quote=x["quote"],
+                minute=chk.minute(x["quote"], x["minute"]),
+                quote_speaker=x["quote_speaker"],
+                is_primary=primary,
+            )
+        )
+    if len(kept) > MAX_ADVISOR_FACTORS:
+        # the primary first, then in the answer's order; the kept ones stay in the answer's order
+        order = sorted(range(len(kept)), key=lambda i: (not kept[i].is_primary, i))
+        chosen = sorted(order[:MAX_ADVISOR_FACTORS])
+        chk.counts["advisor_factor_dropped_over_cap"] += len(kept) - MAX_ADVISOR_FACTORS
+        kept = [kept[i] for i in chosen]
+    chk.counts["advisor_factor_kept"] += len(kept)
+    return kept
 
 
 def _confirmed(section: dict[str, Any], taxonomy: Taxonomy, chk: _Checker) -> list[ConfirmedSummary]:
@@ -534,6 +629,58 @@ def _lead_story(
     return LeadStory(text, changed or None)
 
 
+def _reason(value: str | None, dimension: str, side: str, taxonomy: Taxonomy, chk: _Checker) -> str | None:
+    """A reason code of the note: a code of its own dimension, "none", or None. Anything else
+    (another dimension's code, an unknown code) becomes None and is counted."""
+    if value is None or value == "none":
+        return value
+    if value in taxonomy.codes(dimension):
+        return value
+    chk.counts[f"not_enrolled_{side}_reason_unknown"] += 1
+    return None
+
+
+def _not_enrolled(
+    raw: Any, key: str, prompt: Prompt, hay: str, taxonomy: Taxonomy, terms: SummaryTerms, chk: _Checker
+) -> NotEnrolled | None:
+    """The checked note of the section `key`, or None (a drop is counted; a missing note is counted
+    as missing, not as an error). Same checks as the story: shape, length, facts."""
+    if raw is None:
+        if key == prompt.story_key:
+            chk.counts["not_enrolled_missing"] += 1
+        return None
+    if key != prompt.story_key:
+        chk.counts["not_enrolled_dropped_not_requested"] += 1
+        return None
+    errors = schema_validate(raw, NOT_ENROLLED)
+    if errors:
+        why = "length" if all("longer than" in e for e in errors) else "shape"
+        chk.counts[f"not_enrolled_dropped_{why}"] += 1
+        return None
+    reasoning = _one_paragraph(raw["reasoning"])
+    if not reasoning:
+        chk.counts["not_enrolled_dropped_shape"] += 1
+        return None
+    if not facts_ok(reasoning, hay, terms.program_names):
+        chk.counts["not_enrolled_dropped_facts"] += 1
+        return None
+    lead_reason = _reason(raw["lead_reason"], "objections", "lead", taxonomy, chk)
+    advisor_reason = _reason(raw["advisor_reason"], ADVISOR_FACTORS, "advisor", taxonomy, chk)
+    if (lead_reason is None and raw["lead_reason"] is not None) or (
+        advisor_reason is None and raw["advisor_reason"] is not None
+    ):
+        # no reasoning without its evidence: the reasoning explains the reason that was refused
+        chk.counts["not_enrolled_dropped_unknown_reason"] += 1
+        return None
+    return NotEnrolled(
+        side=raw["side"],
+        lead_reason=lead_reason,
+        advisor_reason=advisor_reason,
+        reasoning=reasoning,
+        confidence=raw["confidence"],
+    )
+
+
 def _analyse(
     section: dict[str, Any],
     call: CallInput,
@@ -541,10 +688,14 @@ def _analyse(
     persona_codes: frozenset[str],
     terms: SummaryTerms,
     story: tuple[Any, str, Prompt, str],  # (raw lead_story, this section's key, prompt, story hay)
+    note: Any = None,  # the raw not_enrolled of the section
 ) -> CallAnalysis:
     chk = _Checker(call, Transcript.parse(call.transcript.text))
     lead_story = _lead_story(*story, terms, chk)
+    _raw, key, prompt, hay = story
+    not_enrolled = _not_enrolled(note, key, prompt, hay, taxonomy, terms, chk)
     items = _items(section, taxonomy, chk)
+    factors = _advisor_factors(section, taxonomy, chk)
     confirmed = _confirmed(section, taxonomy, chk)
     promises = _promises(section, chk)
     updates = _updates(section, chk)
@@ -575,6 +726,8 @@ def _analyse(
         price=price,
         checks={k: v for k, v in sorted(chk.counts.items()) if v},
         lead_story=lead_story,
+        advisor_factors=tuple(factors),
+        not_enrolled=not_enrolled,
     )
 
 
@@ -617,12 +770,13 @@ def validate_answer(
             why = "no section for this call" if not sections else "more than one section for this call"
             results[call.call_id] = CallRejected(call.call_id, key, (why,))
             continue
-        # the story is checked on its own: a bad story never rejects the call
-        section = {k: v for k, v in sections[0].items() if k != STORY_FIELD}
+        # the story and the note are checked on their own: a bad one never rejects the call
+        section = {k: v for k, v in sections[0].items() if k not in (STORY_FIELD, NOT_ENROLLED_FIELD)}
         errors = schema_validate(section, CALL_OUTPUT)
         if errors:
             results[call.call_id] = CallRejected(call.call_id, key, tuple(errors[:20]))
             continue
         story = (sections[0].get(STORY_FIELD), key, prompt, hay)
-        results[call.call_id] = _analyse(section, call, taxonomy, codes, terms, story)
+        note = sections[0].get(NOT_ENROLLED_FIELD)
+        results[call.call_id] = _analyse(section, call, taxonomy, codes, terms, story, note)
     return BatchResult(results, unexpected_sections=unexpected)

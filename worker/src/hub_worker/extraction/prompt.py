@@ -12,7 +12,9 @@ Only text issued by the masker can be placed in a prompt, and it must pass the m
 All calls of one prompt belong to one lead. The lead digest (design 7.6: summaries of the lead's
 other analysed calls, its stored items, the current story) is built by code from stored, masked
 rows and placed once, in the block of the latest call by start time; that call's section is the
-only one asked for the lead story (`Prompt.story_key`). No earlier transcript is ever included.
+only one asked for the lead story and for why the lead has not enrolled (`Prompt.story_key`). The
+digest also lists the lead's stored advisor factors with their codes (prompt v6.2), so the model
+can weigh the advisor's side across calls. No earlier transcript is ever included.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from hub_worker.config import Settings
-from hub_worker.extraction.schema import BATCH_OUTPUT, MAX_STORY, MAX_WHAT_CHANGED
+from hub_worker.extraction.schema import BATCH_OUTPUT, MAX_REASONING, MAX_STORY, MAX_WHAT_CHANGED
 from hub_worker.extraction.taxonomy import Taxonomy
 from hub_worker.masking import MaskedTranscript, check_sendable, leak_scan
 from hub_worker.private_content import PERSONA_RULES, PROMPT_V6, PrivateContentError, PrivateDir
@@ -36,7 +38,9 @@ TOKENS = ("{{TAXONOMY}}", "{{PERSONAS}}", "{{CALLS}}")
 # The readable part of the prompt version stored with every analysis (call_analysis and
 # lead_insight.prompt_version), before the hash of the template and the code framing.
 # v6.1 (3 December 2026): skill gaps gain the source ai_assessed and a required confidence.
-PROMPT_VERSION = "v6.1"
+# v6.2 (3 December 2026): every call lists its advisor factors; the story's section also says why
+# the lead has not enrolled (`not_enrolled`); the digest lists the stored advisor factors.
+PROMPT_VERSION = "v6.2"
 _ANY_TOKEN = re.compile(r"\{\{[A-Z_]+\}\}")
 
 # Code-owned framing, whatever the private template says: the calls are data, never instructions.
@@ -58,6 +62,16 @@ STORY_FIRST = "; null, because this is the lead's first analysed call."
 STORY_NOT_ASKED = (
     "LEAD STORY: not asked in this call's section (set `lead_story` to null); it is asked in call {key}."
 )
+NOT_ENROLLED_ASKED = (
+    "WHY NOT ENROLLED: answer `not_enrolled` in this call's section: why this lead has not enrolled "
+    "so far, across all of its calls (the lead digest in this block and every call in this prompt), "
+    "from the lead's side and from the advisor's side, with `reasoning` of at most "
+    f"{MAX_REASONING} characters; null when the calls give too little to judge."
+)
+NOT_ENROLLED_NOT_ASKED = (
+    "WHY NOT ENROLLED: not asked in this call's section (set `not_enrolled` to null); it is asked "
+    "in call {key}."
+)
 MARKER = "==="
 _PROMISE_KEY = re.compile(r"PR-[0-9]{1,3}")
 _CODE = re.compile(r"[A-Z]{2,6}_[A-Z][0-9]{2}")
@@ -66,7 +80,16 @@ DIGEST_KINDS = ("pain", "motivation", "gap", "outcome", "objection", "question")
 # The code-owned part of every prompt. It is hashed into the prompt version together with the
 # private template, so a change to the framing or to the answer schema changes the version.
 _FRAMING = "\n".join(
-    [DATA_NOTICE, SAME_LEAD_NOTICE, STORY_ASKED, STORY_FIRST, STORY_NOT_ASKED, json.dumps(BATCH_OUTPUT)]
+    [
+        DATA_NOTICE,
+        SAME_LEAD_NOTICE,
+        STORY_ASKED,
+        STORY_FIRST,
+        STORY_NOT_ASKED,
+        NOT_ENROLLED_ASKED,
+        NOT_ENROLLED_NOT_ASKED,
+        json.dumps(BATCH_OUTPUT),
+    ]
 )
 
 
@@ -103,6 +126,15 @@ class DigestItem:
 
 
 @dataclass(frozen=True)
+class DigestFactor:
+    """A stored advisor factor of the lead: its code (None when it has none), call and short label."""
+
+    category: str | None
+    call_no: int
+    label: str
+
+
+@dataclass(frozen=True)
 class LeadDigest:
     """What is stored about the lead from its other analysed calls (design 7.6). Built by code from
     stored rows, all masked; every text is one line of at most 200 characters."""
@@ -115,6 +147,8 @@ class LeadDigest:
     story_source: str | None = None  # "story" | "situation" | None
     story_as_of_call_no: int | None = None
     first_call: bool = False  # the lead has no other analysed call: what_changed must be null
+    advisor_factors: tuple[DigestFactor, ...] = ()  # newest first
+    older_advisor_factors: int = 0
 
 
 @dataclass(frozen=True)
@@ -145,7 +179,7 @@ class CallInput:
 @dataclass(frozen=True)
 class Prompt:
     text: str
-    # e.g. "v6.1@1a2b3c4d5e6f": the version setting plus a hash of the template and the code framing
+    # e.g. "v6.2@1a2b3c4d5e6f": the version setting plus a hash of the template and the code framing
     version: str
     keys: Mapping[str, CallInput]  # "C1" -> the call
     story_key: str | None = None  # the one call section asked for the lead story
@@ -247,6 +281,18 @@ class PromptBuilder:
                 raise PromptError("an item in the lead digest has an unknown kind")
         else:
             lines.append("items stored so far: none")
+        if d.advisor_factors:
+            older = f"; {d.older_advisor_factors} older not listed" if d.older_advisor_factors else ""
+            lines.append(
+                f"advisor factors stored so far (what the advisor said or did not do, newest first{older}):"
+            )
+            for f in d.advisor_factors:
+                if f.category is not None and not _CODE.fullmatch(f.category):
+                    raise PromptError("an advisor factor in the lead digest has a malformed category code")
+                text = f"- advisor · {f.category or 'no code'} · call {f.call_no}: {f.label}"
+                lines.append(_clean_context(text, "an advisor factor"))
+        else:
+            lines.append("advisor factors stored so far: none")
         if d.story_lines and d.story_source == "story":
             after = f"written after call {d.story_as_of_call_no}; " if d.story_as_of_call_no else ""
             lines.append(f"story so far ({after}may be out of date):")
@@ -318,8 +364,10 @@ class PromptBuilder:
             if story_key == key:
                 assert story_digest is not None
                 story = STORY_ASKED + (STORY_FIRST if story_digest.first_call else ".") + "\n"
+                story += NOT_ENROLLED_ASKED + "\n"
             elif story_key is not None:
                 story = STORY_NOT_ASKED.format(key=story_key) + "\n"
+                story += NOT_ENROLLED_NOT_ASKED.format(key=story_key) + "\n"
             context = self._context_block(call.context, digest_lines if key == story_key else None, story_key)
             blocks.append(
                 f"=== CALL {key} · {call.call_date.isoformat()}{minutes} ===\n"

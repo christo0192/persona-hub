@@ -16,6 +16,12 @@ Definitions (written for this code, see the runbook for what each one decides):
 - skill gaps the model assessed (`ai_assessed`, prompt v6.1): reported on their own line, never
   compared with the stored read (which never had them, so they are not disagreements): the gaps
   kept, the share of the arm's lead-side gaps they make up, and the ones code dropped by reason.
+- advisor factors and the note on why a lead has not enrolled (prompt v6.2): reported on their
+  own lines, never compared with the stored read (which never had them): factors kept, by code
+  and by quote speaker, and the ones code dropped by reason; notes written, by side and by each
+  reason code, the notes code refused (a reason unknown or without evidence) and the sides code
+  corrected. Neither ever enters
+  the objection or persona measures (they read items only).
 - batches against single calls: on the calls analysed in both the batch run and arm A, the quote
   pass rate and the objection recall of each, and the quotes the batch run kept under a call
   whose masked text does not hold them (wrong call; must be none).
@@ -283,6 +289,127 @@ def assessed_gaps(records: Iterable[Mapping[str, Any]]) -> AssessedGaps:
             checks = call.get("checks") or {}
             for key in _ASSESSED_DROPS:
                 out.dropped[key] += int(checks.get(key, 0) or 0)
+    return out
+
+
+# ------------------------------------------------------------------ advisor factors and notes
+NONE_CODE = "none"
+_FACTOR_DROPS = (
+    "advisor_factor_dropped_quote",
+    "advisor_factor_dropped_not_one_line",
+    "advisor_factor_dropped_speaker",
+    "advisor_factor_dropped_over_cap",
+)
+_NOTE_DROPS = (
+    "not_enrolled_missing",
+    "not_enrolled_dropped_not_requested",
+    "not_enrolled_dropped_shape",
+    "not_enrolled_dropped_length",
+    "not_enrolled_dropped_facts",
+    "not_enrolled_dropped_masking",
+    "not_enrolled_dropped_unsafe_text",
+    "not_enrolled_dropped_unknown_reason",
+    "not_enrolled_dropped_ungrounded",
+    "not_enrolled_carried_dropped_ungrounded",
+)
+_NOTE_CORRECTIONS = (
+    "not_enrolled_lead_reason_unknown",
+    "not_enrolled_advisor_reason_unknown",
+    "not_enrolled_lead_reason_ungrounded",
+    "not_enrolled_advisor_reason_ungrounded",
+    "not_enrolled_side_corrected",
+)
+
+
+@dataclass
+class AdvisorFactors:
+    calls: int = 0
+    kept: int = 0
+    calls_with_one: int = 0
+    by_code: dict[str, int] = field(default_factory=dict)  # "none" for uncoded ones
+    by_speaker: dict[str, int] = field(default_factory=dict)  # advisor | lead
+    dropped: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def per_call(self) -> float | None:
+        return rate(self.kept, self.calls)
+
+
+def advisor_factors(records: Iterable[Mapping[str, Any]]) -> AdvisorFactors:
+    """Advisor factors over the analysed calls of an arm. The stored read never had them, so
+    nothing here is set against it."""
+    out = AdvisorFactors(dropped=dict.fromkeys(_FACTOR_DROPS, 0))
+    codes: Counter[str] = Counter()
+    speakers: Counter[str] = Counter()
+    for r in records:
+        for call in ready_calls(r):
+            out.calls += 1
+            mine = list(call.get("advisor_factors") or [])
+            out.kept += len(mine)
+            out.calls_with_one += bool(mine)
+            codes.update(str(f.get("category") or NONE_CODE) for f in mine)
+            speakers.update(str(f.get("quote_speaker")) for f in mine)
+            checks = call.get("checks") or {}
+            for key in _FACTOR_DROPS:
+                out.dropped[key] += int(checks.get(key, 0) or 0)
+    out.by_code = dict(sorted(codes.items()))
+    out.by_speaker = dict(sorted(speakers.items()))
+    return out
+
+
+@dataclass
+class NotEnrolledNotes:
+    leads: int = 0  # leads with at least one analysed call
+    written: int = 0  # notes a read wrote (one per call that wrote one)
+    leads_with_one: int = 0  # leads whose final state holds a note
+    by_side: dict[str, int] = field(default_factory=dict)  # of the leads' final notes
+    by_lead_reason: dict[str, int] = field(default_factory=dict)
+    by_advisor_reason: dict[str, int] = field(default_factory=dict)
+    by_confidence: dict[str, int] = field(default_factory=dict)
+    dropped: dict[str, int] = field(default_factory=dict)
+    corrected: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def share(self) -> float | None:
+        return rate(self.leads_with_one, self.leads)
+
+
+def not_enrolled_notes(records: Iterable[Mapping[str, Any]]) -> NotEnrolledNotes:
+    """The notes on why a lead has not enrolled, over the leads of an arm: counts by side and by
+    reason code of each lead's final note, and the drops and corrections code made on the way.
+    The stored read never had a note, so nothing here is set against it."""
+    out = NotEnrolledNotes(
+        dropped=dict.fromkeys(_NOTE_DROPS, 0), corrected=dict.fromkeys(_NOTE_CORRECTIONS, 0)
+    )
+    sides: Counter[str] = Counter()
+    lead_reasons: Counter[str] = Counter()
+    advisor_reasons: Counter[str] = Counter()
+    confidences: Counter[str] = Counter()
+    for r in records:
+        calls = ready_calls(r)
+        if not calls:
+            continue
+        out.leads += 1
+        for call in calls:
+            out.written += bool(call.get("not_enrolled"))
+            checks = call.get("checks") or {}
+            for key in _NOTE_DROPS:
+                out.dropped[key] += int(checks.get(key, 0) or 0)
+            for key in _NOTE_CORRECTIONS:
+                out.corrected[key] += int(checks.get(key, 0) or 0)
+        note = r.get("not_enrolled")
+        if isinstance(note, Mapping):
+            out.leads_with_one += 1
+            sides[str(note.get("side"))] += 1
+            if note.get("lead_reason") is not None:
+                lead_reasons[str(note["lead_reason"])] += 1
+            if note.get("advisor_reason") is not None:
+                advisor_reasons[str(note["advisor_reason"])] += 1
+            confidences[str(note.get("confidence"))] += 1
+    out.by_side = dict(sorted(sides.items()))
+    out.by_lead_reason = dict(sorted(lead_reasons.items()))
+    out.by_advisor_reason = dict(sorted(advisor_reasons.items()))
+    out.by_confidence = dict(sorted(confidences.items()))
     return out
 
 

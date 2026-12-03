@@ -33,6 +33,7 @@ import {
   reconcilePa,
   requestFilters,
   selectionFromFilters,
+  statusWords,
   withStatusSelection,
   type ListMode,
 } from "./leadsFilters";
@@ -157,6 +158,8 @@ export function LeadsList({ me, mode }: { me: Me; mode: ListMode }) {
         list={list}
         sort={sort}
         noneChecked={noneChecked}
+        status={statusWords(filters)}
+        othersActive={hasActiveFilters(withStatusSelection(filters, {}))}
         onSort={(k) => go(filters, k)}
         onClear={clear}
         onCheckAll={() => {
@@ -373,6 +376,8 @@ function Results({
   list,
   sort,
   noneChecked,
+  status,
+  othersActive,
   onSort,
   onClear,
   onCheckAll,
@@ -381,6 +386,10 @@ function Results({
   list: ListQuery;
   sort: LeadSort;
   noneChecked: boolean;
+  /** The chosen lead status in words, null when every status is shown. */
+  status: string | null;
+  /** Filters other than the lead status are on. */
+  othersActive: boolean;
   onSort: (k: LeadSort) => void;
   onClear: () => void;
   onCheckAll: () => void;
@@ -405,7 +414,30 @@ function Results({
   if (list.isPending) return <LoadingBlock rows={6} label="Loading leads" />;
   if (list.isError && !list.rows.length) return <ErrorBlock error={list.error} onRetry={() => void list.refetch()} />;
   if (!list.rows.length) {
-    return (
+    // the empty state names the chosen status, so "none here" is never read as "no leads at all"
+    return status ? (
+      <EmptyState
+        icon="search"
+        title={`No leads with the status ${status}`}
+        body={
+          othersActive
+            ? "Other filters are on too. Show every status, or clear the filters, to see more leads."
+            : "Choose another status, or show every status, to see more leads."
+        }
+        actions={
+          <>
+            <button type="button" className="btn" onClick={onCheckAll}>
+              Show every status
+            </button>
+            {othersActive ? (
+              <button type="button" className="btn" onClick={onClear}>
+                Clear filters
+              </button>
+            ) : null}
+          </>
+        }
+      />
+    ) : (
       <EmptyState
         icon="search"
         title="No leads match these filters"

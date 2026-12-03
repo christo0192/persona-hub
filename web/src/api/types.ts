@@ -308,6 +308,73 @@ export interface SkillGaps {
   gaps: GapEntry[];
 }
 
+/** Who an advisor factor's quote belongs to: the advisor's own line, or the lead's line that got
+ * no answer (something the advisor did not do). */
+export type QuoteSpeaker = "advisor" | "lead";
+
+/** Something the advisor said or failed to do on one call that made enrolling less likely
+ * (prompt v6.2). Never something the lead said: kept apart from `items`. */
+export interface AdvisorFactor {
+  factor_id: string;
+  call_id: string;
+  call_no: number | null;
+  call_started_at: IsoTime;
+  minute: number | null;
+  category: string | null;
+  label: string | null;
+  what: string;
+  quote: string;
+  quote_speaker: QuoteSpeaker;
+  is_primary: boolean;
+}
+
+/** A reason of the note: a taxonomy code with its label; code "none" is a reason that fits no
+ * category (label null). */
+export interface NotEnrolledReason {
+  code: string;
+  label: string | null;
+}
+
+/** One quote behind the note, assembled by the database from stored rows. */
+export interface NotEnrolledEvidence {
+  item_id?: string;
+  factor_id?: string;
+  call_id: string | null;
+  call_no: number | null;
+  call_started_at: IsoTime | null;
+  minute: number | null;
+  speaker: QuoteSpeaker;
+  what: string | null;
+  quote: string | null;
+  /** lead side only: the stored outcome of the advisor's reply to that objection */
+  outcome?: "advanced" | "pushback" | "neutral" | "unanswered" | null;
+}
+
+export type NotEnrolledSide = "lead" | "advisor" | "both" | "unclear";
+
+/** The AI's assessment of why the lead has not enrolled (docs/api.md "Why not enrolled"). */
+export interface NotEnrolledAssessment {
+  side: NotEnrolledSide;
+  lead_reason: NotEnrolledReason | null;
+  advisor_reason: NotEnrolledReason | null;
+  reasoning: string;
+  confidence: "high" | "medium" | "low";
+  stale: boolean;
+  call_id: string | null;
+  call_no: number | null;
+  call_started_at: IsoTime | null;
+  written_at: IsoTime | null;
+  model: string | null;
+  evidence: { lead: NotEnrolledEvidence[]; advisor: NotEnrolledEvidence[] };
+}
+
+/** open_lead.not_enrolled: null for an enrolled lead. */
+export interface NotEnrolled {
+  state: "lost" | "open";
+  assessment: NotEnrolledAssessment | null;
+  advisor_factors: AdvisorFactor[];
+}
+
 export interface ObjectionExchange {
   exchange_id: string;
   call_id: string | null;
@@ -447,6 +514,9 @@ export interface OpenLead {
   items: LeadItem[];
   /** Absent from a server older than migration 20261206001200. */
   skill_gaps?: SkillGaps | null;
+  /** Why the lead has not enrolled: null for an enrolled lead; absent from a server older than
+   * migration 20261207001300. */
+  not_enrolled?: NotEnrolled | null;
   exchanges: ObjectionExchange[];
   promises: LeadPromise[];
   calls: LeadCall[];
@@ -496,13 +566,30 @@ export interface MarkPromiseResult {
 // Personas
 // ---------------------------------------------------------------------------
 
+/** One app.persona_stat row: its day and its free-form figures. */
+export interface PersonaStatRow {
+  as_of: IsoDate;
+  stats: Record<string, Json>;
+}
+
+/**
+ * A persona's figures (private.persona_figures). `as_of` and `stats` are the main figure: the
+ * newest live row (written by the nightly job) once one exists, else the newest approved row (the
+ * earlier analysis's importer). `approved` is the approved row shown under a live figure; it is
+ * null when `kind` is "approved" (the main figure is that row) or no import ever ran.
+ */
+export interface PersonaFigures extends PersonaStatRow {
+  kind: "live" | "approved";
+  approved: PersonaStatRow | null;
+}
+
 export interface PersonaSummary {
   pid: PersonaCode;
   name: string;
   one_liner: string | null;
   portrait: string | null;
   tier: string | null;
-  stats: { as_of: IsoDate; stats: Record<string, Json> } | null;
+  stats: PersonaFigures | null;
   in_scope: { placed: number; provisional: number };
 }
 
@@ -527,7 +614,7 @@ export interface PersonaPage {
     mix_up_note: string | null;
     tier: string | null;
   };
-  stats: { as_of: IsoDate; stats: Record<string, Json> } | null;
+  stats: PersonaFigures | null;
   approaches_as_of: IsoDate | null;
   approaches: {
     objection_theme: string;

@@ -45,6 +45,15 @@
       "categories": [
         {"id": "OUT_E01", "name": "Bigger company", "definition": "move to a larger firm", "includes": "large firm", "excludes": "same firm"}
       ]
+    },
+    "advisor_factors": {
+      "label": "Advisor factor",
+      "definition": "something the advisor said or did not do on the call that made enrolling less likely",
+      "categories": [
+        {"id": "ADV_E01", "name": "Question left open", "definition": "the lead asked something and got no answer", "includes": "a question passed over", "excludes": "a question answered later in the call"},
+        {"id": "ADV_E02", "name": "Pushed too soon", "definition": "asked for payment before the lead was ready", "includes": "pay today", "excludes": "a fee asked about by the lead"},
+        {"id": "ADV_E03", "name": "Wrong fit offered", "definition": "offered a plan that does not match what the lead said", "includes": "a track the lead ruled out", "excludes": "a plan the lead asked for"}
+      ]
     }
   }
 }

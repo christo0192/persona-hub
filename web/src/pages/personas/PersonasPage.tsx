@@ -1,9 +1,10 @@
 /**
  * Personas (/personas): api.personas(). Every persona with its mark and one-liner, the caller's
- * placed and provisional counts, the latest statistics row (app.persona_stat), and the groups of
- * leads not placed in a persona. Names and text come only from the database.
+ * placed and provisional counts, its figures (the live ones once the nightly job writes them, with
+ * the approved analysis under each, else the approved ones), and the groups of leads not placed in
+ * a persona. Names and text come only from the database.
  */
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { usePersonaNames } from "../../api/queries";
 import type { Me, PersonaSummary, PersonasResult } from "../../api/types";
 import { tipAttr } from "../../components/charts";
@@ -11,9 +12,9 @@ import { DataTable, type Column } from "../../components/DataTable";
 import { PageHeader } from "../../components/PageHeader";
 import { GROUP_SHORT, PersonaChip } from "../../components/PersonaMark";
 import { EmptyState, ErrorBlock, LoadingBlock } from "../../components/States";
-import { fmt, shortDay } from "../../lib/format";
+import { fmt } from "../../lib/format";
 import { useCurrentUser } from "../../shell/MeContext";
-import { approvedLineAll, ratePct, readStats } from "./personaStats";
+import { approvedLineAll, approvedRow, figuresNote, isLive, ratePct, readStats, underRow, type KnownStats } from "./personaStats";
 import "../../styles/lists.css";
 
 type SortKey = "code" | "placed" | "provisional" | "leads" | "rate";
@@ -82,10 +83,12 @@ function PersonasBody({ me, data }: { me: Me; data: PersonasResult }) {
   const provisional = groups.find((g) => g.code === "PROV")?.leads ?? 0;
   const notPlaced = groups.reduce((a, g) => a + g.leads, 0);
   const withStats = data.personas.some((p) => p.stats);
-  const asOf = data.personas.map((p) => p.stats?.as_of).filter((d): d is string => !!d).sort().pop();
+  const anyLive = data.personas.some((p) => isLive(p.stats));
+  const note = figuresNote(data.personas.map((p) => p.stats));
   const maxPlaced = Math.max(1, ...data.personas.map((p) => p.in_scope.placed));
-  // the importer's rows for the as-of day: say so when fewer of their leads are in the lead list
-  const approved = approvedLineAll(data.personas.map((p) => p.stats));
+  // the approved analysis's rows (under a live figure or the main one): say so when fewer of their
+  // leads are in the lead list
+  const approved = approvedLineAll(data.personas.map((p) => approvedRow(p.stats)));
 
   if (!data.personas.length) {
     return <EmptyState page icon="info" title="No personas yet" body="Personas appear here once they are approved and loaded." />;
@@ -121,17 +124,35 @@ function PersonasBody({ me, data }: { me: Me; data: PersonasResult }) {
   ];
   if (withStats) {
     columns.push(
-      { id: "leads", header: "All leads", num: true, sortKey: "leads", cell: (p) => <StatNum v={readStats(p.stats?.stats).leads} /> },
-      { id: "enr", header: "Enrolled", num: true, cell: (p) => <StatNum v={readStats(p.stats?.stats).enrolled} /> },
+      {
+        id: "leads",
+        header: "All leads",
+        num: true,
+        sortKey: "leads",
+        cell: (p) => (
+          <Figure p={p} anyLive={anyLive} pick={(s) => s.leads} show={(v) => <StatNum v={v} />} testId={`leads-${p.pid}`} />
+        ),
+      },
+      {
+        id: "enr",
+        header: "Enrolled",
+        num: true,
+        cell: (p) => <Figure p={p} anyLive={anyLive} pick={(s) => s.enrolled} show={(v) => <StatNum v={v} />} />,
+      },
       {
         id: "rate",
         header: "Enrolment rate",
         num: true,
         sortKey: "rate",
-        cell: (p) => {
-          const r = readStats(p.stats?.stats).rate;
-          return r == null ? <span className="muted">No rate</span> : <span className="num">{ratePct(r)}</span>;
-        },
+        cell: (p) => (
+          <Figure
+            p={p}
+            anyLive={anyLive}
+            pick={(s) => s.rate}
+            show={(r) => (r == null ? <span className="muted">No rate</span> : <span className="num">{ratePct(r)}</span>)}
+            words={(r) => (r == null ? "no rate" : ratePct(r))}
+          />
+        ),
       },
     );
   }
@@ -154,7 +175,7 @@ function PersonasBody({ me, data }: { me: Me; data: PersonasResult }) {
             <h2 id="all-personas-h">All personas</h2>
             <p className="card-s">
               {words.cap} placed on evidence, and provisional: best fit, not counted.
-              {withStats && asOf ? ` All leads, enrolled and rate are for every lead, as of ${shortDay(asOf)}.` : " Figures for every lead appear after the nightly statistics run."}
+              {withStats && note ? ` ${note}` : " Figures for every lead appear after the nightly statistics run."}
             </p>
           </div>
         </div>
@@ -184,4 +205,41 @@ function PersonasBody({ me, data }: { me: Me; data: PersonasResult }) {
 
 function StatNum({ v }: { v: number | null }) {
   return v == null ? <span className="muted">None</span> : <span className="num">{fmt(v)}</span>;
+}
+
+/**
+ * One figure cell: the main figure, and once live figures exist, one quiet line under it that
+ * says in words what the approved analysis had ("Approved: 1,200"), or that the main figure is
+ * still the approved one when this persona has no live row yet. Without live figures the cell is
+ * the figure alone, as before.
+ */
+function Figure({
+  p,
+  anyLive,
+  pick,
+  show,
+  words = (v) => (v == null ? "none" : fmt(v)),
+  testId,
+}: {
+  p: PersonaSummary;
+  anyLive: boolean;
+  pick: (s: KnownStats) => number | null;
+  show: (v: number | null) => ReactNode;
+  words?: (v: number | null) => string;
+  testId?: string;
+}) {
+  const main = show(pick(readStats(p.stats?.stats)));
+  if (!anyLive || !p.stats) return <>{main}</>;
+  const under = underRow(p.stats);
+  const line = isLive(p.stats) ? (under ? `Approved: ${words(pick(readStats(under.stats)))}` : null) : "Approved analysis, no live figure yet";
+  return (
+    <>
+      {main}
+      {line ? (
+        <span className="cs" data-testid={testId ? `${testId}-approved` : undefined}>
+          {line}
+        </span>
+      ) : null}
+    </>
+  );
 }

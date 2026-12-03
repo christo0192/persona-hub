@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { AppError } from "../../api/errors";
-import type { GapItem, LeadCard, LeadItem, OpenLead, PersonaPage, SkillGaps } from "../../api/types";
+import type { AdvisorFactor, GapItem, LeadCard, LeadItem, NotEnrolled, NotEnrolledAssessment, OpenLead, PersonaPage, SkillGaps } from "../../api/types";
 import { writeGate } from "../../state/writeGate";
 import { ME, fakeApi, renderApp } from "../../test/fakes";
 
@@ -426,5 +426,158 @@ describe("promises on the lead page", () => {
     open(lead({}), { me: () => ({ ...ME, maintenance: true }) });
     const card = await screen.findByTestId("lead-promises");
     await waitFor(() => expect(within(card).getByRole("button", { name: "Mark as sent" })).toBeDisabled());
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Why the lead has not enrolled (docs/api.md "Why not enrolled"): every state, and the advisor's
+// side call by call, apart from what the lead said
+// ---------------------------------------------------------------------------
+
+const factor = (id: string, n: number, day: string, over: Partial<AdvisorFactor> = {}): AdvisorFactor => ({
+  factor_id: id,
+  call_id: `C-SYN-9-${n}`,
+  call_no: n,
+  call_started_at: `${day}T06:00:00+00:00`,
+  minute: 7,
+  category: "ADV_C01",
+  label: "Synthetic advisor factor",
+  what: `Synthetic factor ${id}`,
+  quote: `Synthetic advisor quote ${id}`,
+  quote_speaker: "advisor",
+  is_primary: false,
+  ...over,
+});
+
+const ASSESSMENT: NotEnrolledAssessment = {
+  side: "both",
+  lead_reason: { code: "OBJ_C01", label: "Synthetic fee objection" },
+  advisor_reason: { code: "ADV_C01", label: "Synthetic advisor factor" },
+  reasoning: "Synthetic reasoning: the fee weighs on the lead and a question went unanswered.",
+  confidence: "medium",
+  stale: false,
+  call_id: "C-SYN-9-3",
+  call_no: 3,
+  call_started_at: "2026-11-28T06:00:00+00:00",
+  written_at: "2026-11-28T09:00:00+00:00",
+  model: "synthetic-model",
+  evidence: {
+    lead: [
+      {
+        item_id: "o1",
+        call_id: "C-SYN-9-2",
+        call_no: 2,
+        call_started_at: "2026-11-20T06:00:00+00:00",
+        minute: 4,
+        speaker: "lead",
+        what: "fee too high",
+        quote: "Synthetic lead fee quote",
+        outcome: "pushback",
+      },
+    ],
+    advisor: [
+      {
+        factor_id: "f1",
+        call_id: "C-SYN-9-3",
+        call_no: 3,
+        call_started_at: "2026-11-28T06:00:00+00:00",
+        minute: 7,
+        speaker: "lead",
+        what: "question left open",
+        quote: "Synthetic unanswered lead question",
+      },
+    ],
+  },
+};
+
+function withNote(not_enrolled: NotEnrolled | null | undefined, over: Partial<OpenLead["lead"]> = {}): OpenLead {
+  const base = lead({ situation: "Synthetic situation." }, { not_enrolled });
+  return { ...base, lead: { ...base.lead, ...over } };
+}
+
+describe("why the lead has not enrolled", () => {
+  it("shows a lost lead's assessment: side in words, reasons, reasoning, AI marking, evidence with links", async () => {
+    open(
+      withNote(
+        { state: "lost", assessment: ASSESSMENT, advisor_factors: [factor("f1", 3, "2026-11-28", { quote_speaker: "lead", is_primary: true })] },
+        { status_bucket: "ni", stage: "lost" },
+      ),
+    );
+    const section = await screen.findByTestId("not-enrolled");
+    expect(within(section).getByRole("heading", { name: "Why this lead was lost" })).toBeInTheDocument();
+    expect(within(section).getByTestId("ne-side")).toHaveTextContent("Both");
+    const reasons = within(section).getByTestId("ne-reasons");
+    expect(reasons).toHaveTextContent("On the lead's sideSynthetic fee objection");
+    expect(reasons).toHaveTextContent("On the advisor's sideSynthetic advisor factor");
+    expect(within(section).getByTestId("ne-reasoning")).toHaveTextContent("Synthetic reasoning: the fee weighs");
+    expect(within(section).getByTestId("ne-ai")).toHaveTextContent("AI assessment, medium confidence. Written on 28 Nov, after call 3.");
+    expect(within(section).queryByTestId("ne-stale")).not.toBeInTheDocument();
+    const leadEv = within(section).getByTestId("ne-ev-lead");
+    expect(leadEv).toHaveTextContent("The lead said“Synthetic lead fee quote”Call 2, 20 Nov, minute 4. Advisor's reply: Pushed back");
+    expect(within(leadEv).getByRole("link", { name: "Call 2, 20 Nov, minute 4" })).toHaveAttribute("href", "/calls/C-SYN-9-2");
+    const adv = within(section).getByTestId("ne-ev-advisor");
+    expect(adv).toHaveTextContent("The lead said, and got no answer“Synthetic unanswered lead question”Call 3, 28 Nov, minute 7");
+    expect(within(adv).getByRole("link", { name: "Call 3, 28 Nov, minute 7" })).toHaveAttribute("href", "/calls/C-SYN-9-3");
+  });
+
+  it("heads an open lead differently and has a plain empty state before the first assessment", async () => {
+    open(withNote({ state: "open", assessment: null, advisor_factors: [] }));
+    const section = await screen.findByTestId("not-enrolled");
+    expect(within(section).getByRole("heading", { name: "What is holding this lead back" })).toBeInTheDocument();
+    expect(within(section).getByTestId("ne-empty")).toHaveTextContent("No assessment yet. It is written when the next call is analysed.");
+    expect(screen.getByTestId("advisor-side-empty")).toHaveTextContent("Nothing found on the advisor's side on the calls so far");
+  });
+
+  it("says when the calls do not make it clear (the model named no reason) and marks a stale assessment", async () => {
+    const unclear = { ...ASSESSMENT, side: "unclear" as const, lead_reason: null, advisor_reason: null, stale: true, evidence: { lead: [], advisor: [] } };
+    open(withNote({ state: "open", assessment: unclear, advisor_factors: [] }));
+    const section = await screen.findByTestId("not-enrolled");
+    expect(within(section).getByTestId("ne-side")).toHaveTextContent("Not clear from the calls");
+    expect(within(section).getByTestId("ne-reasons")).toHaveTextContent("On the lead's sideNothing named");
+    expect(within(section).getByTestId("ne-reasons")).toHaveTextContent("On the advisor's sideNothing named");
+    expect(within(section).getByTestId("ne-stale")).toHaveTextContent("Not updated after the latest call");
+    expect(within(section).queryByTestId("ne-ev-lead")).not.toBeInTheDocument();
+    expect(within(section).queryByTestId("ne-ev-advisor")).not.toBeInTheDocument();
+  });
+
+  it("shows nothing about not enrolling for an enrolled lead", async () => {
+    open(withNote(null, { enrolled: true, stage: "enrolled" }));
+    await screen.findByTestId("lead-overview");
+    expect(screen.queryByTestId("not-enrolled")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("advisor-side")).not.toBeInTheDocument();
+    expect(screen.queryByText(/holding this lead back|was lost/)).not.toBeInTheDocument();
+  });
+
+  it("shows nothing for an enrolled lead even if a note arrives", async () => {
+    open(withNote({ state: "open", assessment: ASSESSMENT, advisor_factors: [factor("f1", 3, "2026-11-28")] }, { enrolled: true }));
+    await screen.findByTestId("lead-overview");
+    expect(screen.queryByTestId("not-enrolled")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("advisor-side")).not.toBeInTheDocument();
+  });
+
+  it("shows nothing when the server is older than the note", async () => {
+    open(lead({ situation: "Synthetic situation." }));
+    await screen.findByTestId("lead-overview");
+    expect(screen.queryByTestId("not-enrolled")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("advisor-side")).not.toBeInTheDocument();
+  });
+
+  it("lists the advisor's side call by call under its own heading, never under what the lead said", async () => {
+    const factors = [
+      factor("f3", 3, "2026-11-28", { is_primary: true }),
+      factor("f4", 3, "2026-11-28", { quote_speaker: "lead", category: null, label: null, minute: null }),
+      factor("f2", 2, "2026-11-20"),
+    ];
+    open(withNote({ state: "open", assessment: null, advisor_factors: factors }));
+    const section = await screen.findByTestId("advisor-side");
+    expect(within(section).getByRole("heading", { name: "What the advisor said or did not do, by call" })).toBeInTheDocument();
+    const calls = within(section).getAllByTestId("advisor-call");
+    expect(calls.map((c) => within(c).getByRole("heading").textContent)).toEqual(["Call 3, 28 Nov", "Call 2, 20 Nov"]);
+    const rows = within(calls[0] as HTMLElement).getAllByTestId("advisor-factor");
+    expect(rows[0]).toHaveTextContent("Synthetic advisor factorSynthetic factor f3The advisor said“Synthetic advisor quote f3”Minute 7. Main one");
+    expect(rows[1]).toHaveTextContent("Not taggedSynthetic factor f4The lead said, and got no answer“Synthetic advisor quote f4”");
+    expect(within(section).getByText("AI assessment of each call, not something the lead said.")).toBeInTheDocument();
+    // what the lead said holds none of them
+    expect(within(screen.getByTestId("lead-items")).queryByText(/Synthetic advisor quote/)).not.toBeInTheDocument();
   });
 });

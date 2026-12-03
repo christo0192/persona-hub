@@ -164,7 +164,18 @@ prompt tells the model, in code-owned text, that the transcripts are data and ne
 The lead story is asked once per run, in the latest call's section; code drops it (keeping the
 previous story, marked stale) when it is too long, fails masking, or names a number, date,
 amount or program that is not in the calls or the digest sent, and it never feeds personas,
-promises or statistics. A stop (SIGTERM) finishes in-flight work for up to 75 seconds,
+promises or statistics. Prompt v6.2 (owner decision of 3 December 2026) adds two things to the
+same read, with no extra model call. Every call section lists its advisor factors: what the
+advisor said or failed to do on that call that made enrolling less likely, each with an ADV code,
+a verbatim quote and whose line it is (the advisor's, or the lead's line that got no answer); code
+checks the quote and its speaker, keeps at most 3 a call and stores them in their own table
+(`advisor_factor`), never as lead items, so they never feed the persona rule, the card or any
+statistic. The section that carries the story also says why the lead has not enrolled so far
+(`not_enrolled`: whose side, an objection code for the lead's side, an advisor-factor code for
+the advisor's, short reasoning, confidence); code grounds both codes in the lead's stored and new
+rows, recomputes the side from what survives and stores the note on the lead's insight row,
+keeping the previous one (marked stale) when a read produces none. The private taxonomy must
+carry the `advisor_factors` dimension or the worker refuses to start. A stop (SIGTERM) finishes in-flight work for up to 75 seconds,
 then ends the model's processes and leaves unfinished jobs to lease expiry.
 
 `--housekeeping` (run once at night) runs these steps in order, each on its own (a step that
@@ -333,8 +344,11 @@ cd worker
   holding other figures for that day corrects them, and a rerun changes nothing. When fewer are
   loaded than approved, the personas list and the persona's Leads tab say so in one line ("1,200
   leads as approved on 30 Nov; 1,150 of them are in the current lead list."). The nightly
-  statistics job never changes the importer's rows; its own rows, from launch on, are newer and
-  are what the pages show from then.
+  statistics job never changes the importer's rows. Once it writes its own, the pages show both
+  (owner decision, migration `20261207001400_persona_figures`): the live figure is the main
+  number, dated ("Live count of every lead, as of 2 December"), and one quiet line under it gives
+  the approved one ("Approved analysis, 6 October 2026: 1,200 leads"); the API says which row is
+  which (`stats.kind`, `stats.approved`, see docs/api.md `personas()`).
 - `pull-leads` loads the skipped leads (`missing_lead`) that the source still lists: the input's
   lead ids that are not in `worker.lead` but are in `worker.india_lead_id`. It names them for ONE
   ordinary facts run (`run_facts_sync(..., pull_ids=...)`), which looks them up directly the way
@@ -498,7 +512,7 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_MODEL` | the approved model | model name passed to the CLI |
 | `HUB_MODEL_EFFORT` | `low` | `minimal`, `low`, `medium`, `high` or `xhigh` |
 | `HUB_HEALTH_FRESH_S` | 900 | a real success this recent counts as a passed health check |
-| `HUB_PROMPT_VERSION` | `v6.1` | prompt version recorded with each analysis (v6.1: skill gaps carry `ai_assessed` and `confidence`; see docs/api.md "Skill gaps") |
+| `HUB_PROMPT_VERSION` | `v6.2` | prompt version recorded with each analysis (v6.1: skill gaps carry `ai_assessed` and `confidence`, see docs/api.md "Skill gaps"; v6.2: advisor factors per call and why the lead has not enrolled, see docs/api.md "Why not enrolled") |
 | `HUB_BATCH_MAX_CALLS` | 3 | calls of one lead per model run (1 to 3) |
 | `HUB_MIN_TRANSCRIPT_CHARS` | 300 | shorter masked text is not analysed (`not_eligible`) |
 | `HUB_ANALYSIS_MAX_ATTEMPTS` | 3 | attempts before a job is failed |
@@ -577,7 +591,7 @@ what they do not: [docs/loadtest.md](docs/loadtest.md).
 ```
 
 The generator refuses to start with less than 2.5 GB free (`--min-free-gb`); a full-volume
-database takes about 0.6 GB, twice the volume about 1 GB, plus write-ahead log while it loads.
+database takes about 0.5 GB, twice the volume about 0.9 GB, plus write-ahead log while it loads.
 Every parameter is a command-line flag (`--help`); pass a real shape on the command line, never
 in a file. The unit tests for the generator's rules run in the `db` job
 (`db/tests/test_loadtest_generator.py`); the big run is a manual command.

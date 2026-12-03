@@ -112,8 +112,11 @@ def lead_tables(su: psycopg.Connection, lead_id: str = LEAD) -> dict[str, list[t
         "persona": rows(su, "select * from private.lead_persona where lead_id = %s", lead_id),
         "insight": rows(
             su, "select lead_id, card, placement, model, prompt_version, taxonomy_version, rules_version,"
-            " source_calls, analysed_through, analysed_at from private.lead_insight"
+            " source_calls, analysed_through, analysed_at, not_enrolled from private.lead_insight"
             " where lead_id = %s", lead_id
+        ),
+        "advisor_factor": rows(
+            su, "select * from private.advisor_factor where lead_id = %s order by factor_id", lead_id
         ),
         "history": rows(
             su, "select lead_id, analysed_at, card, placement from private.lead_insight_history"

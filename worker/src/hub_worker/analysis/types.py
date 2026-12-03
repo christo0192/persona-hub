@@ -9,7 +9,7 @@ from datetime import date, datetime
 from enum import StrEnum
 from typing import Any
 
-from hub_worker.analysis.rows import LeadItemRow, WriteSet
+from hub_worker.analysis.rows import AdvisorFactorRow, LeadItemRow, WriteSet
 
 # Source ids are used inside row keys; refuse anything that could break a key or a log line.
 _ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -102,6 +102,10 @@ class LeadState:
     qualified_at: datetime | None = None  # first call over 5 minutes (facts)
     sale_date: date | None = None
     previous_card: Mapping[str, Any] | None = None
+    # prompt v6.2: the lead's stored advisor factors (never items of the lead) and the stored
+    # note on why the lead has not enrolled (lead_insight.not_enrolled)
+    advisor_factors: tuple[AdvisorFactorRow, ...] = ()
+    previous_not_enrolled: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         check_id("lead_id", self.lead_id)
@@ -112,6 +116,9 @@ class LeadState:
         for it in self.items:
             if it.lead_id != self.lead_id:
                 raise ValueError("an item of another lead was passed in the lead state")
+        for f in self.advisor_factors:
+            if f.lead_id != self.lead_id:
+                raise ValueError("an advisor factor of another lead was passed in the lead state")
 
 
 class Outcome(StrEnum):

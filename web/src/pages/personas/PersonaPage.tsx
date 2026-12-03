@@ -25,7 +25,17 @@ import { leadsHref } from "../../lib/leadsLink";
 import { useCurrentUser } from "../../shell/MeContext";
 import { leadHref } from "../leads/cells";
 import { leadColumns } from "../leads/LeadsList";
-import { allLeadsSub, approvedLine, ratePct, readStats } from "./personaStats";
+import {
+  allLeadsSub,
+  approvedEnrolledLine,
+  approvedLeadsLine,
+  approvedLine,
+  approvedRow,
+  isLive,
+  ratePct,
+  readStats,
+  underRow,
+} from "./personaStats";
 import { scopeWords } from "./PersonasPage";
 import "../../styles/lists.css";
 
@@ -125,9 +135,16 @@ function PersonaBody({ me, data }: { me: Me; data: PersonaPageData }) {
   const [params, setParams] = useSearchParams();
   const tab = TABS.some((t) => t.id === params.get("tab")) ? (params.get("tab") as string) : "overview";
   const words = scopeWords(me.role);
-  const s = readStats(data.stats?.stats);
-  // the importer's row for the as-of day: say so when fewer of its leads are in the lead list
-  const approved = data.stats ? approvedLine(data.stats.as_of, s) : null;
+  const f = data.stats;
+  const live = isLive(f);
+  const s = readStats(f?.stats);
+  // once live figures exist: the approved analysis, one quiet line under each live figure
+  const under = underRow(f);
+  const underLeads = under ? approvedLeadsLine(under) : null;
+  const underRate = under ? approvedEnrolledLine(under) : null;
+  // the approved analysis's row (wherever it is): say so when fewer of its leads are in the lead list
+  const appr = approvedRow(f);
+  const approved = appr ? approvedLine(appr.as_of, readStats(appr.stats)) : null;
 
   return (
     <div data-testid="persona-page">
@@ -152,13 +169,39 @@ function PersonaBody({ me, data }: { me: Me; data: PersonaPageData }) {
         <Stat
           label="All leads"
           value={s.leads ?? "None yet"}
-          sub={data.stats ? allLeadsSub(data.stats.as_of, s.newMethod) : "After the nightly statistics run"}
+          sub={
+            f ? (
+              <>
+                {allLeadsSub(f.as_of, s.newMethod, live)}
+                {underLeads ? (
+                  <span className="cs" data-testid="stat-all-approved">
+                    {underLeads}
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              "After the nightly statistics run"
+            )
+          }
           testId="stat-all"
         />
         <Stat
           label="Enrolment rate"
           value={s.rate == null ? "No rate" : ratePct(s.rate)}
-          sub={s.enrolled != null && s.leads != null ? `${fmt(s.enrolled)} of ${fmt(s.leads)} enrolled` : "Not computed yet"}
+          sub={
+            s.enrolled != null && s.leads != null ? (
+              <>
+                {`${live ? "Live: " : ""}${fmt(s.enrolled)} of ${fmt(s.leads)} enrolled`}
+                {underRate ? (
+                  <span className="cs" data-testid="stat-rate-approved">
+                    {underRate}
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              "Not computed yet"
+            )
+          }
           testId="stat-rate"
         />
       </StatBand>

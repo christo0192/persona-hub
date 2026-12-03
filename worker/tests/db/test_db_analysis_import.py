@@ -102,11 +102,15 @@ def test_reference_content_needs_an_administrator_and_shows_a_diff(world, su, wc
     n_labels = su.execute(
         "select count(*) from app.taxonomy_label where taxonomy_version = 'example-taxonomy-1'"
     ).fetchone()[0]
-    assert n_labels == 13
+    assert n_labels == 16  # 13, and the 3 advisor-factor codes of prompt v6.2
+    kinds = su.execute(
+        "select code, kind from app.taxonomy_label where code like 'ADV%' order by code"
+    ).fetchall()
+    assert kinds == [(f"ADV_E0{n}", "advisor_factor") for n in (1, 2, 3)]
 
     code, out = world["run"]("reference", "--admin-url", world["admin"])
     assert line(out, "app.persona:").startswith("app.persona: 0 added, 0 changed, 4 unchanged")
-    assert line(out, "app.taxonomy_label:").startswith("app.taxonomy_label: 0 added, 0 changed, 13 unchanged")
+    assert line(out, "app.taxonomy_label:").startswith("app.taxonomy_label: 0 added, 0 changed, 16 unchanged")
 
     extras = world["tmp"] / "analysis_import_persona_extras.json"
     data = json.loads(extras.read_text(encoding="utf-8"))
@@ -158,6 +162,28 @@ def test_the_load_end_to_end_and_read_back_through_the_api(world, su):
     ]  # fmt: skip
     (x,) = page["exchanges"]
     assert x["objection_theme"] == "OBJ_E01" and x["advisor_reply_summary"].startswith("Invented summary")
+    # the importer keys each exchange by its objection item's id, so the evidence of a note on why
+    # the lead has not enrolled finds the stored outcome of the reply (migration 20261207001300),
+    # from the item's own copy or, without it, from the exchange
+    (obj,) = [i for i in page["items"] if i["kind"] == "objection"]
+    assert obj["item_id"] == x["exchange_id"] and obj["detail"]["outcome"] == x["outcome"] == "unanswered"
+    note = {"side": "lead", "lead_reason": "OBJ_E01", "advisor_reason": None, "reasoning": "Invented.",
+            "confidence": "low", "as_of_call_id": "EXC-990007-2", "stale": False}  # fmt: skip
+    with su.transaction(force_rollback=True):
+        su.execute(
+            "update private.lead_insight set not_enrolled = %s where lead_id = '990007'", [Jsonb(note)]
+        )
+        (ev,) = su.execute("select private.not_enrolled_note('990007')").fetchone()[0]["assessment"][
+            "evidence"
+        ]["lead"]
+        assert (ev["item_id"], ev["outcome"]) == (x["exchange_id"], "unanswered")
+        su.execute(
+            "update private.lead_item set detail = detail - 'outcome' where item_id = %s", [x["exchange_id"]]
+        )
+        (ev,) = su.execute("select private.not_enrolled_note('990007')").fetchone()[0]["assessment"][
+            "evidence"
+        ]["lead"]
+        assert ev["outcome"] == "unanswered"  # through the join on exchange_id = item_id
     assert page["promises"] == []
 
     prov = leader.call("open_lead", p_lead_id="990025")

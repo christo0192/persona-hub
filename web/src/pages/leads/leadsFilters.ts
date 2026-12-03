@@ -145,6 +145,23 @@ export function filtersFromSelection(
   return { statuses };
 }
 
+/** "A", "A or B", "A, B or C", "A, B or 3 other statuses". */
+function orWords(words: string[]): string {
+  if (words.length <= 1) return words[0] ?? "";
+  if (words.length > 3) return `${words.slice(0, 2).join(", ")} or ${words.length - 2} other statuses`;
+  return `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`;
+}
+
+/**
+ * The chosen lead status in plain words, for the empty state ("Not interested", "Follow up or
+ * Interested", or the exact statuses when single boxes are checked); null when no status is chosen.
+ */
+export function statusWords(filters: Pick<LeadFilters, "buckets" | "statuses">): string | null {
+  if (filters.statuses?.length) return orWords(filters.statuses);
+  if (filters.buckets?.length) return orWords(filters.buckets.map((b) => BUCKET_LABEL[b]));
+  return null;
+}
+
 /** Replaces the status part of the filters with what the boxes say. */
 export function withStatusSelection(filters: LeadFilters, status: Pick<LeadFilters, "buckets" | "statuses">): LeadFilters {
   const out: LeadFilters = { ...filters };

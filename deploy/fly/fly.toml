@@ -6,7 +6,7 @@
 # `app` is the name chosen when the app is created; the deploy workflow passes the repository
 # variable FLY_APP with --app, which wins over this line.
 app = "persona-hub-worker"
-primary_region = "bom"
+primary_region = "sin"
 
 # A stop (deploy, restart) sends SIGTERM; the worker stops claiming, gives in-flight model calls
 # up to 75 s (HUB_DRAIN_TIMEOUT_S) and exits. 90 s leaves room before Fly kills the process.
@@ -39,7 +39,7 @@ kill_timeout = 90
 
 # The volume: /data/codex (the model CLI's login, user codexrun only) and /data/private (the
 # private prompt, taxonomy, rules and word lists, user hub only). Created once with
-# `fly volumes create hub_data --region bom --size 1`; one volume, one machine.
+# `fly volumes create hub_data --region sin --size 1`; one volume, one machine.
 [mounts]
   source = "hub_data"
   destination = "/data"
