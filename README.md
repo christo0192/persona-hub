@@ -701,7 +701,8 @@ command line, copied from `tools/deploy/env.example`; they never print a secret)
 - **Cloudflare**: the web app on Pages with a strict Content-Security-Policy (`web/public/_headers`,
   the Supabase origin filled in at build time; `npm run e2e:csp` runs the end-to-end tests
   against a production-style build under that policy), and a cron Worker
-  (`deploy/cloudflare/cron/`) that starts the worker at 07:55 and 22:55 IST and checks it hourly.
+  (`deploy/cloudflare/cron/`) that starts the worker at 07:55 and 22:55 IST and checks it hourly,
+  all from one cron trigger (the free plan allows only a few per account).
 
 ## What is built and what is not
 

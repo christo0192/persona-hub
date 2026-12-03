@@ -4,11 +4,52 @@
 
 export type Task = "start-day" | "check" | "start-housekeeping";
 
-export const CRONS: Record<string, Task> = {
-  "25 2 * * *": "start-day", // 07:55 IST
-  "35 2-15 * * *": "check", // 08:05 to 21:05 IST
-  "25 17 * * *": "start-housekeeping", // 22:55 IST
-};
+/**
+ * The Worker's one cron trigger (wrangler.toml `crons`), in UTC. A Cloudflare account on the
+ * free plan has only a few cron triggers in all, so the three tasks share this one expression.
+ * It fires at 02:25, 02:35, 03:25, 03:35, ... 17:25, 17:35 UTC (32 moments a day). The task is
+ * chosen from the event's scheduled time (`taskAt`), never from the expression; the 16 moments
+ * that are no task's do nothing.
+ */
+export const CRON = "25,35 2-17 * * *";
+
+/**
+ * The task at each UTC "HH:MM"; at any other moment there is none. These moments are fixed here,
+ * in UTC, as the three cron expressions fixed them before; WORK_START / WORK_STOP do not move
+ * them (they only decide, as before, whether a check moment falls in working hours).
+ */
+export const SCHEDULE: Readonly<Record<string, Task>> = Object.freeze({
+  "02:25": "start-day", // 07:55 IST
+  "02:35": "check", // 08:05 IST
+  "03:35": "check",
+  "04:35": "check",
+  "05:35": "check",
+  "06:35": "check",
+  "07:35": "check",
+  "08:35": "check",
+  "09:35": "check",
+  "10:35": "check",
+  "11:35": "check",
+  "12:35": "check",
+  "13:35": "check",
+  "14:35": "check",
+  "15:35": "check", // 21:05 IST
+  "17:25": "start-housekeeping", // 22:55 IST
+});
+
+/** "HH:MM" in UTC for a moment; seconds and milliseconds are ignored. */
+export function utcClock(at: Date): string {
+  return `${String(at.getUTCHours()).padStart(2, "0")}:${String(at.getUTCMinutes()).padStart(2, "0")}`;
+}
+
+/**
+ * The task for a cron event, from its scheduled time (`controller.scheduledTime`: the planned
+ * moment, also when Cloudflare delivers the event late), matched to the minute in UTC; null when
+ * no task is due then.
+ */
+export function taskAt(scheduled: Date): Task | null {
+  return SCHEDULE[utcClock(scheduled)] ?? null;
+}
 
 const IST_OFFSET_MIN = 330;
 
@@ -27,16 +68,6 @@ export function clockMinutes(hhmm: string): number {
 export function inWorkingHours(at: Date, start: string, stop: string): boolean {
   const t = istMinutes(at);
   return t >= clockMinutes(start) && t < clockMinutes(stop);
-}
-
-/** The task for a cron run: by its expression, else by the time of day. */
-export function taskFor(cron: string, at: Date, start: string, stop: string): Task {
-  const known = CRONS[cron];
-  if (known) return known;
-  const t = istMinutes(at);
-  if (t >= clockMinutes(start) - 10 && t < clockMinutes(start)) return "start-day";
-  if (inWorkingHours(at, start, stop)) return "check";
-  return "start-housekeeping";
 }
 
 export interface MachineCheck {
