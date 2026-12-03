@@ -10,7 +10,7 @@ import { Icon } from "../../components/Icon";
 import { StatusDot } from "../../components/StatusDot";
 import { StoryBlock } from "../../components/StoryBlock";
 import { fmt, pl, shortDay, shortDayOf, timeIst } from "../../lib/format";
-import { ANALYSIS_STATE, duration, ITEM_KINDS, itemWhere, OUTCOME, storyView } from "./logic";
+import { ANALYSIS_STATE, CALL_LIST_LIMIT, callsNote, duration, ITEM_KINDS, itemWhere, OUTCOME, storyView } from "./logic";
 
 export function LeadOverview({ data }: { data: OpenLead }) {
   const { labels } = useTaxonomyLabels();
@@ -28,7 +28,7 @@ export function LeadOverview({ data }: { data: OpenLead }) {
           <p className="lov-since sm" data-testid="calls-since">
             <Icon name="info" size={16} />
             <span>
-              {fmt(since)} {pl(since, "call")} since the last analysis
+              {fmt(since)} connected {pl(since, "call")} since the last analysis
             </span>
           </p>
         ) : null}
@@ -125,11 +125,11 @@ export function LeadOverview({ data }: { data: OpenLead }) {
       ) : null}
 
       <div className="sect" data-testid="lead-calls">
-        <h3>Calls</h3>
+        <h3>Calls that connected</h3>
         {data.calls.length ? (
           <div className="flat tw">
             <table className="dt lc">
-              <caption className="vh">The lead&apos;s latest calls</caption>
+              <caption className="vh">The lead&apos;s latest calls that connected</caption>
               <thead>
                 <tr>
                   <th scope="col">Call</th>
@@ -167,13 +167,12 @@ export function LeadOverview({ data }: { data: OpenLead }) {
                 })}
               </tbody>
             </table>
-            {data.lead.calls > data.calls.length ? (
-              <p className="cs">The latest {fmt(data.calls.length)} of {fmt(data.lead.calls)} calls</p>
-            ) : null}
+            {data.calls.length >= CALL_LIST_LIMIT ? <p className="cs">The latest {fmt(CALL_LIST_LIMIT)} are shown.</p> : null}
           </div>
         ) : (
-          <p className="muted">No call yet</p>
+          <p className="muted">{data.lead.calls > 0 ? "No call has connected yet" : "No call yet"}</p>
         )}
+        {data.lead.calls > 0 ? <p className="cs" data-testid="calls-note">{callsNote(data.lead.calls, data.lead.connected_calls)}</p> : null}
       </div>
     </div>
   );

@@ -219,6 +219,36 @@ def test_the_monitor_reads_what_healthz_reports(su, worker_url, example_dir):
     assert code == 200 and body["info"] == ["model_paused"] and "queue_waiting" not in body["warnings"]
 
 
+@pytest.mark.parametrize(
+    ("limit_mb", "warning"),
+    [("10000000", None), ("1", "db_size_critical"), ("0", None)],
+)
+def test_the_size_a_facts_run_measured_reaches_healthz(su, worker_url, example_dir, limit_mb, warning):
+    from hub_worker.health import evaluate
+
+    env = {**_monitor_env(worker_url, example_dir), "HUB_DB_SIZE_LIMIT_MB": limit_mb}
+    sources = Sources(InMemoryTranscriptSource(), facts_source())
+    svc = Service(load_settings(env), load_db_settings(env), sources, env=env, clock=lambda: 5000.0,
+                  facts_backoff_s=(0.0,), wait=lambda s: None)  # fmt: skip
+    before = svc.read_monitor()
+    assert before.db_size_bytes is None  # never measured: no warning, no figures
+    code, body = evaluate({"poller": 5000.0}, 5000.0, 120.0, lambda: svc.monitor, svc.monitor_limits)
+    assert not {"db_size_high", "db_size_critical"} & set(body["warnings"]) and body["db_size_mb"] is None
+
+    svc.sync_facts(Ctx())
+    reading = svc.read_monitor()
+    code, body = evaluate({"poller": 5000.0}, 5000.0, 120.0, lambda: svc.monitor, svc.monitor_limits)
+    assert code == 200  # never a 503
+    sizes = {w for w in body["warnings"] if w.startswith("db_size")}
+    assert sizes == ({warning} if warning else set())
+    assert body["db_size_limit_mb"] == int(limit_mb)
+    if limit_mb == "0":  # the watch is off: nothing measured, nothing shown
+        assert reading.db_size_bytes is None and body["db_size_mb"] is None and body["db_size_pct"] is None
+    else:
+        assert reading.db_size_bytes and body["db_size_mb"] > 0 and body["db_size_pct"] is not None
+        assert reading.db_size_age_s is not None and reading.db_size_age_s < 120
+
+
 def _monitor_env(worker_url, example_dir) -> dict[str, str]:
     return {
         "HUB_PRIVATE_DIR": str(example_dir),

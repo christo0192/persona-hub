@@ -273,6 +273,24 @@ def test_superseded_and_removed_are_skipped_without_the_model(wconn, su, worker_
     assert [blocks(p) for p in model.prompts] == [1]
 
 
+def test_a_job_whose_call_row_is_gone_fails_once_without_the_model(wconn, su, worker_url, example_dir):
+    """The poller queues a job only for a stored call, so with unanswered dials not stored a job
+    can lose its call only when an administrator removes call rows by hand. The job then ends
+    failed with its reason at once: no retry, no model run, the lead's other calls go on."""
+    setup_lead(su, ["callA", "callB"])
+    su.execute("delete from private.call where call_id = 'callA'")
+    model = StubRunner()
+    report = runner_for(worker_url, example_dir, transcript_source(), model).tick()
+    jobs = job_rows(su)
+    a = jobs[("callA", "t-callA")]
+    assert (a["state"], a["last_error"]) == ("failed", "call_not_loaded")
+    assert jobs[("callB", "t-callB")]["state"] == "done"
+    assert report.actions["failed"] == 1
+    assert [blocks(p) for p in model.prompts] == [1]  # only callB went to the model
+    runner_for(worker_url, example_dir, transcript_source(), model).tick()
+    assert job_rows(su)[("callA", "t-callA")]["state"] == "failed"  # never claimed again
+
+
 def test_a_pipeline_fault_is_retried(wconn, su, worker_url, example_dir):
     setup_lead(su, ["callA"])
 

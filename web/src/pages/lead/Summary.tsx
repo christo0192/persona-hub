@@ -61,11 +61,9 @@ export function LeadSummary({ data, canMark }: { data: OpenLead; canMark: boolea
           </Row>
           <Row label="Manager">{lead.manager_name ?? none}</Row>
           <Row label="Pod">{lead.pod ?? none}</Row>
-          <Row label="Calls" testId="lf-calls">
+          <Row label="Calls dialled" testId="lf-calls">
             <span className="num">{fmt(lead.calls)}</span>
-            <span className="cs">
-              {fmt(lead.connected_calls)} connected
-            </span>
+            <span className="cs">{fmt(lead.connected_calls)} connected, as the CRM counts them</span>
           </Row>
           <Row label="Last call">{lead.last_call_at ? shortDayOf(lead.last_call_at) : <span className="muted">No call yet</span>}</Row>
           <Row label="Last connected">{lead.last_connected_at ? shortDayOf(lead.last_connected_at) : none}</Row>

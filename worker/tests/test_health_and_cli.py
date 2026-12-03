@@ -11,7 +11,8 @@ from typing import Any
 import pytest
 
 import hub_worker.__main__ as cli
-from hub_worker.config import load_settings
+from hub_worker.config import ConfigError, load_settings
+from hub_worker.db_size import MB, DbSizeSettings, load_db_size_settings, size_level
 from hub_worker.health import HealthServer, MonitorLimits, MonitorReading, conditions, evaluate
 
 WORKER = Path(__file__).resolve().parents[1]
@@ -80,7 +81,8 @@ def test_only_a_stale_loop_fails_healthz_and_the_body_stays_free_of_lead_data() 
     allowed = {"status", "stale_loops", "warnings", "info", "facts_age_s", "waiting_jobs", "oldest_wait_s",
                "model_paused_until", "model_health", "model_health_age_s", "monitor_age_s", "quote_pass_rate",
                "quote_calls", "lead_open_users_over", "lead_open_max", "access_check",
-               "access_check_differences"}  # fmt: skip
+               "access_check_differences", "db_size_mb", "db_size_limit_mb", "db_size_pct",
+               "db_size_age_s"}  # fmt: skip
     assert set(body) <= allowed
     for value in body.values():
         assert value is None or isinstance(value, (int, float, str, list))
@@ -103,6 +105,71 @@ def test_the_nightly_and_quality_alerts_are_warnings_never_failures() -> None:
     body = evaluate(BEATS, 1060.0, 120.0, lambda: burst, limits)[1]
     assert body["lead_open_users_over"] == 1 and body["lead_open_max"] == 250
     assert evaluate(BEATS, 1060.0, 120.0, lambda: low_quotes, limits)[1]["quote_pass_rate"] == 0.96
+
+
+SIZE_LIMITS = MonitorLimits(db_size=DbSizeSettings(limit_mb=500, warn_pct=70, crit_pct=85))
+
+
+@pytest.mark.parametrize(
+    ("share", "expected"),
+    [
+        (None, []),  # never measured: nothing to warn about
+        (0.0, []),
+        (0.6999, []),
+        (0.70, ["db_size_high"]),  # at the warning line
+        (0.8499, ["db_size_high"]),
+        (0.85, ["db_size_critical"]),  # at the critical line: critical replaces high
+        (1.2, ["db_size_critical"]),
+    ],
+)
+def test_the_database_size_warns_at_its_lines_never_fails(share: float | None, expected: list[str]) -> None:
+    size = None if share is None else round(share * 500 * MB)
+    r = reading(db_size_bytes=size, db_size_age_s=None if size is None else 600.0)
+    code, body = evaluate(BEATS, 1060.0, 120.0, lambda: r, SIZE_LIMITS)
+    assert code == 200 and body["warnings"] == expected
+    assert body["db_size_limit_mb"] == 500
+    if size is None:
+        assert body["db_size_mb"] is None and body["db_size_pct"] is None and body["db_size_age_s"] is None
+    else:
+        assert body["db_size_mb"] == round(size / MB, 1) and body["db_size_pct"] == round(100 * share, 1)
+        assert body["db_size_age_s"] == 660
+
+
+def test_a_size_limit_of_zero_switches_the_watch_off() -> None:
+    off = MonitorLimits(db_size=DbSizeSettings(limit_mb=0))
+    r = reading(db_size_bytes=10_000 * MB, db_size_age_s=60.0)
+    code, body = evaluate(BEATS, 1060.0, 120.0, lambda: r, off)
+    assert code == 200 and body["warnings"] == []
+    assert (body["db_size_mb"], body["db_size_limit_mb"], body["db_size_pct"]) == (None, 0, None)
+    assert size_level(10_000 * MB, DbSizeSettings(limit_mb=0)) is None
+
+
+def test_the_size_settings_and_their_bounds() -> None:
+    s = load_db_size_settings({})
+    assert (s.limit_mb, s.warn_pct, s.crit_pct, s.on) == (500, 70, 85, True)
+    assert load_db_size_settings({"HUB_DB_SIZE_LIMIT_MB": "0"}).on is False
+    custom = load_db_size_settings({"HUB_DB_SIZE_LIMIT_MB": "8000", "HUB_DB_SIZE_WARN_PCT": "60",
+                                    "HUB_DB_SIZE_CRIT_PCT": "60"})  # fmt: skip
+    assert (custom.limit_mb, custom.warn_pct, custom.crit_pct) == (8000, 60, 60)
+    for env, needle in (
+        ({"HUB_DB_SIZE_WARN_PCT": "90"}, "HUB_DB_SIZE_WARN_PCT"),  # above the critical line
+        ({"HUB_DB_SIZE_CRIT_PCT": "101"}, "HUB_DB_SIZE_CRIT_PCT"),
+        ({"HUB_DB_SIZE_WARN_PCT": "0"}, "HUB_DB_SIZE_WARN_PCT"),
+        ({"HUB_DB_SIZE_LIMIT_MB": "-1"}, "HUB_DB_SIZE_LIMIT_MB"),
+        ({"HUB_DB_SIZE_LIMIT_MB": "half"}, "HUB_DB_SIZE_LIMIT_MB"),
+    ):
+        with pytest.raises(ConfigError, match=needle):
+            load_db_size_settings(env)
+    assert size_level(int(0.7 * 500 * MB), s) == "high" and size_level(None, s) is None
+
+
+def test_the_access_log_days_setting_and_its_bounds() -> None:
+    assert load_settings({}).access_log_keep_days == 90
+    assert load_settings({"HUB_ACCESS_LOG_KEEP_DAYS": "14"}).access_log_keep_days == 14
+    assert load_settings({"HUB_ACCESS_LOG_KEEP_DAYS": "365"}).access_log_keep_days == 365
+    for bad in ("13", "366", "0", "ninety"):
+        with pytest.raises(ConfigError, match="HUB_ACCESS_LOG_KEEP_DAYS"):
+            load_settings({"HUB_ACCESS_LOG_KEEP_DAYS": bad})
 
 
 def test_healthz_serves_the_warnings(beats: dict[str, float]) -> None:

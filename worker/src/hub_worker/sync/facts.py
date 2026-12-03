@@ -22,7 +22,12 @@ Rules applied here (design 4.1, 4.5):
 - `status_bucket` and `stage` through `status_map`;
 - owner through `owner_alias` (case and spacing ignored), manager through the owner's HR row; an
   owner that matches nobody, or matches two people, gives null owner and null manager;
-- one call row per call id (the longest);
+- one call row per call id (the longest), for the calls the source hands over: with
+  HUB_FACTS_CALLS_KEEP=talked (the default) the source keeps unanswered dials out
+  (`sources.facts.CallKeep`). The sync never deletes a call row, so switching `all` to `talked`
+  on a database with rows keeps every row it has; there is no shrink guard on calls (they are read
+  from a watermark, not in full). `call_no` is the rank among the lead's stored calls;
+- at the end of the run the database size is measured and stored (`hub_worker.db_size`);
 - a lead missing from the working set but still in the India id list is present (outside the
   working set); a lead missing from both gets `missing_since` and one more `missing_runs`; after
   `missing_runs_to_remove` runs, and only if a direct lookup by id also misses it, it gets
@@ -46,10 +51,19 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
+from hub_worker import db_size
 from hub_worker.db import bookkeeping
 from hub_worker.db.connection import DEFAULT_TIMEOUTS, Timeouts, transaction
 from hub_worker.logs import get_logger
-from hub_worker.sources.facts import ACTIVITY_KINDS, ActivityRow, CallRow, FactsSource, LeadRow, PersonRow
+from hub_worker.sources.facts import (
+    ACTIVITY_KINDS,
+    ActivityRow,
+    CallRow,
+    FactsSource,
+    LeadRow,
+    PersonRow,
+    call_rank,
+)
 from hub_worker.status_map import StatusMap, StatusMapper
 from hub_worker.sync.settings import FactsSettings
 
@@ -78,6 +92,8 @@ class FactsReport:
     error: str | None = None
     # what the source scanned in this run (queries and bytes), when the source reports it
     bq: dict[str, Any] | None = None
+    # the database-size measurement at the end of the run (hub_worker.db_size); None when off
+    db_size: dict[str, Any] | None = None
 
     @property
     def rows_written(self) -> int:
@@ -173,8 +189,7 @@ def dedupe_calls(rows: Iterable[CallRow]) -> tuple[list[CallRow], int]:
     return [best[k] for k in sorted(best)], total - len(best)
 
 
-def _call_rank(row: CallRow) -> tuple:
-    return (row.duration_ms if row.duration_ms is not None else -1, row.started_at, repr(row))
+_call_rank = call_rank  # the same order the sources use to pick the row a call keeps
 
 
 @dataclass(frozen=True)
@@ -370,7 +385,9 @@ on conflict (call_id) do update
         excluded.connected_3min)
 """
 
-# design 7.7 (R-call): call_no is the rank by start time, recomputed when a call is added
+# design 7.7 (R-call): call_no is the rank by start time among the lead's STORED calls, recomputed
+# when a call is added (with HUB_FACTS_CALLS_KEEP=talked, unanswered dials are not stored and not
+# counted)
 _CALL_NUMBERS = """
 update worker.call c set call_no = r.n
   from (select x.call_id, row_number() over (partition by x.lead_id order by x.started_at, x.call_id) as n
@@ -605,6 +622,8 @@ def run_facts_sync(
             activity_stamps = [a.row_added_at for a in snap.activity if a.row_added_at is not None]
             if activity_stamps:
                 bookkeeping.put_state(conn, LANE, "activity", watermark=max(activity_stamps), detail={})
+            # the database-size watch, after this run's writes (a savepoint: never fails the run)
+            report.db_size = db_size.measure_and_record(conn, settings.size_watch, now=db_now)
             report.ok = True
             report.bq = source_query_stats(source)
             bookkeeping.finish_run(conn, run_id, ok=True, rows=_run_rows(report))
@@ -629,7 +648,13 @@ def _run_rows(report: FactsReport) -> dict[str, Any]:
         rows["unknown_status_values"] = [[s, n] for s, n in report.unknown_statuses]
     if report.bq:
         rows["bq"] = report.bq
+    if report.db_size:
+        rows["db_size"] = {k: report.db_size[k] for k in _RUN_SIZE_KEYS if k in report.db_size}
     return rows
+
+
+# what of the size measurement goes into the run's sync_run row (the cause of growth included)
+_RUN_SIZE_KEYS = ("size_mb", "limit_mb", "pct", "level", "largest", "error")
 
 
 def source_query_stats(source: FactsSource) -> dict[str, Any] | None:

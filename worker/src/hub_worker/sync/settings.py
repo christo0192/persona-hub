@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 from hub_worker.config import _float, _int
+from hub_worker.db_size import DbSizeSettings, load_db_size_settings
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,8 @@ class FactsSettings:
     shrink_guard_ratio: float = 0.8
     # the guard applies once the last good run had at least this many rows
     shrink_guard_min_rows: int = 20
+    # the database-size watch, measured at the end of every facts run (hub_worker.db_size)
+    size_watch: DbSizeSettings = field(default_factory=DbSizeSettings)
 
 
 def load_poller_settings(env: Mapping[str, str] | None = None) -> PollerSettings:
@@ -58,4 +61,5 @@ def load_facts_settings(env: Mapping[str, str] | None = None) -> FactsSettings:
         missing_runs_to_remove=_int(env, "HUB_FACTS_MISSING_RUNS", 3, 1, 100),
         shrink_guard_ratio=_float(env, "HUB_FACTS_SHRINK_RATIO", 0.8, 0.0, 1.0),
         shrink_guard_min_rows=_int(env, "HUB_FACTS_SHRINK_MIN_ROWS", 20, 0, 10_000_000),
+        size_watch=load_db_size_settings(env),
     )

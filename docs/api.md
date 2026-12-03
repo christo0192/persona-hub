@@ -225,7 +225,9 @@ The lead page. Logged (`open_lead`), `open` limit. Returns:
   method, rules_version, changed_at`
 - `insight` (null if not analysed): `card` (below), `placement, prompt_version,
   taxonomy_version, rules_version, source_calls, analysed_through, analysed_at,
-  calls_since_analysis`
+  calls_since_analysis` (stored calls started after `analysed_through`: with the default
+  `HUB_FACTS_CALLS_KEEP=talked`, calls that connected, not dials; show it as "connected calls
+  since the last analysis")
 - `placement` (in `persona` and `insight`): an object with `how` (the rule that placed the lead),
   `anchor` and `reason` (a code-made sentence); the persona's also carries `method`,
   `rules_version`, `motivations` and the score table, and further keys may appear. `anchor` is
@@ -245,8 +247,22 @@ The lead page. Logged (`open_lead`), `open` limit. Returns:
   call_id, call_no, minute, made_on, due, due_source (stated | default_2_working_days), state
   (open | kept_in_call | superseded), resolved_by_call_id, mark (sent | not_needed | null),
   marked_at`
-- `calls` (the latest 20): `call_id, call_id_kind, call_no, started_at, duration_ms,
-  connected, connected_3min, pa_person_id, pa_name, analysis_state, state_changed_at`
+- `calls` (the latest 20 stored calls): `call_id, call_id_kind, call_no, started_at,
+  duration_ms, connected, connected_3min, pa_person_id, pa_name, analysis_state,
+  state_changed_at`
+
+**Which calls are stored.** The worker stores only the calls worth a row
+(`HUB_FACTS_CALLS_KEEP=talked`, the default): a call that connected, connected for 3 minutes, or
+lasted at least `HUB_FACTS_CALL_KEEP_MIN_MS` (1 minute by default). Unanswered dials are not
+stored, so `calls`, `recent_calls`, `call_card` and `calls_since_analysis` hold conversations,
+and `call_no` is the call's rank among the lead's **stored** calls by start time (a lead's first
+conversation is call 1 even after ten unanswered dials). The dial totals come from the lead row
+and still count every dial: `lead.calls` (dialled) and `lead.connected_calls`, as the CRM
+counts them. Label the two so they cannot read as a contradiction: the lead page shows "Calls
+dialled" in Lead facts and "Calls that connected" over the list, with a line saying that calls
+that did not connect are not listed. An item or exchange may name a call that is not stored (a
+call before the facts window): it carries its own call time, and `call_no` is null for it. With
+`HUB_FACTS_CALLS_KEEP=all` every dial is stored, as before.
 - `activity`: the first page of `lead_activity`
 
 #### The lead card (`insight.card`)
@@ -295,7 +311,8 @@ persona_change), actor_person_id, actor_name, title, detail`.
 
 ### `recent_calls(p_cursor text default null)`
 
-Calls on leads in scope, newest first, 50 a page. Not logged. Each row `call_id, lead_id,
+Stored calls (calls that connected, by default; see "Which calls are stored" above) on leads in
+scope, newest first, 50 a page. Not logged. Each row `call_id, lead_id,
 call_no, started_at, duration_ms, connected, pa_person_id, pa_name, analysis_state,
 state_changed_at, delayed, summary`.
 
@@ -467,7 +484,13 @@ name, app_role, action, lead_id, filters, rows_returned`. Reading the log is its
 - `lanes`: for `facts`, `analysis`, `housekeeping`: `last_ok_at, age_minutes, last_status,
   last_started_at, last_finished_at, running`
 - `runs`: the latest 30 `sync_run` rows (`error` cut to 500 characters, `duration_s`)
-- `sync_state`: every watermark row (`lane, source, watermark, updated_at, age_minutes, detail`)
+- `sync_state`: every watermark row (`lane, source, watermark, updated_at, age_minutes, detail`).
+  The row `facts` / `db_size` is the database-size watch, written by the worker at the end of
+  every facts run: `detail` = `{size_bytes, size_mb, limit_mb, warn_pct, crit_pct, pct, level
+  (ok | high | critical), largest: [{table, bytes}] (the five largest tables with their indexes),
+  measured_at}`, or `{error}` when the measurement failed. No row when the watch is off
+  (`HUB_DB_SIZE_LIMIT_MB=0`) or nothing was measured yet. The Ops page shows it in its own
+  "Database size" card. A megabyte here is 1,048,576 bytes.
 - `model`: `paused`, `paused_until` (null when not paused or paused with no end),
   `health` (`{last_ok_at, updated_at, detail}` of the model health check, or null)
 - `queue`: `by_state` (queued, running, delayed, done, failed, skipped),
@@ -475,7 +498,7 @@ name, app_role, action, lead_id, filters, rows_returned`. Reading the log is its
   `done_last_24h`, `failed_last_24h`
 - `failed_jobs`: the latest 20 (`call_id, transcript_id, lead_id, attempts, last_error, created_at, finished_at`)
 - `transcripts`: `by_state`, `seen_last_24h`, `closed_last_24h` (`[{reason, n}]`)
-- `calls`: counts by `analysis_state`
+- `calls`: counts by `analysis_state` of the stored calls (calls that connected, by default)
 - `daily`: the last 7 IST days, newest first: `day, analysed, median_minutes, p90_minutes`
   (transcript seen to analysis done) and `quote_pass_rate`
 

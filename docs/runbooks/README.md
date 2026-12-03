@@ -11,7 +11,7 @@ or a commit: secrets go from a local file straight into the place that keeps the
 | [production-migration.md](production-migration.md) | A change under `supabase/migrations/` must reach the hosted database |
 | [model-cli-login.md](model-cli-login.md) | The model CLI on the worker must be logged in, or logged in again |
 | [model-subscription-locked.md](model-subscription-locked.md) | Analysis stopped because the model subscription hit a limit or was locked |
-| [alerts.md](alerts.md) | An alert arrived, or you want to know which alerts exist |
+| [alerts.md](alerts.md) | An alert arrived, or you want to know which alerts exist; the database is getting close to the free plan's size limit ("Database size") |
 | [rotate-secrets.md](rotate-secrets.md) | A secret is due for rotation (every 90 days) or may have leaked |
 | [database-restore.md](database-restore.md) | Data in the hosted database was lost or damaged |
 | [quality-gate.md](quality-gate.md) | Before launch: measure what the production reading changes (the quality gate), over several nights |
@@ -20,7 +20,7 @@ or a commit: secrets go from a local file straight into the place that keeps the
 
 | Part | Where | Deployed by |
 |---|---|---|
-| Database (schema, functions, sign-in hooks) | Supabase project, Mumbai | `.github/workflows/deploy-db.yml` (`tools/deploy/migrate.py`) |
+| Database (schema, functions, sign-in hooks) | Supabase project, Mumbai, free plan (500 MB database limit) | `.github/workflows/deploy-db.yml` (`tools/deploy/migrate.py`) |
 | Web app (static files) | Cloudflare Pages | `.github/workflows/deploy-web.yml` |
 | Worker (sync and analysis, one long-running process) | One Fly machine, region `bom`, with a volume | `.github/workflows/deploy-worker.yml` (`deploy/worker/Dockerfile`, `deploy/fly/fly.toml`) |
 | Cron (starts the worker, checks it, sends alerts) | Cloudflare Worker with cron triggers | `.github/workflows/deploy-cron.yml` (`deploy/cloudflare/cron/`) |

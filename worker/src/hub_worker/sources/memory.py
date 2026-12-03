@@ -7,7 +7,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from hub_worker.sources.facts import ActivityRow, CallRow, LeadRow, PersonRow
+from hub_worker.sources.facts import ActivityRow, CallKeep, CallRow, LeadRow, PersonRow, keep_calls
 from hub_worker.sources.transcripts import TranscriptKey, TranscriptRow, TranscriptText
 
 
@@ -73,7 +73,11 @@ class InMemoryTranscriptSource:
 
 @dataclass
 class InMemoryFactsSource:
-    """A fixed snapshot of the facts sources. `india_ids` defaults to the lead ids given."""
+    """A fixed snapshot of the facts sources. `india_ids` defaults to the lead ids given.
+
+    Calls obey `call_keep` exactly as the BigQuery queries do (`keep_calls`): by default only
+    calls that connected or lasted long enough are handed over; `CallKeep("all")` hands over every
+    dial."""
 
     people_rows: list[PersonRow] = field(default_factory=list)
     lead_rows: list[LeadRow] = field(default_factory=list)
@@ -82,6 +86,7 @@ class InMemoryFactsSource:
     india_ids: set[str] | None = None
     # leads outside the working set that a direct lookup still finds (old leads called again)
     archive_rows: list[LeadRow] = field(default_factory=list)
+    call_keep: CallKeep = field(default_factory=CallKeep)
     fail_on: str | None = None  # name of a method that raises, to test a failing source
     calls_since: list[datetime | None] = field(default_factory=list)
     activity_since: list[datetime | None] = field(default_factory=list)
@@ -108,7 +113,8 @@ class InMemoryFactsSource:
     def calls(self, since: datetime | None) -> list[CallRow]:
         self._check("calls")
         self.calls_since.append(since)
-        return [c for c in self.call_rows if since is None or c.started_at >= since]
+        rows = [c for c in self.call_rows if since is None or c.started_at >= since]
+        return keep_calls(rows, self.call_keep)
 
     def activity(self, since: datetime | None) -> list[ActivityRow]:
         self._check("activity")
@@ -126,4 +132,4 @@ class InMemoryFactsSource:
     def lookup_calls(self, lead_ids: Iterable[str]) -> list[CallRow]:
         self._check("lookup_calls")
         wanted = set(lead_ids)
-        return [c for c in self.call_rows if c.lead_id in wanted]
+        return keep_calls([c for c in self.call_rows if c.lead_id in wanted], self.call_keep)

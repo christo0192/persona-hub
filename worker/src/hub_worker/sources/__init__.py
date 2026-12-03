@@ -1,7 +1,7 @@
 """Data sources: interfaces, in-memory fakes, and the thin BigQuery transcript source (imported
 lazily; see `hub_worker.sources.bigquery`)."""
 
-from hub_worker.sources.facts import ActivityRow, CallRow, FactsSource, LeadRow, PersonRow
+from hub_worker.sources.facts import ActivityRow, CallKeep, CallRow, FactsSource, LeadRow, PersonRow
 from hub_worker.sources.memory import InMemoryFactsSource, InMemoryTranscriptSource
 from hub_worker.sources.transcripts import (
     TranscriptKey,
@@ -13,6 +13,7 @@ from hub_worker.sources.transcripts import (
 
 __all__ = [
     "ActivityRow",
+    "CallKeep",
     "CallRow",
     "FactsSource",
     "InMemoryFactsSource",

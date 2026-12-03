@@ -12,7 +12,11 @@ Which leads are written (checked inside each batch's transaction, rows locked fi
     `lead_persona` row or any `lead_item` whose method is not this import's method. Every live
     write stamps all of these, so any one of them marks the lead as the live pipeline's.
 For a lead it may write, it removes its own earlier rows that are no longer in the input (items
-with its method, exchanges of those items), then upserts items, exchanges, persona and card. Running
+with its method, exchanges of those items), then upserts items, exchanges, persona and card. An
+item or exchange that names a call with no row in `worker.call` (made before the facts window, or
+a dial the facts sync did not keep) is written as it is, with the call time it carries, and
+counted in `WriteReport.calls_not_stored`; it never fails a batch and never changes the
+reconciliation, which counts persona placements, not calls. Running
 it again writes nothing; a batch that fails rolls back alone, so a rerun resumes where it stopped.
 
 Statements are constants; values are parameters only.
@@ -43,6 +47,7 @@ _PERSONA = (
 )
 _OTHER_ITEMS = "select distinct lead_id from worker.lead_item where lead_id = any(%s) and method <> %s"
 _ANALYSED = "select distinct lead_id from worker.call_analysis where lead_id = any(%s)"
+_STORED_CALLS = "select call_id from worker.call where call_id = any(%s)"
 
 _DELETE_EXCHANGES = """
 delete from worker.objection_exchange x
@@ -149,6 +154,8 @@ class WriteReport:
     rows: Counter[str] = field(default_factory=Counter)  # rows inserted or changed, by table
     unchanged: Counter[str] = field(default_factory=Counter)  # rows already as they should be
     deleted: Counter[str] = field(default_factory=Counter)  # the import's own rows no longer in the input
+    # rows written that name a call not stored in worker.call, by table (counted, never refused)
+    calls_not_stored: Counter[str] = field(default_factory=Counter)
     loaded_ids: set[str] = field(default_factory=set)  # leads whose rows are now the import's
     batches: int = 0
 
@@ -205,6 +212,15 @@ def write_batch(
         report.deleted["lead_item"] += cur.execute(
             _DELETE_ITEMS, [ids, stamp.method, [it.item_id for it in items]]
         ).rowcount
+        # rows that name a call with no row in worker.call (a call outside the facts window, or an
+        # unanswered dial that was not kept): written as they are, with the call time they carry,
+        # and counted; the lead page lists them without a call number
+        refs = sorted({i.call_id for i in items if i.call_id} | {x.call_id for x in exchanges if x.call_id})
+        stored = {r[0] for r in conn.execute(_STORED_CALLS, [refs]).fetchall()} if refs else set()
+        not_stored = {
+            "lead_item": sum(1 for it in items if it.call_id and it.call_id not in stored),
+            "objection_exchange": sum(1 for x in exchanges if x.call_id and x.call_id not in stored),
+        }
         counts = {
             "lead_item": (len(items), _many(cur, _UPSERT_ITEM, [
                 (r.item_id, r.lead_id, r.call_id, r.call_started_at, r.kind, r.category, r.quote, r.minute,
@@ -224,6 +240,7 @@ def write_batch(
     for table, (total, written) in counts.items():
         report.rows[table] += written
         report.unchanged[table] += total - written
+    report.calls_not_stored.update(not_stored)
     report.leads_written += len(todo)
     report.loaded_ids.update(ids)
 

@@ -13,7 +13,8 @@ playbook_snippet, erasure_suppression), each night, each on its own:
   3. copies it to a date-stamped table `<destination>_YYYYMMDD` (IST day);
   4. deletes this table's date-stamped copies older than `HUB_EXPORT_KEEP_DAYS` (default 7).
 
-The access log is append-only, because the database keeps it 90 days and BigQuery keeps it
+The access log is append-only, because the database keeps it `HUB_ACCESS_LOG_KEEP_DAYS` (90 by
+default; with this export off, older rows are gone for good) and BigQuery keeps it
 longer (design 9, 10.5): each night it sends only the rows with an id above the last id it sent
 (kept in `sync_state`, lane housekeeping, source export_access_log), through
 `worker.export_access_log(after_id, limit)`, in batches of at most `LOG_BATCH_ROWS` in id order,

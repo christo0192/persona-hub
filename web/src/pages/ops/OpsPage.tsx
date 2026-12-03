@@ -1,7 +1,8 @@
 /**
  * Ops (/ops, admins only) on api.admin_ops_status: data age per lane, the model pause and its
  * health record, the analysis queue by state and priority, the last 7 days' throughput and
- * timing, failed jobs, transcript and call states, and the latest sync runs. "Resume queue"
+ * timing, failed jobs, transcript and call states, the database size against the hosted plan's
+ * limit (the worker's last measurement), and the latest sync runs. "Resume queue"
  * (api.admin_resume_queue, design 7.9) asks inside the page first. The status re-reads every
  * 60 seconds while the tab is visible.
  */
@@ -21,6 +22,7 @@ import { fmt, longDay, pct } from "../../lib/format";
 import type { Tone } from "../../lib/labels";
 import { ANALYSIS_STATE } from "../lead/logic";
 import { StatusArea, useConfirmedWrite, when } from "../admin/common";
+import { DB_SIZE_SOURCE, dbSize, dbSizeTone, dbSizeWord, mb } from "./dbSize";
 import "../admin/admin.css";
 
 export const OPS_REFRESH_MS = 60_000;
@@ -131,6 +133,7 @@ function OpsBody({ d, stale }: { d: OpsStatus; stale: AppError | null }) {
       </StatBand>
       <div className="stack">
         <ModelCard d={d} />
+        <DatabaseCard d={d} />
         <div className="ops-grid">
           <LanesCard d={d} />
           <QueueCard d={d} />
@@ -201,6 +204,62 @@ function ModelCard({ d }: { d: OpsStatus }) {
         </div>
       </div>
       <StatusArea w={w} />
+    </Card>
+  );
+}
+
+function DatabaseCard({ d }: { d: OpsStatus }) {
+  const s = dbSize(d);
+  const sub = "Measured at the end of each facts run. At the limit the hosted plan turns the database read-only and the app stops";
+  return (
+    <Card title="Database size" sub={sub} testId="ops-db-size">
+      {!s ? (
+        <p className="muted">Not measured yet: the first facts run measures it (or the watch is off, size limit 0)</p>
+      ) : (
+        <dl className="kv ops-kv">
+          <div>
+            <dt>Size</dt>
+            <dd data-testid="ops-db-size-value">
+              {s.error ? (
+                <StatusDot label="The last measurement failed" tone="warn" sub={s.error} />
+              ) : (
+                <StatusDot
+                  label={s.sizeMb != null && s.limitMb != null ? `${mb(s.sizeMb)} of ${fmt(s.limitMb)} MB${s.pct != null ? ` (${s.pct.toFixed(1)}%)` : ""}` : "Not known"}
+                  tone={dbSizeTone(s.level)}
+                  sub={dbSizeWord(s)}
+                />
+              )}
+            </dd>
+          </div>
+          {s.warnPct != null && s.critPct != null ? (
+            <div>
+              <dt>Alerts at</dt>
+              <dd>
+                {fmt(s.warnPct)}% and {fmt(s.critPct)}% of the limit
+              </dd>
+            </div>
+          ) : null}
+          <div>
+            <dt>Measured</dt>
+            <dd>{when(s.measuredAt ?? s.updatedAt)}</dd>
+          </div>
+          {s.largest.length ? (
+            <div>
+              <dt>Largest tables</dt>
+              <dd>
+                <ul className="plist" aria-label="The five largest tables, with their indexes">
+                  {s.largest.map((t) => (
+                    <li key={t.table}>
+                      <span className="mono brk">{t.table}</span>
+                      <span className="num">{mb(t.mb)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </dd>
+            </div>
+          ) : null}
+        </dl>
+      )}
     </Card>
   );
 }
@@ -362,7 +421,7 @@ function TranscriptsCard({ d }: { d: OpsStatus }) {
 function CallsCard({ d }: { d: OpsStatus }) {
   const rows = Object.entries(d.calls).sort((a, b) => b[1] - a[1]);
   return (
-    <Card title="Calls by analysis state" sub="Every call in the database" testId="ops-calls">
+    <Card title="Calls by analysis state" sub="Every call stored: calls that connected. Unanswered dials are not stored" testId="ops-calls">
       {rows.length ? (
         <ul className="plist" aria-label="Calls by analysis state">
           {rows.map(([s, n]) => (
@@ -406,6 +465,8 @@ function RunsCard({ d }: { d: OpsStatus }) {
 }
 
 function SyncStateCard({ d }: { d: OpsStatus }) {
+  // the size measurement has its own card and no watermark
+  const rows = d.sync_state.filter((r) => !(r.lane === DB_SIZE_SOURCE.lane && r.source === DB_SIZE_SOURCE.source));
   const cols: Column<OpsStatus["sync_state"][number]>[] = [
     { id: "src", header: "Source", cell: (r) => <span className="brk">{`${LANE_LABEL[r.lane] ?? r.lane}, ${r.source}`}</span> },
     { id: "wm", header: "Read up to", cell: (r) => <span className="mono brk">{r.watermark ?? "Not yet"}</span> },
@@ -413,8 +474,8 @@ function SyncStateCard({ d }: { d: OpsStatus }) {
   ];
   return (
     <Card title="Watermarks" sub="How far each source has been read" flush testId="ops-sync">
-      {d.sync_state.length ? (
-        <DataTable caption="Watermarks" columns={cols} rows={d.sync_state} getRowId={(r) => `${r.lane}:${r.source}`} />
+      {rows.length ? (
+        <DataTable caption="Watermarks" columns={cols} rows={rows} getRowId={(r) => `${r.lane}:${r.source}`} />
       ) : (
         <EmptyState title="No watermarks yet" />
       )}

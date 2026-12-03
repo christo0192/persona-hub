@@ -200,6 +200,38 @@ describe("the lead page overview", () => {
   });
 });
 
+describe("the lead's calls: conversations listed, dial totals from the lead row", () => {
+  it("lists the calls that connected and says where the dial totals come from", async () => {
+    const data = lead({});
+    open({ ...data, lead: { ...data.lead, calls: 14, connected_calls: 3 } });
+    const calls = await screen.findByTestId("lead-calls");
+    expect(within(calls).getByRole("heading", { name: "Calls that connected" })).toBeInTheDocument();
+    expect(within(calls).getAllByRole("row")).toHaveLength(4); // a header and three calls
+    expect(within(calls).getByTestId("calls-note")).toHaveTextContent(
+      "Calls that did not connect are not listed. In all, the CRM counts 14 calls dialled, 3 connected.",
+    );
+    expect(within(calls).queryByText(/The latest .* of 14 calls/)).not.toBeInTheDocument(); // never "3 of 14"
+    const facts = screen.getByTestId("lf-calls");
+    expect(facts).toHaveTextContent("Calls dialled");
+    expect(facts).toHaveTextContent("14");
+    expect(facts).toHaveTextContent("3 connected, as the CRM counts them");
+  });
+
+  it("says no call has connected when the lead was only dialled", async () => {
+    const data = lead({});
+    open({ ...data, lead: { ...data.lead, calls: 5, connected_calls: 0 }, calls: [] });
+    const calls = await screen.findByTestId("lead-calls");
+    expect(calls).toHaveTextContent("No call has connected yet");
+    expect(within(calls).getByTestId("calls-note")).toHaveTextContent("the CRM counts 5 calls dialled, 0 connected");
+  });
+
+  it("counts connected calls since the last analysis", async () => {
+    const data = lead({ situation: "Synthetic situation." });
+    open({ ...data, insight: data.insight ? { ...data.insight, calls_since_analysis: 2 } : null });
+    expect(await screen.findByTestId("calls-since")).toHaveTextContent("2 connected calls since the last analysis");
+  });
+});
+
 describe("how the persona was placed", () => {
   it("shows the anchor object: the category's label, its kind and the call it came from", async () => {
     open(lead({}));

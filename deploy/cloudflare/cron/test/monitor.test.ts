@@ -162,6 +162,28 @@ describe("the worker's warnings in the check output", () => {
     expect(healthWarnings(JSON.stringify(mixed))).toEqual([persona, recall, "the worker reports 1 other warning(s); see the Ops page"]);
   });
 
+  it("names the two database-size warnings with the size, the share and the limit /healthz carries", () => {
+    const sized = { ...BODY_OK, status: "warn", db_size_mb: 362.04, db_size_limit_mb: 500, db_size_pct: 72.4 };
+    const runbook = 'see docs/runbooks/alerts.md, "Database size"';
+    expect(healthWarnings(JSON.stringify({ ...sized, warnings: ["db_size_high"] }))).toEqual([
+      `the database is at 72.4% of its 500 MB limit (362 MB); plan the next step this week, ${runbook}`,
+    ]);
+    const critical = { ...sized, warnings: ["db_size_critical"], db_size_mb: 431.5, db_size_pct: 86.3 };
+    expect(healthWarnings(JSON.stringify(critical))).toEqual([
+      `URGENT: the database is at 86.3% of its 500 MB limit (431.5 MB); at the limit the hosted plan turns it read-only and the app stops; act today, ${runbook}`,
+    ]);
+    // figures that are missing or not numbers are left out, never echoed
+    const bare = { ...BODY_OK, status: "warn", warnings: ["db_size_high"], db_size_mb: "lots", db_size_pct: null, db_size_limit_mb: "<b>" };
+    expect(healthWarnings(JSON.stringify(bare))).toEqual([`the database is near its size limit; plan the next step this week, ${runbook}`]);
+    const limitOnly = { ...bare, db_size_limit_mb: 500 };
+    expect(healthWarnings(JSON.stringify(limitOnly))).toEqual([`the database is near its 500 MB limit; plan the next step this week, ${runbook}`]);
+    expect(healthWarnings(JSON.stringify({ ...sized, status: "ok", warnings: [] }))).toEqual([]);
+    // read through a passing check's output, as Fly gives it
+    const machine = { id: "m", state: "started", checks: [{ name: "healthz", status: "passing", output: JSON.stringify(critical) }] };
+    expect(checkProblems(machine)).toHaveLength(1);
+    expect(checkProblems(machine)[0]).toMatch(/^URGENT: the database is at 86\.3%/);
+  });
+
   it("adds the pause as information, never alone, and never echoes text it does not know", () => {
     const paused = { ...BODY_OK, info: ["model_paused"], model_paused_until: "2026-12-02T10:30:00+00:00" };
     expect(healthWarnings(JSON.stringify(paused))).toEqual([]);

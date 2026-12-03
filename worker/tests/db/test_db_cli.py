@@ -148,3 +148,27 @@ def test_housekeeping_sweeps_prunes_and_records_its_run(su, worker_url, example_
     assert rows["steps"]["export_app_tables"] == {"skipped": "not configured"}
     assert rows["steps"]["access_check"]["differences"] == 0
     assert rows["steps"]["quality_audit"] == {"skipped": "off"}  # off by default: it spends model capacity
+    assert rows["steps"]["prune_history"]["access_log_keep_days"] == 90
+    assert rows["steps"]["reconciliation"] == {
+        "jobs_created": 0, "still_open": 0, "waiting_for_call": 0, "closed_call_not_loaded": 0,
+    }  # fmt: skip
+
+
+def test_housekeeping_keeps_the_access_log_for_the_days_set(su, worker_url, example_dir):
+    su.execute("delete from private.access_log")
+    for days in (40, 20):
+        su.execute(
+            "insert into private.access_log (user_id, action, at)"
+            " values (null, 'list', now() - make_interval(days => %s))",
+            [days],
+        )
+    env = {**_env(example_dir, worker_url), "HUB_ACCESS_LOG_KEEP_DAYS": "30"}
+    assert cli.main(["--housekeeping"], env, sources_factory=memory_sources) == 0
+    rows = su.execute("select rows from private.sync_run").fetchone()[0]
+    assert rows["steps"]["prune_history"]["access_log"] == 1
+    assert rows["steps"]["prune_history"]["access_log_keep_days"] == 30
+    assert su.execute("select count(*) from private.access_log").fetchone()[0] == 1
+    su.execute("delete from private.access_log")
+    # a value outside 14 to 365 stops the worker at start, before anything runs
+    bad = {**_env(example_dir, worker_url), "HUB_ACCESS_LOG_KEEP_DAYS": "7"}
+    assert cli.main(["--housekeeping"], bad, sources_factory=memory_sources) == 2
