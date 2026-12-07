@@ -11,11 +11,17 @@ Per batch:
 - Jobs that cannot be analysed are settled first, without fetching anything: the call is not
   loaded (failed), it now points at a newer transcript (skipped), its lead is missing (failed) or
   removed (skipped), or the call belongs to another lead now (failed).
-- The text is fetched through the transcript source, bounded by the source's partition column.
+- The text comes through `text_fetch.TextFetcher`: from its in-memory cache, or one query
+  bounded on both sides by the keys' own source call times, which with fetch-ahead also fetches
+  the texts of the next waiting jobs for the cache (HUB_FETCH_AHEAD_CALLS, _MAX_CHARS, _TTL_S).
+  Two slots never send the same query: one fetches, the other waits for it. Cache entries of a
+  batch are dropped when it is settled, and all of them at stop.
   When the source cannot be reached, the jobs are delayed a little without counting an attempt.
   A fetch the BigQuery day account refuses is treated the same way: with the day's transcript
-  allowance used up the jobs wait until it resets (00:00 IST, reason `bq_day_spent`); while the
-  account cannot be read or saved, a little (`bq_day_unsaved`).
+  allowance used up the jobs wait until it resets (00:00 IST, reason `bq_day_spent`); when the
+  fetch would eat into the reserve kept for detect polls (HUB_BQ_POLL_RESERVE_BYTES), also until
+  00:00 IST (`bq_poll_reserve`; the day account logs it once a day); while the account cannot be
+  read or saved, a little (`bq_day_unsaved`).
   A transcript the source no longer returns is retried with the queue's backoff (then failed),
   never taken for "no transcript".
 - While the model runs, a heartbeat on its own connection extends the leases every 60 seconds.
@@ -60,9 +66,10 @@ from hub_worker.db.results import LeaseLost, QueuePolicy
 from hub_worker.logs import get_logger, ref
 from hub_worker.model_limit import RETRY_FIRST_S, Hold
 from hub_worker.model_runner import RunStatus
-from hub_worker.sources.bq_runner import DayAccountUnavailable, TotalBytesCapExceeded
-from hub_worker.sources.transcripts import TranscriptSource, fetch_window_start
+from hub_worker.sources.bq_runner import DayAccountUnavailable, PollReserveRefusal, TotalBytesCapExceeded
+from hub_worker.sources.transcripts import TranscriptSource
 from hub_worker.sync.poller import transcript_keys
+from hub_worker.text_fetch import AheadSettings, TextFetcher
 
 log = get_logger(__name__)
 
@@ -87,10 +94,24 @@ class RunnerSettings:
     qualify_ms: int = 300_000
     max_attempts: int = 3
     retry_delays_s: tuple[float, ...] = DEFAULT_RETRY_DELAYS_S
+    # fetch-ahead (text_fetch): calls of further waiting jobs per query (0: off), the cache's
+    # character cap and how long an entry is kept
+    ahead_calls: int = 400
+    ahead_max_chars: int = 20_000_000
+    ahead_ttl_s: float = 10_800.0
 
     @property
     def policy(self) -> QueuePolicy:
         return QueuePolicy(self.max_attempts, self.retry_delays_s)
+
+    @property
+    def ahead(self) -> AheadSettings:
+        return AheadSettings(
+            calls=self.ahead_calls,
+            max_chars=self.ahead_max_chars,
+            ttl_s=self.ahead_ttl_s,
+            wait_s=max(1.0, self.lease_s / 2),
+        )
 
 
 def load_runner_settings(
@@ -107,6 +128,9 @@ def load_runner_settings(
         fetch_retry_s=_float(env, "HUB_FETCH_RETRY_S", 120.0, 1.0, 3600.0),
         qualify_ms=qualify_ms,
         max_attempts=settings.analysis_max_attempts,
+        ahead_calls=_int(env, "HUB_FETCH_AHEAD_CALLS", 400, 0, 2000),
+        ahead_max_chars=_int(env, "HUB_FETCH_AHEAD_MAX_CHARS", 20_000_000, 1_000_000, 200_000_000),
+        ahead_ttl_s=_float(env, "HUB_FETCH_AHEAD_TTL_S", 10_800.0, 60.0, 86_400.0),
     )
 
 
@@ -171,6 +195,7 @@ class _Heartbeat:
 class TickReport:
     batches: int = 0
     actions: Counter[str] = field(default_factory=Counter)
+    text_cache_hits: int = 0  # batch texts served from the fetch-ahead cache during the tick
 
 
 class JobRunner:
@@ -185,6 +210,7 @@ class JobRunner:
         model: Abortable | None = None,
         clock: Callable[[], datetime] = utc_now,
         guard: Holding | None = None,
+        texts: TextFetcher | None = None,
     ) -> None:
         self._connect = connect
         self._source = source
@@ -198,6 +224,8 @@ class JobRunner:
         self._aborted = threading.Event()
         self._pause_level = 0
         self._probing = False
+        # the texts: bounded queries, fetch-ahead and the in-memory cache, shared by the slots
+        self.texts = texts or TextFetcher(source, self.settings.ahead, clock=clock)
 
     # ------------------------------------------------------------ state shared by the slots
     @property
@@ -213,8 +241,13 @@ class JobRunner:
         """The process must stop now: end the model processes and write nothing more. Jobs in
         flight stay running and come back through lease expiry."""
         self._aborted.set()
+        self.texts.clear()
         if self._model is not None:
             self._model.terminate_all()
+
+    def close(self) -> None:
+        """At stop: drop every cached text."""
+        self.texts.clear()
 
     def _pause_until(self) -> datetime:
         with self._lock:
@@ -246,6 +279,8 @@ class JobRunner:
     ) -> TickReport:
         """Work the queue with every slot until nothing is claimable or the process stops."""
         report = TickReport()
+        self.texts.expire()
+        hits_before = self.texts.counts.hits
         threads = [
             threading.Thread(
                 target=self._slot, args=(i, stopping, beat, report), name=f"job-slot-{i}", daemon=True
@@ -256,6 +291,9 @@ class JobRunner:
             t.start()
         for t in threads:
             t.join()
+        report.text_cache_hits = self.texts.counts.hits - hits_before
+        if stopping() or self.aborted:
+            self.texts.clear()  # the process stops: no text is kept
         return report
 
     def _slot(
@@ -343,7 +381,14 @@ class JobRunner:
     def process(
         self, conn: psycopg.Connection, batch: Batch, beat: Callable[[], None] = lambda: None
     ) -> Counter[str]:
-        """Analyse one claimed batch and settle every job of it. Returns the queue actions taken."""
+        """Analyse one claimed batch and settle every job of it. Returns the queue actions taken.
+        Afterwards (settled, or not) no cached text of the batch's calls is kept."""
+        try:
+            return self._process(conn, batch, beat)
+        finally:
+            self.texts.drop((j.call_id, j.transcript_id) for j in batch.jobs)
+
+    def _process(self, conn: psycopg.Connection, batch: Batch, beat: Callable[[], None]) -> Counter[str]:
         calls = results.load_batch_calls(conn, batch)
         lead_id = next((j.lead_id for j in batch.jobs if j.lead_id), None)
         if lead_id is None:
@@ -370,7 +415,7 @@ class JobRunner:
             return self._settle(conn, batch, settled, lead_id or "unknown")
         assert lead_id is not None
 
-        # ---- the text, bounded by the source's partition column
+        # ---- the text: cached, or one query bounded on both sides by the keys' source call times
         keys = {k.call_id: k for k in transcript_keys(conn, eligible)}
         fetchable = []
         for job in eligible:
@@ -385,11 +430,18 @@ class JobRunner:
         if fetchable:
             try:
                 wanted = [keys[j.call_id] for j in fetchable]
-                texts = self._source.fetch_text(wanted, call_window_start=fetch_window_start(wanted))
+                # no fetch-ahead while one call at a time probes after a pause (texts would wait)
+                texts = self.texts.get(conn, wanted, ahead=not self.probing)
             except Exception as exc:
                 until = self._clock() + timedelta(seconds=self.settings.fetch_retry_s)
                 reason = "transcript_source_unavailable"
-                if isinstance(exc, TotalBytesCapExceeded):
+                if isinstance(exc, PollReserveRefusal):
+                    # the rest of the day's allowance is the detect polls' reserve: wait for the
+                    # reset, no attempt (the day account logs this once a day)
+                    reason = "bq_poll_reserve"
+                    if exc.resets_at is not None:
+                        until = max(until, exc.resets_at)
+                elif isinstance(exc, TotalBytesCapExceeded):
                     # the day's transcript allowance is used up: wait for it to reset, no attempt
                     reason = "bq_day_spent"
                     if exc.resets_at is not None:

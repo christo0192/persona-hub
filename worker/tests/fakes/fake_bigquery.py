@@ -66,6 +66,67 @@ class FakeBigQuery:
         return {t for c in self.calls for t in TABLE_IN_SQL.findall(c.sql)}
 
 
+@dataclass
+class TranscriptTableRow:
+    call_id: str
+    transcript_id: str
+    hubspot_id: str
+    at: Any  # the source call time (the partition column)
+    text: str
+
+
+class TranscriptTable(FakeBigQuery):
+    """A fake client over a few invented transcript rows: a text query (one with `call_ids`) gets
+    the rows inside its bounds (`call_window_start`, and `call_window_end` when given) whose ids
+    are in its lists, and is said to scan `per_call` bytes per call id asked; any other query
+    (a detect poll) returns no rows and scans `other_bytes`."""
+
+    def __init__(self, rows: Sequence[TranscriptTableRow], per_call: int = 10_000_000,
+                 other_bytes: int = 5_000_000) -> None:  # fmt: skip
+        super().__init__()
+        self.rows = list(rows)
+        self.per_call = per_call
+        self.other_bytes = other_bytes
+
+    def _size(self, p: dict[str, Any]) -> int:
+        return self.per_call * max(1, len(p["call_ids"])) if "call_ids" in p else self.other_bytes
+
+    def _select(self, p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "call_ids" not in p:
+            return []
+        out = []
+        for r in self.rows:
+            if r.at < p["call_window_start"] or ("call_window_end" in p and r.at >= p["call_window_end"]):
+                continue
+            ids = (
+                r.call_id in p["call_ids"],
+                r.transcript_id in p["transcript_ids"],
+                r.hubspot_id in p["hubspot_ids"],
+            )
+            if all(ids):
+                out.append(
+                    {"call_id": r.call_id, "transcript_id": r.transcript_id, "hubspot_id": r.hubspot_id,
+                     "transcript_text": r.text}
+                )  # fmt: skip
+        return out
+
+    def dry_run(self, sql: str, params: Sequence[Param], *, location: str) -> int:
+        p = self._params(params)
+        self.calls.append(Call("dry", sql, p, location))
+        return self._size(p)
+
+    def run(
+        self, sql: str, params: Sequence[Param], *, location: str, maximum_bytes_billed: int
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        p = self._params(params)
+        self.calls.append(Call("run", sql, p, location, maximum_bytes_billed))
+        n = self._size(p)
+        return self._select(p), n, n
+
+    def text_runs(self) -> list[Call]:
+        return [c for c in self.runs() if "call_ids" in c.params]
+
+
 class HttpError(Exception):
     """Shaped like google.api_core exceptions: an HTTP `code` and `errors`."""
 

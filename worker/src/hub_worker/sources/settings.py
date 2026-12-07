@@ -32,6 +32,9 @@ class BigQuerySettings:
     max_bytes_day: int = 40_000_000_000
     # a one-shot command that reads transcripts (the quality gate): the total of one process
     max_bytes_total: int = 20_000_000_000
+    # the long-running worker: bytes of the day's transcripts allowance every text fetch must
+    # leave for the detect polls and the nightly sweep (POLL_RESERVE_BYTES_DEFAULT)
+    poll_reserve_bytes: int = 500_000_000
 
 
 def checked_table(name: str, variable: str = "table") -> str:
@@ -55,14 +58,22 @@ def load_bigquery_settings(env: Mapping[str, str] | None = None) -> BigQuerySett
     location = _get(env, "HUB_BQ_LOCATION", "US") or "US"
     if not _LOCATION_RE.fullmatch(location):
         raise ConfigError("HUB_BQ_LOCATION must be a BigQuery location such as US")
+    day = transcript_day_max_bytes(env)
+    reserve = _int(env, "HUB_BQ_POLL_RESERVE_BYTES", POLL_RESERVE_BYTES_DEFAULT, 0, 500_000_000_000)
+    if reserve >= day:
+        raise ConfigError(
+            f"HUB_BQ_POLL_RESERVE_BYTES ({reserve}) must be below HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES ({day}): "
+            "otherwise no text fetch could ever run"
+        )
     return BigQuerySettings(
         project=project,
         transcript_table=checked_table(table, "HUB_BQ_TRANSCRIPT_TABLE"),
         credentials_path=creds,
         location=location,
         max_bytes_billed=_int(env, "HUB_BQ_MAX_BYTES_BILLED", 1_000_000_000, 10_000_000, 20_000_000_000),
-        max_bytes_day=transcript_day_max_bytes(env),
+        max_bytes_day=day,
         max_bytes_total=_int(env, "HUB_BQ_TOTAL_MAX_BYTES", 20_000_000_000, 10_000_000, 500_000_000_000),
+        poll_reserve_bytes=reserve,
     )
 
 
@@ -117,6 +128,12 @@ DAY_MAX_BYTES_DEFAULT = 110_000_000_000
 # for the polls, and with two job slots fetching up to 1 GB each a minute well over 1.5 TB: 40 GB
 # stays far under that. Production sets its own value (deploy/fly/fly.toml).
 TRANSCRIPT_DAY_MAX_BYTES_DEFAULT = 40_000_000_000
+
+# Of the day's transcripts allowance, the bytes every text fetch (the job runner's, the audit's)
+# must leave for the detect polls and the nightly sweep, so a backlog of text fetches cannot stop
+# new calls from being detected for the rest of the day (polls read small columns only, never the
+# text; measure one with `--poll-dry-run`). The polls and the sweep may use it, text fetches may not.
+POLL_RESERVE_BYTES_DEFAULT = 500_000_000
 
 
 def transcript_day_max_bytes(env: Mapping[str, str] | None = None) -> int:

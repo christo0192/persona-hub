@@ -305,6 +305,35 @@ cd worker
 It prints the bytes one detect poll and the nightly sweep would scan, and the polls of a working
 day at that size. A sensible allowance is about twice the day's polls plus a few GB.
 
+#### What a text fetch scans
+
+A text fetch reads the text column, so its window decides its cost. Each fetch is bounded on both
+sides by its keys' own source call times (the partition column, recorded when the transcript was
+detected): from the earliest minus one day to the latest plus one day. Until this bound existed a
+fetch scanned from its earliest call up to now. Measured in production before the change: 147
+jobs of calls from the last two days used 1.86 GB of a 5 GB day (about 15 MB a fetch); the text
+column of every row of the last 60 days is about 0.55 GB in all; a backlog of about 14,000 calls
+of the last 60 days (about 7,900 batches) would have spent the day's allowance after about 15
+fetches, and the detect polls with it.
+
+Fetch-ahead: when a claimed batch's texts are not cached, ONE query asks for the batch's keys plus
+those of the next jobs the queue would hand out (queued or delayed jobs that are due, in the
+claim order, read without locking or claiming anything), up to `HUB_FETCH_AHEAD_CALLS` calls
+(400; 0 turns it off), in one window covering all of them. It runs only when its dry run fits
+under the per-query cap and in what the day's allowance leaves above the poll reserve; otherwise
+the batch-only query runs. The other texts wait in memory for their batches: at most
+`HUB_FETCH_AHEAD_MAX_CHARS` characters (20,000,000; the batch's own texts are always kept, the
+others in claim order until one does not fit), each dropped when its batch is settled, after
+`HUB_FETCH_AHEAD_TTL_S` (3 hours) and at stop. Texts are never written to disk, a log line, the
+database or an error message. Two job slots never send the same query: one fetches, the other
+waits for it. Each fetch-ahead query logs one line of counts (keys asked, texts found and kept,
+MB, window in days, cache hits since the last).
+
+The poll reserve: every text fetch must leave `HUB_BQ_POLL_RESERVE_BYTES` (500 MB) of the day's
+transcript allowance; the detect polls and the nightly sweep may use it. A fetch that would not
+is refused without marking the allowance spent: the jobs wait until 00:00 IST without counting
+an attempt (`last_error` `bq_poll_reserve`), the polls go on, and one log line a day says so.
+
 The day is saved in `sync_state` (lane `facts`, source `bq_day`: an existing row type the worker
 may write; the day, and per kind the bytes used, the limit and whether it is spent) after every
 query that used bytes and after a refusal, and read at start: a restart the same day continues
@@ -317,7 +346,7 @@ When an allowance is used up (or the account cannot be read or saved):
 |---|---|
 | facts sync | the run fails at once, as before (a refused query is not retried) |
 | detect poll | skips until 00:00 IST, saying so once; not a failed tick (while the account cannot be saved, each poll skips and tries again) |
-| job runner | a refused text fetch is treated like "source cannot be reached": no attempt counted, the calls wait until 00:00 IST (`last_error` `bq_day_spent`), or 2 minutes while the account cannot be saved (`bq_day_unsaved`) |
+| job runner | a refused text fetch is treated like "source cannot be reached": no attempt counted, the calls wait until 00:00 IST (`last_error` `bq_day_spent`, or `bq_poll_reserve` when only the poll reserve is left), or 2 minutes while the account cannot be saved (`bq_day_unsaved`); texts already cached are still used |
 | nightly sweep | skips: `{"skipped": "bq_day_spent"}` (or `bq_day_unsaved`) in the night's run row |
 | quality audit | stops: `stop` `bq_day_spent` (or `bq_day_unsaved`) |
 
@@ -594,6 +623,7 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_BQ_FACTS_MAX_BYTES` | 5000000000 | byte cap of every facts and check query (dry-run first; at most 5 GB) |
 | `HUB_BQ_DAY_MAX_BYTES` | 110000000000 | bytes the long-running worker's facts source may use in one calendar day (IST); past it no facts query runs until midnight IST. Sized for hourly runs; production sets 45000000000 for its five. The facts allowance of the day account, which a restart keeps ("The BigQuery day account") |
 | `HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES` | 40000000000 | bytes every transcript read of the long-running worker (detect poll, text fetches, nightly sweep, quality audit) may use in one calendar day (IST); past it no transcript read runs until midnight IST. From the code's numbers; production sets its own, to be adjusted once one poll is measured (`--poll-dry-run`) |
+| `HUB_BQ_POLL_RESERVE_BYTES` | 500000000 | of the transcript day allowance, the bytes every text fetch (job runner, quality audit) must leave for the detect polls and the nightly sweep; a fetch that would not waits until 00:00 IST (`bq_poll_reserve`, no attempt counted). Must be below `HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES` ("What a text fetch scans") |
 | `HUB_BQ_TOTAL_MAX_BYTES` | 20000000000 | bytes one one-shot command (a data checks run, a facts backfill, `pull-leads`, the quality gate's transcript reads) may use in its process; past it no query runs |
 | `HUB_FACTS_WORKING_MONTHS` | 6 | working set: leads whose latest cycle started, or that were dialled or sold, in this many months; also the first calls read |
 | `HUB_FACTS_ACTIVITY_BACKFILL_D` | 90 | days of CRM activity read when there is no watermark (and by the backfill) |
@@ -626,6 +656,9 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_JOB_HEARTBEAT_S` | 60 | lease extension interval while the model runs |
 | `HUB_PAUSE_BASE_S` / `HUB_PAUSE_MAX_S` | 1800 / 14400 | capacity pause, doubled on each pause in a row |
 | `HUB_FETCH_RETRY_S` | 120 | wait when the transcript source cannot be reached (no attempt counted) |
+| `HUB_FETCH_AHEAD_CALLS` | 400 | fetch-ahead: calls of further waiting jobs asked for with a batch's text query (0 to 2000; 0 turns fetch-ahead off: only the batch's own bounded query runs) |
+| `HUB_FETCH_AHEAD_MAX_CHARS` | 20000000 | characters of fetched-ahead text kept in memory at most (1,000,000 to 200,000,000) |
+| `HUB_FETCH_AHEAD_TTL_S` | 10800 | a fetched-ahead text not used within this many seconds is dropped (60 to 86400) |
 | `HUB_FACTS_RETRY_S` | `30,120,480` | facts sync retries after transient errors |
 | `HUB_POLL_WINDOW_H` / `HUB_SWEEP_DAYS` | 48 / 60 | transcript partitions read by a poll and by the nightly sweep |
 | `HUB_POLL_OVERLAP_MIN` | 30 | watermark overlap of a poll |

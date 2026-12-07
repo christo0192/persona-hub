@@ -105,6 +105,13 @@ class TotalBytesCapExceeded(SourceQueryError):
         self.resets_at = resets_at
 
 
+class PollReserveRefusal(TotalBytesCapExceeded):
+    """A transcript text fetch would leave less of the day's transcripts allowance than the
+    reserve kept for detect polls and the nightly sweep (HUB_BQ_POLL_RESERVE_BYTES). Unlike a
+    spent allowance it stops text fetches only: polls go on using the reserve. `resets_at` is
+    the next 00:00 of the day's zone."""
+
+
 class DayAccountUnavailable(SourceQueryError):
     """The long-running worker's day account (`sources.bq_day`) could not be read or saved, so
     no BigQuery read runs until it can (fail closed: a read is never left uncounted)."""
@@ -194,9 +201,11 @@ class DayAllowance(Protocol):
 
     def used(self, kind: str) -> int: ...
 
-    def begin(self, kind: str, name: str) -> None: ...
+    def begin(self, kind: str, name: str, *, keep: int = 0) -> None: ...
 
-    def admit(self, kind: str, name: str, dry_bytes: int, *, reserve: bool) -> None: ...
+    def admit(self, kind: str, name: str, dry_bytes: int, *, reserve: bool, keep: int = 0) -> None: ...
+
+    def room(self, kind: str, *, keep: int = 0) -> int: ...
 
     def settle(self, kind: str, reserved: int, used: int) -> None: ...
 
@@ -275,16 +284,22 @@ class BigQueryRunner:
         zone = self.day_zone.tzname(datetime(nxt.year, nxt.month, nxt.day)) or str(self.day_zone)
         return f"it resets at 00:00 {zone} on {nxt.isoformat()}"
 
-    def _guarded_dry_run(self, name: str, sql: str, params: Sequence[Param], *, reserve: bool = False) -> int:
+    def _guarded_dry_run(
+        self, name: str, sql: str, params: Sequence[Param], *, reserve: bool = False, keep: int = 0,
+        admit: bool = True,
+    ) -> int:  # fmt: skip
         """The checks before a query runs, and its dry run. With the day account and `reserve`,
         the dry-run bytes are held against the allowance until the query settles, so two
-        threads cannot both pass the last gap."""
+        threads cannot both pass the last gap. `keep`: bytes of the day account's allowance the
+        query must leave (the poll reserve of text fetches; ignored without the day account).
+        `admit` False: no check against the allowance after the dry run (a probe)."""
         if not _STAT_NAME.fullmatch(name):
             raise ValueError(f"bad query name {name!r}")
         check_read_only(sql)
         if self.account is not None:
             try:
-                self.account.begin(self.kind, name)  # not read or saved, or spent: no dry run
+                # not read or saved, spent, or no room above `keep`: no dry run
+                self.account.begin(self.kind, name, keep=keep)
             except TotalBytesCapExceeded:
                 self._stat(QueryStat(name, 0, refused="total cap reached"))
                 raise
@@ -311,9 +326,11 @@ class BigQueryRunner:
             raise BytesCapExceeded(
                 f"{name}: the dry run says {dry} bytes, over the per-query cap of {self.max_bytes_per_query}"
             )
+        if not admit:
+            return dry
         if self.account is not None:
             try:
-                self.account.admit(self.kind, name, dry, reserve=reserve)
+                self.account.admit(self.kind, name, dry, reserve=reserve, keep=keep)
             except TotalBytesCapExceeded:
                 self._stat(QueryStat(name, dry, refused="would pass the total cap"))
                 raise
@@ -340,8 +357,36 @@ class BigQueryRunner:
         self._stat(QueryStat(name, dry))
         return dry
 
-    def query(self, name: str, sql: str, params: Sequence[Param] = ()) -> list[dict[str, Any]]:
-        dry = self._guarded_dry_run(name, sql, params, reserve=True)
+    def probe(self, name: str, sql: str, params: Sequence[Param] = (), *, keep: int = 0) -> int:
+        """The bytes a query would scan, from its dry run, with every check before it (read
+        only, the day account readable, the kind not spent, room above `keep`) and the per-query
+        cap (`BytesCapExceeded`), but without the check against the allowance: the caller
+        compares the bytes with `room` and decides. Nothing is held, run or billed, and a probe
+        never marks the allowance spent."""
+        dry = self._guarded_dry_run(name, sql, params, keep=keep, admit=False)
+        self._stat(QueryStat(name, dry))
+        return dry
+
+    def room(self, *, keep: int = 0) -> int:
+        """Bytes a query may still scan now: what the day account's allowance has left above
+        `keep` (counting the holds of running queries), or what this runner's own total has
+        left (`keep` is ignored then)."""
+        if self.account is not None:
+            return self.account.room(self.kind, keep=keep)
+        self._today()
+        return max(0, self.max_bytes_total - self.used_bytes)
+
+    def query(
+        self, name: str, sql: str, params: Sequence[Param] = (), *, keep: int = 0
+    ) -> list[dict[str, Any]]:
+        return self.query_counted(name, sql, params, keep=keep)[0]
+
+    def query_counted(
+        self, name: str, sql: str, params: Sequence[Param] = (), *, keep: int = 0
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """`query`, also returning (dry-run bytes, bytes counted). `keep`: bytes of the day
+        account's allowance the query must leave, else `PollReserveRefusal`."""
+        dry = self._guarded_dry_run(name, sql, params, reserve=True, keep=keep)
         try:
             rows, processed, billed = self.client.run(
                 sql, list(params), location=self.location, maximum_bytes_billed=self.max_bytes_per_query
@@ -359,7 +404,7 @@ class BigQueryRunner:
             self._today()  # a query that ran across midnight counts for the new day
             self.used_bytes += used
         self._stat(QueryStat(name, dry, int(processed or 0), int(billed or 0), ran=True, rows=len(rows)))
-        return rows
+        return rows, dry, used
 
     @staticmethod
     def _wrap(name: str, exc: BaseException) -> SourceError:

@@ -14,6 +14,11 @@ Rules:
   query once the allowance is used up, is refused (`TotalBytesCapExceeded`, with `resets_at`,
   the next 00:00 IST). Once a read of one kind has been refused for the day's allowance, that
   kind is spent until midnight IST: every later read of it is refused without a dry run.
+- The poll reserve: a transcript text fetch (the job runner's, the audit's) must leave
+  `HUB_BQ_POLL_RESERVE_BYTES` of the transcripts allowance for the detect polls and the nightly
+  sweep, which may use it. A text fetch that would not is refused (`PollReserveRefusal`, with
+  `resets_at`) WITHOUT marking the kind spent, and from then on every text fetch of that IST day
+  is refused without a dry run (kept in memory; one log line per day says so).
 - While a query runs, its dry-run bytes are held against the allowance, so two threads cannot
   both take the last gap. When it ends, what BigQuery billed (or processed, if larger) counts.
 - The count survives a restart: after every query that used bytes (and after a refusal) the day
@@ -44,7 +49,7 @@ import psycopg
 from hub_worker.db import bookkeeping
 from hub_worker.db.connection import transaction
 from hub_worker.logs import get_logger
-from hub_worker.sources.bq_runner import DayAccountUnavailable, TotalBytesCapExceeded
+from hub_worker.sources.bq_runner import DayAccountUnavailable, PollReserveRefusal, TotalBytesCapExceeded
 from hub_worker.workdays import IST
 
 log = get_logger(__name__)
@@ -181,6 +186,10 @@ class DayAccount:
         self._used = dict.fromkeys(KINDS, 0)
         self._reserved = dict.fromkeys(KINDS, 0)
         self._spent = dict.fromkeys(KINDS, False)
+        # the day a read that keeps the poll reserve was refused (in memory only: such reads stop
+        # for the rest of that day), and the day that was last logged
+        self._keep_stopped: dict[str, date | None] = dict.fromkeys(KINDS, None)
+        self._keep_logged: dict[str, date | None] = dict.fromkeys(KINDS, None)
         self._loaded = store is None
         self._unsaved = False
 
@@ -302,14 +311,42 @@ class DayAccount:
             resets_at=self.resets_at(day),
         )
 
-    def begin(self, kind: str, name: str) -> None:
+    def _keep_refusal(self, kind: str, day: date, name: str, keep: int, text: str) -> PollReserveRefusal:
+        """A read that must leave `keep` bytes found no room above it: such reads stop for the
+        rest of the day (one log line per day says so); the allowance is NOT marked spent, so
+        the reads that may use the reserve (detect polls, the sweep) go on. Call with `_lock`
+        held."""
+        self._keep_stopped[kind] = day
+        if self._keep_logged[kind] != day:
+            self._keep_logged[kind] = day
+            log.warning(
+                "BigQuery day account: a text fetch would leave less than the poll reserve of %s of the "
+                "day's %s allowance (HUB_BQ_POLL_RESERVE_BYTES; %s of %s used today); text fetches wait "
+                "until 00:00 IST, detect polls and the sweep go on",
+                gb(keep), kind, gb(self._used[kind]), gb(self._limits[kind]),
+            )  # fmt: skip
+        nxt = day + timedelta(days=1)
+        return PollReserveRefusal(
+            f"{name}: {text} the poll reserve of {keep} (HUB_BQ_POLL_RESERVE_BYTES) of the day's {kind} "
+            f"allowance of {self._limits[kind]}; text fetches stop until 00:00 {self._zone_name(nxt)} on "
+            f"{nxt.isoformat()}",
+            resets_at=self.resets_at(day),
+        )
+
+    def begin(self, kind: str, name: str, *, keep: int = 0) -> None:
         """Before the dry run: refuse when the account is unread or unsaved, or the kind is
-        spent today (then no dry run is made)."""
+        spent today (then no dry run is made). With `keep` (bytes the read must leave of the
+        allowance: the poll reserve of text fetches) also when no room is left above it, or such
+        a read was already refused today (`PollReserveRefusal`, the kind stays unspent)."""
         self._ready()
         with self._lock:
             day = self._roll()
             used = self._used[kind]
             if not (self._spent[kind] or used >= self._limits[kind]):
+                if keep > 0 and (self._keep_stopped[kind] == day or used >= self._limits[kind] - keep):
+                    raise self._keep_refusal(
+                        kind, day, name, keep, f"today has used {used} bytes; that leaves less than"
+                    )
                 return
             newly = not self._spent[kind]
             self._spent[kind] = True
@@ -318,12 +355,30 @@ class DayAccount:
             self._save()
         raise exc
 
-    def admit(self, kind: str, name: str, dry_bytes: int, *, reserve: bool) -> None:
+    def room(self, kind: str, *, keep: int = 0) -> int:
+        """Bytes a read may still take now: the allowance left above `keep`, after the bytes
+        used today and the holds of running queries (0 when spent, or when a read that keeps
+        `keep` was refused today)."""
+        with self._lock:
+            day = self._roll()
+            if self._spent[kind] or (keep > 0 and self._keep_stopped[kind] == day):
+                return 0
+            return max(0, self._limits[kind] - max(0, keep) - self._used[kind] - self._reserved[kind])
+
+    def admit(self, kind: str, name: str, dry_bytes: int, *, reserve: bool, keep: int = 0) -> None:
         """After the dry run: refuse when the query would take the allowance past its limit
-        (counting the holds of queries still running); else, with `reserve`, hold its bytes."""
+        (counting the holds of queries still running), or, with `keep`, past the limit less
+        `keep` (`PollReserveRefusal`: the kind is not marked spent); else, with `reserve`, hold
+        its bytes."""
         with self._lock:
             day = self._roll()
             used, held = self._used[kind], self._reserved[kind]
+            if keep > 0 and used + held + dry_bytes > self._limits[kind] - keep:
+                raise self._keep_refusal(
+                    kind, day, name, keep,
+                    f"the dry run says {dry_bytes} bytes; with {used} used today and {held} held by running "
+                    "queries that leaves less than",
+                )  # fmt: skip
             if used + held + dry_bytes <= self._limits[kind]:
                 if reserve:
                     self._reserved[kind] = held + dry_bytes
