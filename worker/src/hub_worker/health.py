@@ -26,7 +26,12 @@ first); no measurement, or a limit of 0, warns nothing (`hub_worker.db_size`). A
   is information (`info`: `model_paused`, with `model_paused_until`), not a failure. A stale facts
   lane or a locked model subscription must never get the worker killed in a loop, which a 503
   would do. The BigQuery day account (sources.bq_day) adds `bq_day_high`, `bq_day_spent` and
-  `bq_day_unsaved` with its figures (`bq_day_conditions`), also never a 503.
+  `bq_day_unsaved` with its figures (`bq_day_conditions`), also never a 503. The weekly limit
+  floor (model_limit) adds `model_floor_reached` (with the left percent and the reset time;
+  `queue_waiting` is then left out: the jobs wait on purpose) and `model_limit_unread` (the floor
+  is on and no valid limit reading has been taken for 30 minutes in working hours), both read
+  from the guard itself at request time (`model_limit_conditions`), also never a 503. A health
+  record `held` (the probe was not run because the floor holds) is not `model_health_failing`.
 
 The body holds names of loops and conditions, ages in seconds, counts, rates and the pause time
 only, never lead data and never who. Any other path is 404. Requests are not logged.
@@ -39,10 +44,12 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from hub_worker.db_size import MB, DbSizeSettings, size_level, size_pct
+from hub_worker.model_limit import UNREAD_WARN_S, GuardSnapshot
 from hub_worker.sources.bq_day import GB as BQ_GB
 from hub_worker.sources.bq_day import HIGH_SHARE as BQ_HIGH_SHARE
 from hub_worker.sources.bq_day import KINDS as BQ_KINDS
@@ -53,6 +60,7 @@ WARNINGS = (
     "facts_stale", "queue_waiting", "model_health_failing", "monitor_stale", "quote_pass_low",
     "lead_open_burst", "access_check_failed", "quality_persona_low", "quality_objection_recall_low",
     "db_size_high", "db_size_critical", "bq_day_high", "bq_day_spent", "bq_day_unsaved",
+    "model_floor_reached", "model_limit_unread",
 )  # fmt: skip
 INFO = ("model_paused",)
 
@@ -75,6 +83,34 @@ def bq_day_conditions(snap: DaySnapshot) -> tuple[list[str], dict[str, Any]]:
     for k in BQ_KINDS:
         body[f"bq_{k}_used_gb"] = round(snap.used[k] / BQ_GB, 3)
         body[f"bq_{k}_limit_gb"] = round(snap.limits[k] / BQ_GB, 3)
+    return warnings, body
+
+
+def _iso(t: float | None) -> str | None:
+    return None if t is None else datetime.fromtimestamp(t, UTC).isoformat()
+
+
+def model_limit_conditions(snap: GuardSnapshot, now: float) -> tuple[list[str], dict[str, Any]]:
+    """The weekly limit floor's warnings and figures (model_limit), read from the guard itself:
+    `model_floor_reached` while model calls are stopped by the floor, `model_limit_unread` when
+    the floor is on and no valid reading has been taken for 30 minutes in working hours. Nothing
+    when the floor is off."""
+    if not snap.on:
+        return [], {}
+    warnings: list[str] = []
+    stopped = snap.stopped(now)
+    if stopped:
+        warnings.append("model_floor_reached")
+    elif snap.in_window and snap.unread_since is not None and now - snap.unread_since >= UNREAD_WARN_S:
+        warnings.append("model_limit_unread")
+    w = snap.weekly
+    body: dict[str, Any] = {
+        "model_floor_pct": snap.floor_pct,
+        "model_left_pct": None if w is None else round(w.left_percent, 1),
+        "model_limit_resets_at": None if w is None else _iso(w.resets_at),
+        "model_stopped_until": _iso(snap.stopped_until) if stopped else None,
+        "model_limit_read_age_s": None if snap.read_at is None else int(max(0.0, now - snap.read_at)),
+    }
     return warnings, body
 
 
@@ -146,7 +182,7 @@ def conditions(reading: MonitorReading | None, now: float, limits: MonitorLimits
     queue_late = oldest is not None and oldest > limits.queue_max_wait_s
     if reading.in_window and not reading.model_paused and queue_late:
         warnings.append("queue_waiting")
-    if reading.model_health_status is not None and reading.model_health_status != "ok":
+    if reading.model_health_status not in (None, "ok", "held"):
         warnings.append("model_health_failing")
     if elapsed > limits.reading_max_age_s:
         warnings.append("monitor_stale")
@@ -201,14 +237,24 @@ def evaluate(
     reading: Callable[[], MonitorReading | None] | None = None,
     limits: MonitorLimits | None = None,
     bq_day: Callable[[], DaySnapshot | None] | None = None,
+    model_limit: Callable[[], GuardSnapshot | None] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """(status code, body). Without `reading` (and `bq_day`) the body is the loop result alone."""
+    """(status code, body). Without `reading` (and `bq_day`, `model_limit`) the body is the loop
+    result alone."""
     extra = conditions(reading(), now, limits or MonitorLimits()) if reading is not None else None
     snap = bq_day() if bq_day is not None else None
     if snap is not None:
         bq_warnings, bq_body = bq_day_conditions(snap)
         extra = extra if extra is not None else {"warnings": [], "info": []}
         extra = {**extra, **bq_body, "warnings": [*extra["warnings"], *bq_warnings]}
+    guard = model_limit() if model_limit is not None else None
+    if guard is not None and guard.on:
+        limit_warnings, limit_body = model_limit_conditions(guard, now)
+        extra = extra if extra is not None else {"warnings": [], "info": []}
+        kept = extra["warnings"]
+        if "model_floor_reached" in limit_warnings:
+            kept = [w for w in kept if w != "queue_waiting"]  # the jobs wait for the floor on purpose
+        extra = {**extra, **limit_body, "warnings": [*kept, *limit_warnings]}
     if not heartbeats:
         return 503, {"status": "no_loops", "stale_loops": [], **(extra or {})}
     stale = sorted(name for name, beat in heartbeats.items() if now - beat >= max_age_s)
@@ -231,9 +277,11 @@ class HealthServer:
         reading: Callable[[], MonitorReading | None] | None = None,
         limits: MonitorLimits | None = None,
         bq_day: Callable[[], DaySnapshot | None] | None = None,
+        model_limit: Callable[[], GuardSnapshot | None] | None = None,
     ) -> None:
         self.host = host
         self._bq_day = bq_day
+        self._model_limit = model_limit
         self.port = port
         self._heartbeats = heartbeats
         self._clock = clock
@@ -261,6 +309,7 @@ class HealthServer:
                         outer._reading,
                         outer._limits,
                         outer._bq_day,
+                        outer._model_limit,
                     )
                 data = json.dumps(body).encode("utf-8")
                 self.send_response(code)

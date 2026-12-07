@@ -25,6 +25,11 @@ Per batch:
   pause (usage limit, login, CLI missing) -> the job is delayed and all claiming stops for 30
   minutes, doubling on each pause in a row up to 4 hours; after a pause, one call at a time
   probes until a model run gets through.
+- The weekly limit floor (model_limit): while its guard holds (the floor is reached, or no valid
+  limit reading), no slot claims anything, so nothing is fetched or counted. A batch the guard
+  holds inside its model run (a reading taken just then found the floor) is delayed until the
+  hold ends, without counting an attempt and without the usage-limit pause, so the admin's
+  "Resume queue" cannot start model calls under the floor.
 - When the batch's leases were lost meanwhile, nothing is written and the jobs still held are
   handed back.
 - `abort()` (the drain time is over) ends the running model processes; the slots then write
@@ -53,6 +58,8 @@ from hub_worker.db import queue, results
 from hub_worker.db.queue import DEFAULT_RETRY_DELAYS_S, Batch, Job
 from hub_worker.db.results import LeaseLost, QueuePolicy
 from hub_worker.logs import get_logger, ref
+from hub_worker.model_limit import RETRY_FIRST_S, Hold
+from hub_worker.model_runner import RunStatus
 from hub_worker.sources.bq_runner import DayAccountUnavailable, TotalBytesCapExceeded
 from hub_worker.sources.transcripts import TranscriptSource, fetch_window_start
 from hub_worker.sync.poller import transcript_keys
@@ -62,6 +69,10 @@ log = get_logger(__name__)
 
 class Abortable(Protocol):
     def terminate_all(self) -> int: ...
+
+
+class Holding(Protocol):
+    def holding(self, now: float | None = None) -> Hold | None: ...
 
 
 @dataclass(frozen=True)
@@ -173,6 +184,7 @@ class JobRunner:
         worker_id: str | None = None,
         model: Abortable | None = None,
         clock: Callable[[], datetime] = utc_now,
+        guard: Holding | None = None,
     ) -> None:
         self._connect = connect
         self._source = source
@@ -181,6 +193,7 @@ class JobRunner:
         self.worker_id = worker_id or queue.make_worker_id()
         self._model = model
         self._clock = clock
+        self._guard = guard  # the weekly limit floor (model_limit); None: off
         self._lock = threading.Lock()
         self._aborted = threading.Event()
         self._pause_level = 0
@@ -212,6 +225,16 @@ class JobRunner:
             )
         return self._clock() + timedelta(seconds=seconds)
 
+    def held(self) -> Hold | None:
+        """The weekly limit floor's current hold, without taking a reading (None: off or none)."""
+        return self._guard.holding() if self._guard is not None else None
+
+    def _held_until(self) -> datetime:
+        hold = self.held()
+        if hold is not None:
+            return datetime.fromtimestamp(hold.until, UTC)
+        return self._clock() + timedelta(seconds=RETRY_FIRST_S)
+
     def _model_got_through(self) -> None:
         with self._lock:
             self._pause_level = 0
@@ -242,6 +265,8 @@ class JobRunner:
         try:
             conn = self._connect()
             while not stopping() and not self.aborted:
+                if self.held() is not None:
+                    return  # the weekly limit floor holds: claim nothing (the jobs just wait)
                 probing = self.probing
                 if probing and slot != 0:
                     return  # after a pause one call at a time probes, on slot 0
@@ -292,6 +317,7 @@ class JobRunner:
         lead_id: str,
         write_set: WriteSet | None = None,
         pause_until: datetime | None = None,
+        pause_queue: bool = True,
     ) -> Counter[str]:
         """Apply the outcomes of the jobs in `outcomes` (and the write set) in one transaction."""
         jobs = tuple(j for j in batch.jobs if j.call_id in outcomes)
@@ -306,6 +332,7 @@ class JobRunner:
                 [outcomes[j.call_id] for j in jobs],
                 policy=self.settings.policy,
                 pause_until=pause_until,
+                pause_queue=pause_queue,
             )
         except LeaseLost:
             log.warning("batch lost its lease before writing; nothing was written")
@@ -422,6 +449,7 @@ class JobRunner:
             return Counter({"lease_lost": len(batch.jobs)})
 
         pause_until = None
+        pause_queue = True
         write_set = None
         if result is None:
             for c in to_analyse:
@@ -431,9 +459,14 @@ class JobRunner:
             for o in result.outcomes:
                 settled[o.call_id] = o
             write_set = result.write_set
-            if result.pause is not None:
+            if result.pause == RunStatus.HELD.value:
+                # the weekly limit floor: these calls wait for it, nothing else pauses
+                pause_until, pause_queue = self._held_until(), False
+                log.warning("model calls held by the weekly limit floor; the batch's calls wait until %s",
+                            pause_until.isoformat())  # fmt: skip
+            elif result.pause is not None:
                 pause_until = self._pause_until()
                 log.warning("model capacity paused (%s) until %s", result.pause, pause_until.isoformat())
             elif result.model_run is not None:
                 self._model_got_through()
-        return self._settle(conn, batch, settled, lead_id, write_set, pause_until)
+        return self._settle(conn, batch, settled, lead_id, write_set, pause_until, pause_queue)

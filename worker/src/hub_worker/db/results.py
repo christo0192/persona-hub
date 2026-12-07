@@ -603,12 +603,14 @@ def apply_batch(
     *,
     policy: QueuePolicy | None = None,
     pause_until: datetime | None = None,
+    pause_queue: bool = True,
     timeouts: Timeouts = DEFAULT_TIMEOUTS,
 ) -> ApplyReport:
     """Write `write_set` and turn each job's outcome into its queue action, in ONE transaction.
 
     Every job of the batch needs exactly one outcome. A PAUSE outcome needs `pause_until`: the job
-    is delayed until then and claiming stops until then (the queued jobs are delayed too). Raises
+    is delayed until then and claiming stops until then (the queued jobs are delayed too); with
+    `pause_queue` False only the batch's paused jobs are delayed (the weekly limit floor). Raises
     LeaseLost, having written nothing, when a job of the batch is no longer held by it."""
     policy = policy or QueuePolicy()
     by_call: dict[str, CallOutcome] = {}
@@ -641,7 +643,7 @@ def apply_batch(
         if len(held) != len(batch.jobs):
             raise LeaseLost("a job of the batch is no longer held; nothing was written")
         _write(conn, write_set, transcripts)
-        if pause_until is not None and any(o.outcome is Outcome.PAUSE for o in outcomes):
+        if pause_queue and pause_until is not None and any(o.outcome is Outcome.PAUSE for o in outcomes):
             queue.pause_claims(conn, pause_until, delay_queued=True)
             report.actions["queue_paused"] += 1
         for job in batch.jobs:

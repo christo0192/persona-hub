@@ -2,8 +2,9 @@
  * Ops (/ops, admins only) on api.admin_ops_status: data age per lane, the model pause and its
  * health record, the analysis queue by state and priority, the last 7 days' throughput and
  * timing, failed jobs, transcript and call states, the database size against the hosted plan's
- * limit (the worker's last measurement), and the latest sync runs. "Resume queue"
- * (api.admin_resume_queue, design 7.9) asks inside the page first. The status re-reads every
+ * limit (the worker's last measurement), the model's weekly limit floor (the worker's newest
+ * reading), and the latest sync runs. "Resume queue" (api.admin_resume_queue, design 7.9) asks
+ * inside the page first; it clears the usage-limit pause only, never the weekly limit floor. The status re-reads every
  * 60 seconds while the tab is visible.
  */
 import { useQuery } from "@tanstack/react-query";
@@ -22,7 +23,8 @@ import { fmt, longDay, pct } from "../../lib/format";
 import type { Tone } from "../../lib/labels";
 import { ANALYSIS_STATE } from "../lead/logic";
 import { StatusArea, useConfirmedWrite, when } from "../admin/common";
-import { DB_SIZE_SOURCE, dbSize, dbSizeTone, dbSizeWord, mb } from "./dbSize";
+import { dbSize, dbSizeTone, dbSizeWord, mb } from "./dbSize";
+import { isWatermark, modelLimit, modelLimitLine, modelLimitStopped } from "./modelLimit";
 import "../admin/admin.css";
 
 export const OPS_REFRESH_MS = 60_000;
@@ -160,6 +162,7 @@ function ModelCard({ d }: { d: OpsStatus }) {
   const delayed = d.queue.by_state.delayed ?? 0;
   const pausedText = d.model.paused ? (d.model.paused_until ? `Paused until ${when(d.model.paused_until)}` : "Paused, with no end time") : "Running";
   const h = d.model.health;
+  const limit = modelLimit(d);
   return (
     <Card title="Model" sub="The analysis model's pause and its last health check" testId="ops-model">
       <div className="ops-model">
@@ -174,6 +177,18 @@ function ModelCard({ d }: { d: OpsStatus }) {
             <dt>Delayed jobs</dt>
             <dd className="num">{fmt(delayed)}</dd>
           </div>
+          {limit ? (
+            <div>
+              <dt>Weekly limit</dt>
+              <dd data-testid="ops-model-limit">
+                <StatusDot
+                  label={modelLimitLine(limit, d.server_time, when)}
+                  tone={modelLimitStopped(limit, d.server_time) ? "warn" : "ok"}
+                  sub={limit.readAt ? `Read ${when(limit.readAt)}. The floor changes only with the worker setting HUB_MODEL_WEEKLY_MIN_LEFT_PCT` : undefined}
+                />
+              </dd>
+            </div>
+          ) : null}
           <div>
             <dt>Last healthy</dt>
             <dd>{h?.last_ok_at ? when(h.last_ok_at) : <span className="muted">No health check yet</span>}</dd>
@@ -195,7 +210,7 @@ function ModelCard({ d }: { d: OpsStatus }) {
             disabled={w.paused || !!w.asking}
             onClick={() =>
               w.ask(null, "Resume the queue now?", "Resume queue", {
-                detail: `This clears the model pause and puts ${fmt(delayed)} delayed ${delayed === 1 ? "job" : "jobs"} back in the queue.`,
+                detail: `This clears the model pause and puts ${fmt(delayed)} delayed ${delayed === 1 ? "job" : "jobs"} back in the queue. It does not lift the weekly limit floor.`,
               })
             }
           >
@@ -465,8 +480,9 @@ function RunsCard({ d }: { d: OpsStatus }) {
 }
 
 function SyncStateCard({ d }: { d: OpsStatus }) {
-  // the size measurement has its own card and no watermark
-  const rows = d.sync_state.filter((r) => !(r.lane === DB_SIZE_SOURCE.lane && r.source === DB_SIZE_SOURCE.source));
+  // rows that hold kept state (the size measurement, the facts schedule, the BigQuery day, the
+  // model's weekly limit) are not watermarks; the size and the limit have their own places
+  const rows = d.sync_state.filter(isWatermark);
   const cols: Column<OpsStatus["sync_state"][number]>[] = [
     { id: "src", header: "Source", cell: (r) => <span className="brk">{`${LANE_LABEL[r.lane] ?? r.lane}, ${r.source}`}</span> },
     { id: "wm", header: "Read up to", cell: (r) => <span className="mono brk">{r.watermark ?? "Not yet"}</span> },

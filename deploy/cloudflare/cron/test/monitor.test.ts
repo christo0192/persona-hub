@@ -330,6 +330,52 @@ describe("the worker's warnings in the check output", () => {
     expect(checkProblems(machine)[0]).toMatch(/^URGENT: the database is at 86\.3%/);
   });
 
+  it("names the weekly limit floor's two warnings with the left share, the floor and the end", () => {
+    const runbook = 'see docs/runbooks/model-cli-login.md, "The weekly limit floor"';
+    const floor = {
+      ...BODY_OK,
+      status: "warn",
+      warnings: ["model_floor_reached"],
+      model_floor_pct: 33,
+      model_left_pct: 31.5,
+      model_limit_resets_at: "2026-12-10T04:00:00+00:00",
+      model_stopped_until: "2026-12-10T04:01:00+00:00",
+    };
+    expect(healthWarnings(JSON.stringify(floor))).toEqual([
+      `31.5% of the model's weekly limit is left, at or under the worker's floor of 33%: no model calls until 2026-12-10T04:01:00+00:00; the calls wait, nothing fails; ${runbook}`,
+    ]);
+    // figures that are missing or odd are left out, never echoed
+    const odd = { ...floor, model_left_pct: "plenty", model_floor_pct: null, model_stopped_until: "soon <b>" };
+    expect(healthWarnings(JSON.stringify(odd))).toEqual([
+      `the model's weekly limit is low, at or under the worker's floor: no model calls until the weekly limit resets; the calls wait, nothing fails; ${runbook}`,
+    ]);
+    const unread = { ...BODY_OK, status: "warn", warnings: ["model_limit_unread"] };
+    expect(healthWarnings(JSON.stringify(unread))).toEqual([
+      `the worker has not been able to read the model's weekly limit for 30 minutes or more, so it makes no model calls; ${runbook}`,
+    ]);
+  });
+
+  it("names the three BigQuery day warnings with the allowances /healthz carries, not as other warnings", () => {
+    const runbook = 'see docs/runbooks/alerts.md, "BigQuery day account"';
+    const day = {
+      ...BODY_OK,
+      status: "warn",
+      bq_day: "2026-12-07",
+      bq_facts_used_gb: 21.25,
+      bq_facts_limit_gb: 25,
+      bq_transcripts_used_gb: 5,
+      bq_transcripts_limit_gb: 5,
+    };
+    expect(healthWarnings(JSON.stringify({ ...day, warnings: ["bq_day_spent", "bq_day_high", "bq_day_unsaved"] }))).toEqual([
+      `a BigQuery day allowance of the worker is used up (facts 21.3 of 25 GB, transcripts 5 of 5 GB); reads of that kind stop until 00:00 IST; ${runbook}`,
+      `the worker has used 80% or more of a BigQuery day allowance (facts 21.3 of 25 GB, transcripts 5 of 5 GB); ${runbook}`,
+      `the worker cannot read or save its BigQuery day account, so no BigQuery read runs (the database?); ${runbook}`,
+    ]);
+    const bare = { ...BODY_OK, status: "warn", warnings: ["bq_day_high"], bq_facts_used_gb: "<b>", bq_transcripts_limit_gb: -1 };
+    expect(healthWarnings(JSON.stringify(bare))).toEqual([`the worker has used 80% or more of a BigQuery day allowance; ${runbook}`]);
+    expect(healthWarnings(JSON.stringify(bare)).join(" ")).not.toMatch(/other warning/);
+  });
+
   it("adds the pause as information, never alone, and never echoes text it does not know", () => {
     const paused = { ...BODY_OK, info: ["model_paused"], model_paused_until: "2026-12-02T10:30:00+00:00" };
     expect(healthWarnings(JSON.stringify(paused))).toEqual([]);

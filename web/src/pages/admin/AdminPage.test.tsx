@@ -135,4 +135,40 @@ describe("Ops", () => {
     expect(await screen.findByTestId("write-result")).toHaveTextContent("Queue resumed. 2 delayed jobs are back in the queue.");
     expect(resumed).toBe(1);
   });
+
+  it("shows the weekly limit floor near the model and keeps kept-state rows out of the watermarks", async () => {
+    const row = (lane: string, source: string, detail: OpsStatus["sync_state"][number]["detail"], watermark: string | null = null) => ({
+      lane,
+      source,
+      watermark,
+      updated_at: "2026-12-02T07:59:00Z",
+      age_minutes: 1,
+      detail,
+    });
+    const ops: OpsStatus = {
+      ...OPS,
+      model: { paused: false, paused_until: null, health: null },
+      sync_state: [
+        row("analysis", "model_limit", {
+          floor_pct: 33,
+          left_pct: 31.5,
+          used_pct: 68.5,
+          resets_at: "2026-12-09T04:00:00Z",
+          read_at: "2026-12-02T07:58:00Z",
+          stopped: true,
+          stopped_until: "2026-12-09T04:01:00Z",
+        }),
+        row("facts", "bq_day", { day: "2026-12-02" }),
+        row("facts", "calls", {}, "2026-12-02T07:30:00Z"),
+        row("facts", "schedule", { times: ["08:00"] }),
+      ],
+    };
+    renderApp("/ops", { api: fakeApi({ ...as("admin"), admin_ops_status: () => ops }) });
+    const line = await screen.findByTestId("ops-model-limit");
+    expect(line).toHaveTextContent("Model weekly limit: 31.5% left, floor 33%, resets 9 Dec, 09:30; stopped until 9 Dec, 09:31");
+    expect(line).toHaveTextContent("HUB_MODEL_WEEKLY_MIN_LEFT_PCT");
+    const rows = within(screen.getByTestId("ops-sync")).getAllByRole("row");
+    expect(rows).toHaveLength(2); // the header and facts, calls
+    expect(screen.getByTestId("ops-sync")).not.toHaveTextContent(/model_limit|bq_day|schedule/);
+  });
 });

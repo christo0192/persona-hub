@@ -12,7 +12,15 @@ Outcomes (`RunStatus`):
                run `codex login`)
   UNAVAILABLE  the command could not be started: the caller pauses and alerts
   FAILED       timeouts or failures with no recognisable cause, after the bounded retries
-`RunResult.should_pause` is true for the first three non-OK outcomes.
+  HELD         the weekly limit floor (model_limit) let no call run: the floor is reached, or no
+               valid limit reading could be taken. The CLI was not started; the caller lets the
+               work wait without counting an attempt
+`RunResult.should_pause` is true for LIMITED, AUTH, UNAVAILABLE and HELD.
+
+The weekly limit floor: when HUB_MODEL_WEEKLY_MIN_LEFT_PCT is set, `_once_in` asks the runner's
+`model_limit.LimitGuard` before EVERY start of the CLI for a prompt (the one place every model
+call of the worker passes) and starts nothing when it holds. `read_limits()` takes the guard's
+readings through the model gate's `limits -m <model>` request.
 
 Limits and login problems are read only from error events, stderr and stray non-JSON output,
 never from the model's own text, which quotes transcripts and may say anything. A run that
@@ -52,6 +60,7 @@ from enum import StrEnum
 
 from hub_worker.config import CHILD_ENV_BASE, Settings, refused_env_name
 from hub_worker.logs import get_logger
+from hub_worker.model_limit import LimitGuard, LimitReading, LimitUnreadable, default_guard, parse_answer
 
 log = get_logger(__name__)
 
@@ -75,6 +84,7 @@ class RunStatus(StrEnum):
     AUTH = "auth"
     UNAVAILABLE = "unavailable"
     FAILED = "failed"
+    HELD = "held"
 
 
 @dataclass(frozen=True)
@@ -88,7 +98,7 @@ class RunResult:
 
     @property
     def should_pause(self) -> bool:
-        return self.status in (RunStatus.LIMITED, RunStatus.AUTH, RunStatus.UNAVAILABLE)
+        return self.status in (RunStatus.LIMITED, RunStatus.AUTH, RunStatus.UNAVAILABLE, RunStatus.HELD)
 
 
 @dataclass(frozen=True)
@@ -101,7 +111,8 @@ class _Attempt:
 
 @dataclass(frozen=True)
 class HealthResult:
-    status: str  # ok | limited | auth | unavailable | unhealthy | no_recent_success | version_mismatch
+    # ok | limited | auth | unavailable | unhealthy | no_recent_success | version_mismatch | held
+    status: str
     source: str  # recent_job | probe | none
     probed: bool
     detail: str
@@ -202,10 +213,14 @@ class CodexRunner:
         *,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        guard: LimitGuard | None = None,
     ) -> None:
         self.settings = settings
         self._sleep = sleep
         self._clock = clock
+        # the weekly limit floor: the shared guard when given, else one of its own while the floor
+        # is on (never none then), reading through this runner
+        self.guard: LimitGuard | None = guard or default_guard(settings, self.read_limits)
         self.last_success_at: float | None = None  # wall-clock time of the last good real job
         # live model processes, so a stop that cannot wait can end them (design 7.12)
         self._procs: set[subprocess.Popen[str]] = set()
@@ -215,6 +230,11 @@ class CodexRunner:
     @property
     def aborted(self) -> bool:
         return self._aborted
+
+    def use_guard(self, guard: LimitGuard | None) -> None:
+        """Use this (shared) weekly-limit guard; None keeps the runner's own."""
+        if guard is not None:
+            self.guard = guard
 
     def terminate_all(self) -> int:
         """End every running model process tree and refuse to start new ones. Used when the
@@ -273,6 +293,13 @@ class CodexRunner:
             return self._once_in(prompt, cwd)
 
     def _once_in(self, prompt: str, cwd: str) -> _Attempt:
+        if self._aborted:
+            return _Attempt(RunStatus.FAILED, None, {}, "stopping")
+        # the weekly limit floor, before every start of the CLI for a prompt (model_limit)
+        if self.guard is not None:
+            hold = self.guard.admit()
+            if hold is not None:
+                return _Attempt(RunStatus.HELD, None, {}, f"held_{hold.reason}")
         with self._procs_lock:
             if self._aborted:
                 return _Attempt(RunStatus.FAILED, None, {}, "stopping")
@@ -341,6 +368,41 @@ class CodexRunner:
         )
         return RunResult(status, last.text, last.usage, n, seconds, reason)
 
+    def read_limits(self) -> LimitReading:
+        """One limit reading through the model gate (`<codex> limits -m <model>`): the gate runs a
+        tiny no-data call and answers with checked figures only (deploy/worker/hub_model_gate.py).
+        Raises LimitUnreadable with a short code when it fails or the answer does not parse."""
+        args = [*self.settings.codex_command, "limits", "-m", self.settings.model]
+        started = time.monotonic()
+        with scratch_dir() as cwd:
+            with self._procs_lock:
+                if self._aborted:
+                    raise LimitUnreadable("stopping")
+                try:
+                    proc = self._spawn(args, cwd)
+                except OSError as e:
+                    raise LimitUnreadable("cli_not_started") from e
+                self._procs.add(proc)
+            try:
+                try:
+                    stdout, _stderr = proc.communicate(input="", timeout=self.settings.codex_timeout_s)
+                except subprocess.TimeoutExpired as e:
+                    _kill_tree(proc)
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+                        proc.communicate(timeout=15)
+                    raise LimitUnreadable("timeout") from e
+                except (OSError, ValueError) as e:
+                    raise LimitUnreadable("stopping") from e
+            finally:
+                with self._procs_lock:
+                    self._procs.discard(proc)
+        seconds = time.monotonic() - started
+        if proc.returncode != 0:
+            log.info("model limit reading failed: exit=%d seconds=%.1f", proc.returncode, seconds)
+            raise LimitUnreadable(f"exit_{proc.returncode}")
+        log.info("model limit reading taken: seconds=%.1f", seconds)
+        return parse_answer(stdout or "", time.time())
+
     def record_job_success(self, at: float | None = None) -> None:
         """Call after a real job's answer passed validation; the health check reuses it."""
         self.last_success_at = time.time() if at is None else at
@@ -377,6 +439,10 @@ class CodexRunner:
         last = self.last_success_at
         if last is not None and 0 <= now - last <= self.settings.health_fresh_s:
             return HealthResult("ok", "recent_job", False, "a real job succeeded within the window", version)
+        hold = self.guard.holding(now) if self.guard is not None else None
+        if hold is not None:
+            what = "weekly limit floor reached" if hold.reason == "floor" else "no valid limit reading"
+            return HealthResult("held", "none", False, f"model calls held: {what}", version)
         if not queue_idle:
             return HealthResult(
                 "no_recent_success",

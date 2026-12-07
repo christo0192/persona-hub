@@ -156,8 +156,8 @@ the conditions (counts and times only) and its `/healthz` answers:
 | Warning (alert message) | Means | Do |
 |---|---|---|
 | `facts_stale`: no successful facts sync for N minutes | In working hours, with a facts source configured, no facts run succeeded within `HUB_HEALTH_FACTS_MAX_AGE_S` (unset: the longest gap between `HUB_FACTS_AT` times plus one hour: 2 hours when hourly, 4 hours in production; counted from the day's start, so the night does not count). The app's data-age line turns amber past the same limit. | Ops page, the facts runs: the error of the last failed run. A query error (a renamed column, a refused query, the day's BigQuery cap) needs a fix or waits for the next day; a network error usually clears by itself. |
-| `queue_waiting`: a call has waited N minutes for analysis while the model is not paused | The oldest waiting job is older than `HUB_HEALTH_QUEUE_MAX_WAIT_S` (30 minutes) and claiming is not paused. | Ops page: failed and delayed jobs; `fly logs` for the job runner. |
-| `model_health_failing`: the model health check is failing: <status> | The last model health record is not `ok` (`auth`: log the CLI in again, [model-cli-login.md](model-cli-login.md); `limited`: [model-subscription-locked.md](model-subscription-locked.md)). | As the status says. |
+| `queue_waiting`: a call has waited N minutes for analysis while the model is not paused | The oldest waiting job is older than `HUB_HEALTH_QUEUE_MAX_WAIT_S` (30 minutes) and claiming is not paused (nor stopped by the weekly limit floor, which has its own warning). | Ops page: failed and delayed jobs; `fly logs` for the job runner. |
+| `model_health_failing`: the model health check is failing: <status> | The last model health record is not `ok` (nor `held`: the weekly limit floor held the probe, see `model_floor_reached`) (`auth`: log the CLI in again, [model-cli-login.md](model-cli-login.md); `limited`: [model-subscription-locked.md](model-subscription-locked.md)). | As the status says. |
 | `monitor_stale`: the worker could not read its status for N minutes | The minute's reading failed (usually the database). | `fly logs`; Supabase status. |
 | `quote_pass_low`: today's share of quotes that passed the verbatim check is under the alert threshold (N%) | Today's (IST) share of quotes that passed the verbatim check is under `HUB_HEALTH_QUOTE_PASS_MIN` (97%, design 7.8), with at least `HUB_HEALTH_QUOTE_MIN_CALLS` (20) calls read today. The body carries `quote_pass_rate` and `quote_calls`. Failing quotes are never shown; the risk is a model or prompt change that makes the reads worse. | Ops page, "daily": the quote pass rate by day. If it fell on one day after a CLI or prompt change, pause the queue and compare a few calls' cards with their transcripts; if it stays low, raise it with the owner before changing the threshold. |
 | `lead_open_burst`: N user(s) opened more leads in the last hour than the alert limit (highest M) | Some user opened more than `HUB_HEALTH_LEAD_OPENS_MAX` (200, design 10.1) leads in the last hour. The body carries `lead_open_users_over` and `lead_open_max`, never who. The hard limit of 300 opens an hour still applies. | Admin page, Access log, action `open_lead`, today: find the user and ask. If it looks like scraping, press "Disable" on the Admin page (effective on their next click). |
@@ -167,6 +167,11 @@ the conditions (counts and times only) and its `/healthz` answers:
 
 | `db_size_high`: the database is at N% of its L MB limit (S MB); plan the next step this week | The size the last facts run measured is at or over `HUB_DB_SIZE_WARN_PCT` (70%) of `HUB_DB_SIZE_LIMIT_MB` (500, the hosted free plan's limit). The body carries `db_size_mb`, `db_size_limit_mb`, `db_size_pct`, `db_size_age_s`. | "Database size" below, in order. |
 | `db_size_critical`: URGENT: the database is at N% of its L MB limit (S MB); act today | At or over `HUB_DB_SIZE_CRIT_PCT` (85%). At the limit the hosted plan turns the database read-only; every read of the app writes an access-log row and a rate counter, so read-only means **the app stops**. | "Database size" below, the same day. |
+| `model_floor_reached`: N% of the model's weekly limit is left, at or under the worker's floor of M%: no model calls until <time> | The floor under the subscription's weekly limit (`HUB_MODEL_WEEKLY_MIN_LEFT_PCT`, production 33: the owner's 30 plus 3 points) is reached. No model call runs and no new reading is taken until the weekly window resets (plus one minute); jobs wait without failing or counting an attempt, and `queue_waiting` is not sent meanwhile. The body carries `model_left_pct`, `model_floor_pct`, `model_limit_resets_at`, `model_stopped_until`. | Nothing, as a rule: the worker resumes by itself after the reset. "Resume queue" does not lift the floor; only the setting changes it ([model-cli-login.md](model-cli-login.md), "The weekly limit floor"). If the backlog cannot wait, raise it with the owner. |
+| `model_limit_unread`: the worker has not been able to read the model's weekly limit for 30 minutes or more, so it makes no model calls | With the floor on, no valid limit reading for 30 minutes in working hours (fail closed: no model call runs). The reading is tried again after 5 minutes, then 10, 20 and at most every 30. Causes: the CLI is logged out or its own limit is used up (the reading is itself a tiny model call), the gate is not running, or the saved state cannot be read from the database. | `fly logs --app <FLY_APP>`: lines `model limit: ...` and `hub-model-gate: limit reading ...` say which. Log in again if needed ([model-cli-login.md](model-cli-login.md)); `hub-run python -m hub_worker --check` shows the saved reading. |
+| `bq_day_spent`: a BigQuery day allowance of the worker is used up (facts U of L GB, transcripts U of L GB); reads of that kind stop until 00:00 IST | One of the two allowances of the worker's BigQuery day account was reached, or a read of it was refused today: reads of that kind (facts sync, or transcript polls and fetches) stop until midnight IST; jobs wait without counting an attempt. The body carries `bq_day` and `bq_<kind>_used_gb` / `_limit_gb`. | "BigQuery day account" below. |
+| `bq_day_high`: the worker has used 80% or more of a BigQuery day allowance (...) | Either allowance is at or over 80% used today (a spent one is reported as spent instead). | "BigQuery day account" below: on an ordinary day, measure and raise the allowance. |
+| `bq_day_unsaved`: the worker cannot read or save its BigQuery day account, so no BigQuery read runs | The day's count could not be read at start or saved after a query (usually the database). Fail closed: no BigQuery read runs until it can; each later read tries again first. | `fly logs`; Supabase status. It clears by itself once the database answers. |
 
 A paused model is information, not a failure (`info: ["model_paused"]` with
 `model_paused_until`); the alert adds "(information) the model is paused until ..." when it is
@@ -182,6 +187,20 @@ shows the JSON body (`{"status": "ok", ...}`), the warnings reach the alert webh
 not, the cron alerts only on a failing check (503) and on the machine itself; the warnings are
 then visible on `/healthz` inside the machine (`fly ssh console`, then
 `curl -s localhost:8080/healthz`) and on the Ops page, but not as alerts.
+
+### BigQuery day account
+
+The worker counts every BigQuery read in one account per IST day with two allowances, facts
+(`HUB_BQ_DAY_MAX_BYTES`) and transcripts (`HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES`), saved in
+`sync_state` (`facts` / `bq_day`) so a restart keeps the count (README, "The BigQuery day
+account"). `hub-run python -m hub_worker --check` prints both allowances and today's bytes.
+
+- **Spent**: nothing to do for today; the count starts again at 00:00 IST. If it was an ordinary
+  day, the allowance is too small: measure (`--poll-dry-run` for the transcript polls; the facts
+  runs' `sync_run` rows carry their bytes under `bq`) and raise the value in `deploy/fly/fly.toml`
+  (deploy-worker). Never raise it to work around a runaway: find which read grew first.
+- **High**: as above, before it is spent.
+- **Unsaved**: the database did not answer; see `monitor_stale` and Supabase status.
 
 ### Database size
 

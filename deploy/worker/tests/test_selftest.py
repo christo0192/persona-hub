@@ -35,6 +35,19 @@ def test_the_gate_check_fails_without_a_gate_or_an_unreadable_environment() -> N
     assert '[ -z "$gate_env" ]' in block  # an empty read counts as unread
 
 
+def test_the_three_gate_requests_and_no_session_log_at_rest() -> None:
+    # --version runs; a changed exec and a changed or badly named limit reading are refused
+    assert "hub-model --version 2>&1)" in TEXT
+    assert "hub-model exec --json >/dev/null 2>&1" in TEXT
+    assert "hub-model limits -m 'bad model;id'" in TEXT and "hub-model limits -m gpt-x extra" in TEXT
+    assert TEXT.count("[ $code = 64 ] && pass") == 4  # changed exec, login, two limit readings
+    # the session-log check searches as codexrun and fails when the search itself fails
+    block = TEXT[TEXT.index("sessions=/data/codex/.codex/sessions") :]
+    assert 'as_cli find "$sessions" ! -type d' in block
+    assert 'else fail "could not search the model\'s sessions folder' in block
+    assert 'fail "model session logs at rest' in block
+
+
 def test_refusals_have_a_control_and_writes_check_the_reason() -> None:
     assert 'as_hub true && as_cli true && pass "commands run as hub and as codexrun"' in TEXT
     assert "each user can read its own files" in TEXT

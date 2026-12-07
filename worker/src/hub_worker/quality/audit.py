@@ -24,7 +24,9 @@ re-read calls. The daily quote pass rate has its own warning already (`quote_pas
 Capacity rules: the step runs only outside working hours, never while the model is paused, never
 while the job queue has work that is due or running, and starts no new call after its time
 budget. A usage limit, lock or login problem pauses the queue exactly as the job runner does
-(`codex_paused_until`, queued jobs delayed) and stops the step. A fetch the BigQuery day account
+(`codex_paused_until`, queued jobs delayed) and stops the step. The weekly limit floor
+(model_limit) stops it too, before it fetches anything when the floor's guard already holds, and
+without pausing the queue (`stop`: `model_held`). A fetch the BigQuery day account
 refuses (the day's transcript allowance used up, or the account not readable or savable) stops
 the step too and says so (`stop`: `bq_day_spent` or `bq_day_unsaved`).
 """
@@ -286,6 +288,7 @@ def run_weekly_audit(
     pause_s: float,
     qualify_ms: int = 300_000,
     monotonic: Callable[[], float] = time.monotonic,
+    model_held: Callable[[], bool] = lambda: False,
 ) -> dict[str, Any]:
     """One night of the weekly audit. Returns the night's counts (for the housekeeping run row)."""
     began = monotonic()
@@ -345,6 +348,8 @@ def run_weekly_audit(
             return close("model_paused", 0)
         if not queue_idle():
             return close("queue_busy", 0)
+        if model_held():
+            return close("model_held", 0)
 
         candidates = _candidates(conn, now - timedelta(days=settings.lookback_days))
         picks = pick_calls(candidates, settings.calls - done, f"quality_audit|{week.isoformat()}")
@@ -357,6 +362,8 @@ def run_weekly_audit(
                 return close("time_budget", audited)
             if window.is_open(datetime.now(now.tzinfo)):
                 return close("working_hours", audited)
+            if model_held():
+                return close("model_held", audited)
             try:
                 got = source.fetch_text(
                     [c.key], call_window_start=(c.key.source_call_at or c.started_at) - FETCH_MARGIN
@@ -393,6 +400,9 @@ def run_weekly_audit(
                 audited += 1
                 continue
             usage = dict(result.model_run.usage) if result.model_run is not None else {}
+            if result.pause == "held":
+                log.warning("quality audit: model calls held by the weekly limit floor; stopping")
+                return close("model_held", audited)
             if result.pause is not None:
                 until = now + timedelta(seconds=pause_s)
                 queue.pause_claims(conn, until, delay_queued=True)

@@ -170,6 +170,13 @@ export interface HealthBody {
   db_size_mb?: unknown;
   db_size_limit_mb?: unknown;
   db_size_pct?: unknown;
+  bq_facts_used_gb?: unknown;
+  bq_facts_limit_gb?: unknown;
+  bq_transcripts_used_gb?: unknown;
+  bq_transcripts_limit_gb?: unknown;
+  model_floor_pct?: unknown;
+  model_left_pct?: unknown;
+  model_stopped_until?: unknown;
 }
 
 /** The JSON object inside a check's output, or null when there is none (Fly may not pass the
@@ -212,6 +219,24 @@ function sizeText(body: HealthBody): string {
 }
 
 const SIZE_RUNBOOK = 'see docs/runbooks/alerts.md, "Database size"';
+
+/** " (facts 2.1 of 25 GB, transcripts 4.6 of 5 GB)", from what /healthz carries; a kind it lacks is left out. */
+function bqText(body: HealthBody): string {
+  const parts: string[] = [];
+  const kinds = [
+    ["facts", body.bq_facts_used_gb, body.bq_facts_limit_gb],
+    ["transcripts", body.bq_transcripts_used_gb, body.bq_transcripts_limit_gb],
+  ] as const;
+  for (const [kind, used, limit] of kinds) {
+    const u = amount(used);
+    const l = amount(limit);
+    if (u !== null && l !== null) parts.push(`${kind} ${u} of ${l} GB`);
+  }
+  return parts.length ? ` (${parts.join(", ")})` : "";
+}
+
+const BQ_RUNBOOK = 'see docs/runbooks/alerts.md, "BigQuery day account"';
+const MODEL_RUNBOOK = 'see docs/runbooks/model-cli-login.md, "The weekly limit floor"';
 
 const CODE = /^[a-z][a-z0-9_]{0,39}$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
@@ -257,6 +282,20 @@ export function healthWarnings(output: string): string[] {
       out.push("the weekly quality audit's high-effort re-reads found fewer of the stored objections than the alert limit; see the sync_state row housekeeping / quality_audit");
     } else if (w === "db_size_critical") {
       out.push(`URGENT: the database is${sizeText(body)}; at the limit the hosted plan turns it read-only and the app stops; act today, ${SIZE_RUNBOOK}`);
+    } else if (w === "model_floor_reached") {
+      const left = amount(body.model_left_pct);
+      const floor = amount(body.model_floor_pct);
+      const what = left !== null ? `${left}% of the model's weekly limit is left` : "the model's weekly limit is low";
+      const until = typeof body.model_stopped_until === "string" && ISO.test(body.model_stopped_until) ? ` until ${body.model_stopped_until}` : " until the weekly limit resets";
+      out.push(`${what}, at or under the worker's floor${floor !== null ? ` of ${floor}%` : ""}: no model calls${until}; the calls wait, nothing fails; ${MODEL_RUNBOOK}`);
+    } else if (w === "model_limit_unread") {
+      out.push(`the worker has not been able to read the model's weekly limit for 30 minutes or more, so it makes no model calls; ${MODEL_RUNBOOK}`);
+    } else if (w === "bq_day_spent") {
+      out.push(`a BigQuery day allowance of the worker is used up${bqText(body)}; reads of that kind stop until 00:00 IST; ${BQ_RUNBOOK}`);
+    } else if (w === "bq_day_high") {
+      out.push(`the worker has used 80% or more of a BigQuery day allowance${bqText(body)}; ${BQ_RUNBOOK}`);
+    } else if (w === "bq_day_unsaved") {
+      out.push(`the worker cannot read or save its BigQuery day account, so no BigQuery read runs (the database?); ${BQ_RUNBOOK}`);
     } else if (w === "db_size_high") {
       out.push(`the database is${sizeText(body)}; plan the next step this week, ${SIZE_RUNBOOK}`);
     } else {
