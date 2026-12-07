@@ -5,6 +5,8 @@ pg_net and the vault, which the test server does not have."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import os
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -14,6 +16,7 @@ import pytest
 
 import deploylib
 import monitor_schedule as ms
+import pgtest
 import verify
 from conftest import ROOT, as_url, write_env
 from deploylib import ToolError
@@ -48,15 +51,28 @@ VAULT_RELATIONS = {
     "vault.decrypted_secrets": (["id", "name", "description", "secret", "decrypted_secret", "key_id", "nonce",
                                  "created_at", "updated_at"], True, False),
 }
-# what Supabase's own setup may grant the API roles when pg_net is created (revocable by default)
-NET_GRANTS = [
-    ("anon", "function", "net.http_post(url text, body jsonb, params jsonb, headers jsonb, "
-                         "timeout_milliseconds integer)"),
-    ("anon", "schema", "net"),
-    ("authenticated", "function", "net.http_post(url text, body jsonb, params jsonb, headers jsonb, "
-                                  "timeout_milliseconds integer)"),
-    ("authenticated", "schema", "net"),
-]
+HTTP_POST = "net.http_post(url text, body jsonb, params jsonb, headers jsonb, timeout_milliseconds integer)"
+
+
+def R(role, kind, name, *, usage=True, owner_ours=True, grants=1, foreign=0) -> verify.Reach:
+    """An invented row of verify.EXTENSION_REACH_SQL (by default: ours, so revocable)."""
+    schema = name if kind == "schema" else name.split(".", 1)[0]
+    return verify.Reach(role, kind, name, schema, usage, owner_ours, grants, foreign)
+
+
+def platform(role, kind, name) -> verify.Reach:
+    """A pg_net platform default: owned and granted by a role that is not ours."""
+    return R(role, kind, name, owner_ours=False, grants=1, foreign=1)
+
+
+# what a setup may grant the API roles when pg_net is created (revocable: granted by this role)
+NET_GRANTS = [R("anon", "function", HTTP_POST), R("anon", "schema", "net"),
+              R("authenticated", "function", HTTP_POST), R("authenticated", "schema", "net")]
+# the same, as the hosted platform leaves it (owned and granted by its own role: not revocable)
+NET_DEFAULTS = [platform("anon", "function", HTTP_POST), platform("anon", "schema", "net"),
+                platform("anon", "table", "net._http_response"),
+                platform("authenticated", "function", HTTP_POST), platform("authenticated", "schema", "net"),
+                platform("authenticated", "table", "net._http_response")]
 
 
 class FakeDb:
@@ -72,8 +88,8 @@ class FakeDb:
         self.roles = set(roles if roles is not None else ("anon", "authenticated"))
         self.jobs: dict[str, ms.Job] = dict(jobs or {})
         self.vault: dict[str, tuple[str, str]] = dict(vault or {})  # name -> (id, value)
-        self.grants: list[tuple[str, str, str]] = list(grants or [])
-        self.stuck = set(stuck)  # names whose grants this role cannot revoke
+        self.grants: list[verify.Reach] = list(grants or [])
+        self.stuck = set(stuck)  # names whose grants this role cannot revoke (platform defaults never go)
         self.lose_usage_on_revoke = lose_usage_on_revoke
         self.usage = {"cron": True, "net": True, "vault": True}
         self.ran: list[tuple[str, object]] = []
@@ -127,9 +143,11 @@ class FakeDb:
         if sql == ms.Q_VAULT:
             return [(n, i, ms.digest(v)) for n, (i, v) in self.vault.items() if n in params[0]]
         if sql == verify.EXTENSION_REACH_SQL:
-            assert params == {"roles": ["anon", "authenticated"], "schemas": ["cron", "net", "vault"],
-                              "extensions": ["pg_cron", "pg_net", "supabase_vault"]}
-            return sorted(self.grants)
+            assert {k: params[k] for k in ("roles", "schemas", "extensions")} == {
+                "roles": ["anon", "authenticated"], "schemas": ["cron", "net", "vault"],
+                "extensions": ["pg_cron", "pg_net", "supabase_vault"]}
+            assert {"anon", "authenticated", "hub_api", "hub_worker"} <= set(params["ours"])
+            return [dataclasses.astuple(g) for g in sorted(self.grants, key=lambda g: (g.role, g.kind, g.name))]
         raise AssertionError(f"unexpected query: {sql[:60]}")
 
     def run(self, sql, params=None):
@@ -144,8 +162,7 @@ class FakeDb:
             self.vault[params[2]] = (params[0], params[1])
         elif sql.startswith("revoke all on "):
             name = sql.split(" ", 4)[4].rsplit(" from ", 1)[0]
-            if name not in self.stuck:
-                self.grants = [g for g in self.grants if g[2] != name]
+            self.grants = [g for g in self.grants if g.name != name or name in self.stuck or g.platform_default]
             if self.lose_usage_on_revoke:
                 self.usage["net"] = False
         elif sql == "select cron.schedule(%s, %s, %s)":
@@ -266,8 +283,8 @@ def test_job_steps_schedule_what_is_missing_or_different():
 
 
 def test_revoke_steps_use_the_catalogs_quoted_names_and_refuse_anything_else():
-    reach = [*NET_GRANTS, ("anon", "table", "vault.decrypted_secrets"), ("anon", "sequence", "cron.jobid_seq"),
-             ("anon", "function", '"we""ird".f(x text)')]
+    reach = [*NET_GRANTS, R("anon", "table", "vault.decrypted_secrets"), R("anon", "sequence", "cron.jobid_seq"),
+             R("anon", "function", '"we""ird".f(x text)')]
     steps = ms.revoke_steps(reach)
     assert [s.sql for s in steps] == [
         "revoke all on function net.http_post(url text, body jsonb, params jsonb, headers jsonb, "
@@ -277,8 +294,8 @@ def test_revoke_steps_use_the_catalogs_quoted_names_and_refuse_anything_else():
         "revoke all on sequence cron.jobid_seq from public, anon, authenticated",
         'revoke all on function "we""ird".f(x text) from public, anon, authenticated',
     ]
-    for bad in [("anon", "function", "net.f(); drop table x; --()"), ("anon", "table", "net.t; select 1"),
-                ("anon", "view", "net.v"), ("anon", "schema", "Net Schema")]:
+    for bad in [R("anon", "function", "net.f(); drop table x; --()"), R("anon", "table", "net.t; select 1"),
+                R("anon", "view", "net.v"), R("anon", "schema", "Net Schema")]:
         with pytest.raises(ToolError, match="REFUSED"):
             ms.revoke_steps([bad])
 
@@ -428,11 +445,35 @@ def test_set_rolls_back_the_new_extensions_when_the_scheduler_is_not_in_utc():
 
 
 def test_set_lists_what_it_could_not_revoke():
-    stuck = NET_GRANTS[0][2]
+    stuck = NET_GRANTS[0].name
     db = FakeDb(grants=NET_GRANTS, stuck={stuck})
     result = ms.apply_set(db, URL, TOKEN, quiet)
     assert result.not_revoked == [f"anon: function {stuck}", f"authenticated: function {stuck}"]
+    assert result.platform_defaults == 0
     assert db.events == ["begin", "commit"]
+
+
+def test_set_attempts_every_revoke_and_keeps_platform_defaults_apart():
+    cron_open = R("anon", "function", "cron.schedule(job_name text, schedule text, command text)")
+    db = FakeDb(grants=[*NET_DEFAULTS, cron_open], stuck={cron_open.name})
+    said: list[str] = []
+    result = ms.apply_set(db, URL, TOKEN, said.append)
+    revokes = [sql for sql, _ in db.ran if sql.startswith("revoke ")]
+    assert len(revokes) == 4  # the cron function, http_post, schema net, the response table: all attempted
+    assert result.platform_defaults == 3  # objects, not role and object pairs
+    assert result.not_revoked == [f"anon: function {cron_open.name}"]
+    # only a revoke that closed something is said and counted as a change
+    assert not any(line.startswith("revoked ") for line in said)
+    assert result.changed == 6  # two extensions, two vault entries, two jobs
+
+
+def test_set_with_only_platform_defaults_left_counts_no_revoke_as_a_change():
+    db = FakeDb(installed={"pg_cron": "1.6", "pg_net": "0.20", "supabase_vault": "0.3"}, grants=NET_DEFAULTS)
+    ms.apply_set(db, URL, TOKEN, quiet)
+    db.ran.clear()
+    result = ms.apply_set(db, URL, TOKEN, quiet)
+    assert result.changed == 0 and result.not_revoked == [] and result.platform_defaults == 3
+    assert [sql for sql, _ in db.ran if not sql.startswith("revoke ")] == []
 
 
 def test_set_refuses_when_a_revoke_took_what_the_jobs_need():
@@ -510,6 +551,7 @@ def test_show_prints_the_state_and_never_a_url_or_the_token():
     assert "extension pg_cron: 1.6 (installed)" in text and "extension pg_net: 0.20 (installed)" in text
     assert "cron.timezone: GMT" in text
     assert "job persona-hub-monitor: 25,35 2-17 * * * (UTC), active, as this tool sets it" in text
+    assert "API roles: no pg_net platform default open; nothing of pg_cron, pg_net or the vault reachable" in text
     assert "vault persona_hub_monitor_token: present (not shown), the same as the env file" in text
     assert "  2026-12-03 06:35:01 UTC  succeeded" in text
     assert "  2026-12-03 06:35:02 UTC  200  timed out: no" in text
@@ -522,6 +564,20 @@ def test_show_prints_the_state_and_never_a_url_or_the_token():
     lines.clear()
     assert ms.show(ShowDb(), {}, lines.append) == 1
     assert lines[-1] == "nothing is scheduled: pg_cron is not installed (run set)"
+
+
+def test_show_says_how_many_platform_defaults_are_open_and_what_else():
+    db = ShowDb(grants=NET_DEFAULTS)
+    ms.apply_set(db, URL, TOKEN, quiet)
+    lines: list[str] = []
+    assert ms.show(db, {}, lines.append) == 0
+    assert ("API roles: 3 pg_net platform default object(s) open (not revocable, recorded in "
+            "docs/runbooks/alerts.md, \"The monitor's schedule\"); nothing else reachable") in lines
+    db.grants.append(R("anon", "sequence", "cron.jobid_seq"))
+    lines.clear()
+    ms.show(db, {}, lines.append)
+    line = next(x for x in lines if x.startswith("API roles:"))
+    assert line.endswith("; NOT CLOSED, 1 more reachable (run set; verify.py fails): anon: sequence cron.jobid_seq")
 
 
 # --- the command line -----------------------------------------------------------------------
@@ -634,13 +690,51 @@ def test_cli_set_generates_saves_and_keeps_the_token_without_showing_it(tmp_path
 
 
 def test_cli_set_exits_2_when_an_api_role_keeps_access(tmp_path, capsys, monkeypatch):
-    db = FakeDb(grants=NET_GRANTS, stuck={NET_GRANTS[0][2]})
+    db = FakeDb(grants=NET_GRANTS, stuck={NET_GRANTS[0].name})
     monkeypatch.setattr(ms, "PgDb", lambda _conn: db)
     env = _env(tmp_path, MONITOR_RUN_TOKEN=TOKEN)
     assert ms.main(["--env-file", str(env), "set"], connect=lambda *_a, **_k: _Conn()) == 2
     out = capsys.readouterr().out
     assert "NOT CLOSED: these stay reachable by an API role" in out and "net.http_post(" in out
     assert "verify.py fails until they are closed" in out
+    assert "pg_net platform defaults" not in out
+
+
+def test_cli_set_exits_0_when_only_platform_defaults_stay(tmp_path, capsys, monkeypatch):
+    db = FakeDb(grants=NET_DEFAULTS)
+    monkeypatch.setattr(ms, "PgDb", lambda _conn: db)
+    env = _env(tmp_path, MONITOR_RUN_TOKEN=TOKEN)
+    assert ms.main(["--env-file", str(env), "set"], connect=lambda *_a, **_k: _Conn()) == 0
+    out = capsys.readouterr().out
+    assert "NOT CLOSED" not in out
+    lines = [line for line in out.splitlines() if line.startswith("pg_net platform defaults:")]
+    assert lines == [ms.platform_defaults_line(3)]
+    assert "3 object(s) of schema net" in lines[0] and "docs/runbooks/alerts.md" in lines[0]
+    assert "The monitor's schedule" in lines[0]
+    assert ms.main(["--env-file", str(env), "set"], connect=lambda *_a, **_k: _Conn()) == 0
+    out = capsys.readouterr().out
+    assert out.splitlines()[0] == "nothing to change"  # the attempted revokes changed nothing
+
+
+def test_cli_set_exits_2_when_something_besides_the_platform_defaults_stays(tmp_path, capsys, monkeypatch):
+    vault_open = R("authenticated", "table", "vault.decrypted_secrets")
+    db = FakeDb(grants=[*NET_DEFAULTS, vault_open], stuck={vault_open.name})
+    monkeypatch.setattr(ms, "PgDb", lambda _conn: db)
+    env = _env(tmp_path, MONITOR_RUN_TOKEN=TOKEN)
+    assert ms.main(["--env-file", str(env), "set"], connect=lambda *_a, **_k: _Conn()) == 2
+    out = capsys.readouterr().out
+    assert ms.platform_defaults_line(3) in out.splitlines()
+    assert "NOT CLOSED: these stay reachable by an API role and are no pg_net platform default" in out
+    assert "authenticated: table vault.decrypted_secrets" in out and "http_post" not in out.split("NOT CLOSED")[1]
+
+
+def test_cli_set_exits_2_when_a_net_item_was_granted_by_one_of_our_roles(tmp_path, capsys, monkeypatch):
+    ours = R("anon", "function", "net.http_get(url text)", owner_ours=False, grants=2, foreign=1)
+    db = FakeDb(grants=[*NET_DEFAULTS, ours], stuck={ours.name})
+    monkeypatch.setattr(ms, "PgDb", lambda _conn: db)
+    env = _env(tmp_path, MONITOR_RUN_TOKEN=TOKEN)
+    assert ms.main(["--env-file", str(env), "set"], connect=lambda *_a, **_k: _Conn()) == 2
+    assert "anon: function net.http_get(url text)" in capsys.readouterr().out
 
 
 def test_cli_masks_a_secret_in_a_failure(tmp_path, capsys, monkeypatch):
@@ -747,8 +841,8 @@ def test_the_job_command_calls_http_post_with_the_vault_values(standins):
 
 def test_set_show_and_remove_on_the_standins(standins):
     db = StandinDb(standins)
-    assert [r[:2] for r in verify.extension_reach(db.rows) if r[1] == "schema"] == [("anon", "schema"),
-                                                                                    ("authenticated", "schema")]
+    assert [(r.role, r.kind, r.name) for r in verify.extension_reach(db.rows) if r.kind == "schema"] == [
+        ("anon", "schema", "net"), ("authenticated", "schema", "net")]
     said: list[str] = []
     result = ms.apply_set(db, URL, TOKEN, said.append)
     assert result.not_revoked == []  # the test connection owns everything, so every revoke works
@@ -780,13 +874,20 @@ def test_set_show_and_remove_on_the_standins(standins):
 def test_verify_names_what_the_api_roles_reach_and_passes_once_closed(standins):
     q = ms.PgDb(standins).rows
     reach = verify.extension_reach(q)
-    names = {f"{r}: {k} {n}" for r, k, n in reach}
+    names = {r.label() for r in reach}
     assert "anon: schema net" in names and "authenticated: schema net" in names
-    assert ("anon: function net.http_post(url text, body jsonb, params jsonb, headers jsonb, "
-            "timeout_milliseconds integer)") in names
-    # functions are executable by PUBLIC by default, so the vault's are counted too
+    assert f"anon: function {HTTP_POST}" in names
+    # the test connection (a superuser) owns and granted all of it: nothing is a platform default
+    assert not any(r.platform_default for r in reach) and all(r.owner_ours for r in reach)
+    # functions are executable by PUBLIC by default, but without usage on schema vault or cron the
+    # API roles cannot use them, so they are not counted ...
+    assert not any(n.split(": ", 1)[1].split(" ", 1)[1].startswith(("vault.", "cron.")) for n in names)
+    # ... until a role has usage there
+    standins.execute("grant usage on schema vault to anon")
+    names = {r.label() for r in verify.extension_reach(q)}
     assert any(n.startswith("anon: function vault.create_secret(") for n in names)
-    for step in ms.revoke_steps(reach):
+    assert not any(n.startswith("authenticated: function vault.") for n in names)
+    for step in ms.revoke_steps(verify.extension_reach(q)):
         standins.execute(step.sql)
     assert verify.extension_reach(q) == []
 
@@ -803,12 +904,64 @@ def test_verify_counts_extension_objects_in_the_full_check(migrated_db):
         conn.execute("grant usage on sequence net.s to anon")
         failed = {c.name: c.detail for c in verify.database_checks(conn) if not c.ok}
         detail = failed["anon and authenticated cannot reach pg_cron, pg_net or the vault"]
-        assert "authenticated: schema net" in detail
+        assert "authenticated: schema net" in detail and "authenticated: function net.http_post(url text)" in detail
+        # anon has no usage on schema net: its EXECUTE (PUBLIC's) and its sequence grant give it nothing
+        assert "anon:" not in detail
+        conn.execute("grant usage on schema net to anon")
+        failed = {c.name: c.detail for c in verify.database_checks(conn, api_refuses_net=True) if not c.ok}
+        detail = failed["anon and authenticated cannot reach pg_cron, pg_net or the vault"]
         assert "anon: function net.http_post(url text)" in detail and "anon: sequence net.s" in detail
+        assert "platform defaults" not in detail  # ours (the superuser's), so never accepted
         allowed = verify.database_checks(conn, allow_anon=["net.http_post"])
         detail = next(c.detail for c in allowed if c.name.startswith("anon and authenticated cannot reach"))
         assert "http_post" not in detail and "schema net" in detail
     finally:
+        conn.close()
+
+
+def test_reach_query_tells_the_platforms_grants_from_ours(scratch_db):
+    # A stand-in for the hosting platform's own role owns schema net and cron and grants from them;
+    # the check is read as the (non-superuser) migrator role, as the hosted migration role would.
+    platform_role = f"deploy_tools_platform_{os.getpid()}"
+    conn = deploylib.connect(deploylib.parse_db_url(as_url(scratch_db)), [], autocommit=True)
+    try:
+        conn.execute(f'create role "{platform_role}" nologin')
+        conn.execute(f'create schema net authorization "{platform_role}"')
+        conn.execute(f'create schema cron authorization "{platform_role}"')
+        conn.execute(f'set role "{platform_role}"')
+        conn.execute("create function net.check_worker_is_up() returns text language sql as $$ select 'ok' $$")
+        conn.execute("create table net.queue (id int)")
+        conn.execute("create function net.mixed() returns int language sql as 'select 1'")
+        conn.execute("create function cron.f() returns int language sql as 'select 1'")
+        conn.execute("grant usage on schema net to public, anon, authenticated")
+        conn.execute("grant all on table net.queue to public")
+        conn.execute("revoke execute on function net.mixed() from public")
+        conn.execute(f"grant execute on function net.mixed() to {pgtest.MIGRATOR_ROLE} with grant option")
+        conn.execute(f"grant create on schema net to {pgtest.MIGRATOR_ROLE}")
+        conn.execute(f"set role {pgtest.MIGRATOR_ROLE}")
+        conn.execute("grant execute on function net.mixed() to anon")  # granted by "us"
+        conn.execute("create function net.ours() returns int language sql as 'select 1'")  # owned by "us"
+
+        reach = verify.extension_reach(ms.PgDb(conn).rows)
+        defaults = sorted({r.name for r in reach if r.platform_default})
+        assert defaults == ["net", "net.check_worker_is_up()", "net.queue"]
+        assert {r.label() for r in reach if not r.platform_default} == {
+            "anon: function net.mixed()", "anon: function net.ours()", "authenticated: function net.ours()"}
+        assert not any(r.name.startswith("cron") for r in reach)  # PUBLIC may execute cron.f, but no usage
+        check = verify.extension_check(reach, api_refuses_net=True)
+        assert not check.ok and "net.mixed()" in check.detail and "net.ours()" in check.detail
+        only_defaults = [r for r in reach if r.platform_default]
+        assert verify.extension_check(only_defaults, api_refuses_net=True) == verify.Check(
+            verify.EXTENSION_CHECK, True, note="3 pg_net platform defaults, not revocable; the API refuses the schema")
+        assert not verify.extension_check(only_defaults, api_refuses_net=None).ok
+
+        conn.execute("reset role")  # the superuser inherits every role: all of it is ours
+        assert not any(r.platform_default for r in verify.extension_reach(ms.PgDb(conn).rows))
+    finally:
+        conn.execute("reset role")
+        conn.execute("drop schema if exists net, cron cascade")
+        conn.execute(f'drop owned by "{platform_role}"')
+        conn.execute(f'drop role if exists "{platform_role}"')
         conn.close()
 
 

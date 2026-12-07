@@ -154,13 +154,16 @@ and no alert is sent ([alerts.md](alerts.md), "The monitor's schedule").
    nothing): `.venv\Scripts\python tools/deploy/monitor_schedule.py --env-file .env.deploy set --dry-run`
 4. Schedule it: `.venv\Scripts\python tools/deploy/monitor_schedule.py --env-file .env.deploy set`
    In one transaction it creates the extensions pg_cron and pg_net, stores the address and a new
-   token in the database's Vault, takes away from `anon` and `authenticated` whatever of the two
-   extensions and the Vault they could reach, and schedules two jobs: `persona-hub-monitor` (the
-   calls) and `persona-hub-monitor-log-cleanup` (deletes the scheduler's run log after 14 days, for
-   the 500 MB limit). It generates `MONITOR_RUN_TOKEN` and saves it to `.env.deploy`; it never
+   token in the database's Vault, tries to take away from `anon` and `authenticated` whatever of
+   the two extensions and the Vault they could reach, and schedules two jobs: `persona-hub-monitor`
+   (the calls) and `persona-hub-monitor-log-cleanup` (deletes the scheduler's run log after 14 days,
+   for the 500 MB limit). It generates `MONITOR_RUN_TOKEN` and saves it to `.env.deploy`; it never
    prints it. It refuses, and changes nothing, when the database lacks an extension, function or
-   permission it needs, or when the scheduler's time zone is not UTC. If it ends with
-   `NOT CLOSED` (exit code 2), see [alerts.md](alerts.md), "The monitor's schedule", before going on.
+   permission it needs, or when the scheduler's time zone is not UTC. Expected end on the hosted
+   database: one line `pg_net platform defaults: N object(s) of schema net stay reachable by anon
+   and authenticated (granted by the platform's own role, not revocable here; ...)` and exit code 0.
+   These are recorded and accepted ([alerts.md](alerts.md), "The monitor's schedule"). If it ends
+   with `NOT CLOSED` (exit code 2), something else stays open: see the same section before going on.
 5. Give the Worker its three secrets, from `deploy/cloudflare/cron` (run `npm ci` there once,
    then `npx wrangler login`). Do steps 4 and 5 within a few minutes of each other and not at :25
    or :35 past the hour: until `RUN_TOKEN` is set, the Worker refuses every call (401) and nothing
@@ -185,8 +188,13 @@ and no alert is sent ([alerts.md](alerts.md), "The monitor's schedule").
      ```
      (The Worker ignores a line break that the pipe may add.)
 6. Closed-door checks again: `.venv\Scripts\python tools/deploy/verify.py --env-file .env.deploy`
-   Every line must say PASS, including "anon and authenticated cannot reach pg_cron, pg_net or
-   the vault".
+   (never with `--skip-http` here). Every line must say PASS. The extension line is expected to
+   read `PASS  anon and authenticated cannot reach pg_cron, pg_net or the vault  (N pg_net platform
+   defaults, not revocable; the API refuses the schema)`: it accepts pg_net's platform defaults
+   only because the lines `schema net is not exposed by the API` and `anon rpc call into schema net
+   (net.check_worker_is_up) is refused by the API` passed in the same run (as do the lines for
+   `cron`, `vault` and `extensions`). A FAIL that lists `pg_net platform defaults not accepted`
+   means the API check did not run or did not pass: find out why before going on.
 7. After the next scheduled moment (:25 or :35 past an hour from 02 to 17 UTC, which is :55 or :05
    IST; for example 08:05 IST), wait a minute and run
    `.venv\Scripts\python tools/deploy/monitor_schedule.py --env-file .env.deploy show`

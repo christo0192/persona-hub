@@ -95,21 +95,198 @@ def test_ordinary_function_next_to_trigger_functions_still_fails(migrated_db):
         conn.close()
 
 
-def test_http_checks_judge_status_and_codes():
-    answers = {
-        ("POST", "api"): verify.HttpResult(401, "42501"),
-        ("GET", "private"): verify.HttpResult(406, "PGRST106"),
-        ("GET", "public"): verify.HttpResult(406, "PGRST106"),
-    }
+REFUSED = verify.HttpResult(406, "PGRST106")
 
+
+def _answers():
+    return {("POST", "api"): verify.HttpResult(401, "42501"), ("POST", "net"): REFUSED,
+            **{("GET", s): REFUSED for s in ("private", "public", "net", "cron", "vault", "extensions")}}
+
+
+def _fake(answers, seen=None):
     def fake(base, key, method, path, headers, body=None):
-        return answers[(method, headers.get("Content-Profile") or headers.get("Accept-Profile"))]
+        if seen is not None:
+            seen.append((method, path, dict(headers)))
+        answer = answers[(method, headers.get("Content-Profile") or headers.get("Accept-Profile"))]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    return fake
 
-    assert all(c.ok for c in verify.http_checks("https://x", "anon", call=fake))
+
+def test_http_checks_judge_status_and_codes():
+    answers, seen = _answers(), []
+    checks = verify.http_checks("https://x", "anon", call=_fake(answers, seen))
+    assert all(c.ok for c in checks)
+    assert [c.name for c in checks] == [
+        "unsigned call to api.data_freshness is refused",
+        *(f"schema {s} is not exposed by the API" for s in ("private", "public", "net", "cron", "vault", "extensions")),
+        "anon rpc call into schema net (net.check_worker_is_up) is refused by the API"]
+    assert verify.api_refuses_net(checks)
+    # the rpc into net names a function that sends nothing, never one of pg_net's request functions
+    rpc = [(m, p, h) for m, p, h in seen if h.get("Content-Profile") == "net"]
+    assert rpc == [("POST", "/rest/v1/rpc/check_worker_is_up", {"Content-Profile": "net"})]
+    assert not any(word in p for _m, p, _h in seen for word in ("http_post", "http_get", "http_delete"))
+
     answers[("POST", "api")] = verify.HttpResult(200, "")
     answers[("GET", "private")] = verify.HttpResult(200, "")
-    failed = [c.name for c in verify.http_checks("https://x", "anon", call=fake) if not c.ok]
+    failed = [c.name for c in verify.http_checks("https://x", "anon", call=_fake(answers)) if not c.ok]
     assert failed == ["unsigned call to api.data_freshness is refused", "schema private is not exposed by the API"]
+
+
+@pytest.mark.parametrize(("key", "answer"), [
+    (("GET", "net"), verify.HttpResult(200, "")),
+    (("GET", "net"), verify.HttpResult(404, "PGRST205")),  # exposed, the table just is not there
+    (("POST", "net"), verify.HttpResult(404, "PGRST202")),  # exposed, the function just is not there
+    (("POST", "net"), verify.HttpResult(200, "")),
+    (("GET", "net"), OSError("no route")),
+])
+def test_an_exposed_or_unanswered_net_fails_its_line_and_the_platform_defaults(key, answer):
+    answers = _answers()
+    answers[key] = answer
+    checks = verify.http_checks("https://x", "anon", call=_fake(answers))
+    failed = [c for c in checks if not c.ok]
+    assert len(failed) == 1 and ("net" in failed[0].name)
+    if isinstance(answer, Exception):
+        assert failed[0].detail == "no answer (OSError)"
+    assert not verify.api_refuses_net(checks)
+    assert not verify.api_refuses_net([])  # the HTTP checks did not run at all
+
+
+def test_a_refused_cron_vault_or_extensions_schema_does_not_count_for_net():
+    answers = _answers()
+    answers[("GET", "vault")] = verify.HttpResult(200, "")
+    checks = verify.http_checks("https://x", "anon", call=_fake(answers))
+    assert [c.name for c in checks if not c.ok] == ["schema vault is not exposed by the API"]
+    assert verify.api_refuses_net(checks)  # that line fails the run on its own
+
+
+# --- the extension check, from invented rows of EXTENSION_REACH_SQL ---------------------------
+
+
+def _row(role, kind, name, *, usage=True, owner_ours=False, grants=1, foreign=1):
+    """An invented row: by default a pg_net-style platform default (foreign owner and grantor)."""
+    schema = name if kind == "schema" else name.split(".", 1)[0]
+    return (role, kind, name, schema, usage, owner_ours, grants, foreign)
+
+
+def _reach(*rows):
+    def q(sql, params):
+        assert sql == verify.EXTENSION_REACH_SQL
+        assert params["roles"] == ["anon", "authenticated"] and params["schemas"] == ["cron", "net", "vault"]
+        assert params["function_privileges"] == ["EXECUTE"]
+        return list(rows)
+    return verify.extension_reach(q)
+
+
+NET_DEFAULT_ROWS = [_row("anon", "schema", "net"), _row("authenticated", "schema", "net"),
+                    _row("anon", "function", "net.check_worker_is_up()"),
+                    _row("authenticated", "function", "net.check_worker_is_up()"),
+                    _row("anon", "table", "net.http_request_queue", grants=7, foreign=7),
+                    _row("anon", "sequence", "net.http_request_queue_id_seq", grants=3, foreign=3)]
+
+
+def test_a_cron_item_without_schema_usage_is_ignored():
+    reach = _reach(_row("anon", "function", "cron.schedule(text, text, text)", usage=False, owner_ours=True,
+                        foreign=0),
+                   _row("authenticated", "table", "cron.job", usage=False, grants=2, foreign=2))
+    assert reach == []
+    check = verify.extension_check(reach)
+    assert check.ok and check.note == "" and check.detail == ""
+
+
+def test_net_items_of_a_foreign_owner_and_grantor_are_platform_defaults_when_the_api_refuses_net():
+    reach = _reach(*NET_DEFAULT_ROWS)
+    assert all(r.platform_default for r in reach)
+    check = verify.extension_check(reach, api_refuses_net=True)
+    assert check.ok
+    assert check.note == "4 pg_net platform defaults, not revocable; the API refuses the schema"  # objects
+    lines: list[str] = []
+    verify.report([check], lines.append)
+    assert lines[0] == ("PASS  anon and authenticated cannot reach pg_cron, pg_net or the vault  "
+                        "(4 pg_net platform defaults, not revocable; the API refuses the schema)")
+
+
+@pytest.mark.parametrize(("api", "why"), [
+    (None, "the API check did not run (--skip-http)"),
+    (False, "the API check did not find schema net refused"),
+])
+def test_platform_defaults_fail_without_a_passing_api_check(api, why):
+    check = verify.extension_check(_reach(*NET_DEFAULT_ROWS), api_refuses_net=api)
+    assert not check.ok
+    assert check.detail.startswith(f"4 pg_net platform defaults not accepted, {why}: ")
+    assert "anon: function net.check_worker_is_up()" in check.detail and "authenticated: schema net" in check.detail
+    lines: list[str] = []
+    assert verify.report([check], lines.append) == 1
+    assert lines[0].startswith("FAIL  anon and authenticated cannot reach pg_cron, pg_net or the vault  [4 pg_net")
+
+
+@pytest.mark.parametrize(("row", "label"), [
+    # granted by the connected role (or another of ours): revocable, so it must be closed
+    (_row("anon", "function", "net.http_get(url text)", foreign=0), "anon: function net.http_get(url text)"),
+    # one of two grants is ours
+    (_row("anon", "table", "net._http_response", grants=2, foreign=1), "anon: table net._http_response"),
+    # owned by us, even when the grant is foreign
+    (_row("authenticated", "function", "net.f()", owner_ours=True), "authenticated: function net.f()"),
+    # reachable through no grant at all (ownership or membership)
+    (_row("anon", "sequence", "net.s", grants=0, foreign=0), "anon: sequence net.s"),
+    # the vault and the scheduler never have platform defaults, whoever granted them
+    (_row("anon", "table", "vault.decrypted_secrets"), "anon: table vault.decrypted_secrets"),
+    (_row("authenticated", "schema", "cron"), "authenticated: schema cron"),
+])
+def test_anything_else_reachable_fails_even_when_the_api_refuses_net(row, label):
+    reach = _reach(*NET_DEFAULT_ROWS, row)
+    check = verify.extension_check(reach, api_refuses_net=True)
+    assert not check.ok
+    assert check.detail == f"{label} (4 pg_net platform defaults accepted besides: the API refuses the schema)"
+    alone = verify.extension_check(_reach(row), api_refuses_net=True)
+    assert not alone.ok and alone.detail == label
+
+
+def test_allow_anon_function_exempts_a_function_and_nothing_else():
+    reach = _reach(_row("anon", "function", "vault.f(x text)"), _row("anon", "table", "vault.t"))
+    check = verify.extension_check(reach, ["vault.f"], api_refuses_net=True)
+    assert not check.ok and check.detail == "anon: table vault.t"
+    assert verify.extension_check(reach[:1], ["vault.f"]).ok
+
+
+class _FakeConn:
+    def close(self):
+        return None
+
+    def execute(self, *_a):
+        return None
+
+
+@pytest.mark.parametrize(("args", "net_answer", "expected"), [
+    ([], REFUSED, True),
+    ([], verify.HttpResult(200, ""), False),
+    (["--skip-http"], REFUSED, None),
+])
+def test_verify_cli_passes_what_the_api_check_found_to_the_extension_check(tmp_path, capsys, monkeypatch, args,
+                                                                         net_answer, expected):
+    answers = _answers()
+    answers[("GET", "net")] = net_answer
+    real_http_checks = verify.http_checks
+    monkeypatch.setattr(verify, "http_checks", lambda base, key: real_http_checks(base, key, call=_fake(answers)))
+    got: list = []
+
+    def database_checks(conn, allow, api):
+        got.append(api)
+        return [verify.extension_check(_reach(*NET_DEFAULT_ROWS), allow, api)]
+
+    monkeypatch.setattr(verify, "database_checks", database_checks)
+    monkeypatch.setattr(deploylib, "connect_from_env", lambda *_a, **_k: _FakeConn())
+    env = write_env(tmp_path / ".env.t", {"SUPABASE_DB_URL": f"postgresql://postgres.{REF}:pw@db.example.test/x",
+                                          "SUPABASE_PROJECT_REF": REF, "SUPABASE_URL": f"https://{REF}.supabase.co",
+                                          "SUPABASE_ANON_KEY": "anon-key"})
+    code = verify.main(["--env-file", str(env), *args])
+    assert got == [expected]
+    out = capsys.readouterr().out
+    first = out.splitlines()[0]
+    assert first.startswith("PASS" if expected else "FAIL")
+    assert first.startswith(("PASS  anon and authenticated", "FAIL  anon and authenticated"))  # database lines first
+    assert code == (0 if expected else 1)
 
 
 class _Stub(BaseHTTPRequestHandler):
