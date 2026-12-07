@@ -95,13 +95,45 @@ so), and `show` prints `PAUSED`. To take the schedule away completely: `monitor_
 remove` (unschedules both jobs and deletes the two Vault entries; the extensions stay); `set`
 puts it back.
 
-**If `set` ended with `NOT CLOSED`** (exit code 2): some object of pg_cron, pg_net or the Vault
-stays reachable by `anon` or `authenticated` because another role (the platform's) granted it
-and the migration role cannot revoke it. The tool lists them; `verify.py` fails on the same
-list. The API exposes only the schemas `api` and `app`, so these are not reachable through it,
-but the closed-door rule is absolute: raise it with the owner before going on. A reviewed
-exception for one function can be passed to `verify.py` with `--allow-anon-function
-<schema.name>`; there is none today.
+**pg_net's platform defaults (recorded and accepted by the owner, 2026-12-07).** On the hosted
+database every object in the HTTP client's schema `net` belongs to the platform's own
+administrative role, and that role gave every grant on them: usage on the schema to `PUBLIC`,
+`anon` and `authenticated`; execute on every function, and all rights on the tables
+`net.http_request_queue` and `net._http_response` and on the sequence, to `PUBLIC`. This is how
+the platform installs the extension. Only the role that gave a grant (or a superuser) can take it
+back, and the migration role is neither, so its revokes succeed and change nothing. `set` still
+tries them, then prints one line with the count (`pg_net platform defaults: N object(s) of schema
+net stay reachable by anon and authenticated ...`) and ends with exit code 0 when nothing else is
+open; `show` prints the same count on its `API roles:` line. The scheduler's schema `cron` and the
+Vault's schema `vault` also hold grants to `PUBLIC` on some objects, but `anon` and
+`authenticated` have no usage on those schemas, and PostgreSQL lets no role use an object in a
+schema it has no usage on; so the tools do not count them.
+
+What protects them: the API exposes only the schemas `api` and `app`. With the public key, a table
+read or an `rpc` call in schema `net`, `cron`, `vault` or `extensions` is refused (HTTP 406,
+PGRST106), and so is the GraphQL endpoint. `verify.py` checks this on every deploy: one line per
+schema, and one line for an `rpc` call into `net` (to `net.check_worker_is_up`, which sends nothing
+anywhere even if a call got through). It accepts the platform defaults only when these checks ran
+and passed in the same run; with `--skip-http`, or when the API check fails or gets no answer, the
+extension line fails. When they are accepted the line says so: `PASS  anon and authenticated
+cannot reach pg_cron, pg_net or the vault  (N pg_net platform defaults, not revocable; the API
+refuses the schema)`. A `net` object that we own or that one of our roles granted is never a
+platform default: it fails like anything else.
+
+The risk that stays, in plain words: only a defect that lets an API user run raw SQL (in the API
+server, in one of our `api` functions, or in the platform itself) could use the HTTP extension to
+send requests from the database, or read the monitor's token from the request queue while a call
+waits there (a few seconds at :25 and :35). That token can only trigger the monitor's own
+scheduled task (`POST /run`); it reads no data and changes nothing else. The worker's and the
+API's own database roles (`hub_worker`, `hub_api`) can also use the extension, through `PUBLIC`;
+they run only this project's code.
+
+**If `set` ended with `NOT CLOSED`** (exit code 2): something of pg_cron, pg_net or the Vault that
+is not one of pg_net's platform defaults above stays reachable by `anon` or `authenticated`, and
+the migration role could not revoke it. The tool lists them; `verify.py` fails on the same list
+(and `show` says `NOT CLOSED` on its `API roles:` line). The closed-door rule is absolute: raise it
+with the owner before going on. A reviewed exception for one function can be passed to
+`verify.py` with `--allow-anon-function <schema.name>`; there is none today.
 
 **A Cloudflare cron trigger instead.** Putting `crons = ["25,35 2-17 * * *"]` back into
 `deploy/cloudflare/cron/wrangler.toml` and deploying makes Cloudflare run the Worker's

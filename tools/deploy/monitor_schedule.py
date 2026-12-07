@@ -16,17 +16,22 @@ Env file keys:
 `set`, in one transaction: creates the extensions pg_cron and pg_net when missing; stores the URL
 and the token in the Vault under fixed names (created, or updated when they differ); revokes from
 `public`, `anon` and `authenticated` whatever of the scheduler, the HTTP client and the vault an
-API role can reach, and lists what could not be revoked (then it exits 2: verify.py fails until
-it is closed); schedules the job `persona-hub-monitor` at `25,35 2-17 * * *` (UTC), whose command
-reads the URL and the token from the Vault when it runs and calls `net.http_post` with the bearer
-header, an empty JSON body and a 20 second timeout; and schedules `persona-hub-monitor-log-cleanup`,
-which deletes `cron.job_run_details` rows older than 14 days every day at 00:15 UTC. It changes
-nothing when nothing differs, and rotates the token in the Vault when the env file's token changed.
+API role can reach (an object counts only when the role also has usage on its schema, as in
+verify.py), then reports what stays: pg_net's platform defaults (granted by the platform's own
+role, which this role cannot revoke) on one line with their count, recorded in
+docs/runbooks/alerts.md, "The monitor's schedule", and anything else as NOT CLOSED (then it exits
+2: verify.py fails until it is closed); schedules the job `persona-hub-monitor` at
+`25,35 2-17 * * *` (UTC), whose command reads the URL and the token from the Vault when it runs
+and calls `net.http_post` with the bearer header, an empty JSON body and a 20 second timeout; and
+schedules `persona-hub-monitor-log-cleanup`, which deletes `cron.job_run_details` rows older than
+14 days every day at 00:15 UTC. It changes nothing when nothing differs (a revoke that closes
+nothing is attempted but not counted as a change), and rotates the token in the Vault when the env file's token changed.
 Before it changes anything it reads the catalog and refuses when an extension, function, signature,
 table or privilege it needs is missing, or when `cron.timezone` is not UTC/GMT.
 
-`show`: the extensions and versions, the jobs, the last 10 runs of the monitor job, the last 10
-HTTP results pg_net kept, and one line on the last scheduled moment. Never a URL or the token.
+`show`: the extensions and versions, what of them the API roles can still reach (one line), the
+jobs, the last 10 runs of the monitor job, the last 10 HTTP results pg_net kept, and one line on
+the last scheduled moment. Never a URL or the token.
 `remove`: unschedules both jobs and deletes the two Vault entries; leaves the extensions.
 `--dry-run` (set, remove): prints the statements, every secret replaced, without connecting.
 """
@@ -174,12 +179,17 @@ _KIND_WORD = {"schema": "schema", "function": "function", "table": "table", "seq
 REVOKE_FROM = "public, anon, authenticated"
 
 
-def revoke_steps(reach: Iterable[tuple[str, str, str]]) -> list[Step]:
+REVOKE_WHEN = ("for each object anon or authenticated can reach (with usage on its schema; the query is "
+               "verify.EXTENSION_REACH_SQL); what stays is reported after")
+
+
+def revoke_steps(reach: Iterable[verify.Reach]) -> list[Step]:
     """One `revoke all ... from public, anon, authenticated` for each object an API role can
     reach (names as the catalog quoted them; anything else is refused, never run)."""
     out: list[Step] = []
     seen: set[tuple[str, str]] = set()
-    for _role, kind, name in reach:
+    for item in reach:
+        kind, name = item.kind, item.name
         if (kind, name) in seen:
             continue
         seen.add((kind, name))
@@ -187,8 +197,7 @@ def revoke_steps(reach: Iterable[tuple[str, str, str]]) -> list[Step]:
         if kind not in _KIND_WORD or not pattern.fullmatch(name):
             raise ToolError("REFUSED: the catalog named an object the tool cannot quote safely")
         out.append(Step(f"revoked {kind} {name} from {REVOKE_FROM}",
-                        f"revoke all on {_KIND_WORD[kind]} {name} from {REVOKE_FROM}",
-                        when="for each object anon or authenticated can still reach (verify.EXTENSION_REACH_SQL)"))
+                        f"revoke all on {_KIND_WORD[kind]} {name} from {REVOKE_FROM}", when=REVOKE_WHEN))
     return out
 
 
@@ -232,8 +241,7 @@ def dry_run_set() -> list[Step]:
     steps += vault_steps({}, "", "")
     steps += vault_steps({URL_SECRET: VaultEntry("<id>", None), TOKEN_SECRET: VaultEntry("<id>", None)}, "", "")
     steps.append(Step("revoke", "revoke all on <schema | function | table | sequence> <name> from "
-                      + REVOKE_FROM, when="for each object anon or authenticated can still reach "
-                      "(the query is verify.EXTENSION_REACH_SQL)"))
+                      + REVOKE_FROM, when=REVOKE_WHEN))
     steps += job_steps({})
     return steps
 
@@ -512,6 +520,19 @@ def read_vault(db: Db) -> dict[str, VaultEntry]:
             for n, i, d in db.rows(Q_VAULT, [[URL_SECRET, TOKEN_SECRET]])}
 
 
+RECORDED_AT = "docs/runbooks/alerts.md, \"The monitor's schedule\""
+
+
+def platform_defaults_line(n: int) -> str:
+    return (f"pg_net platform defaults: {n} object(s) of schema net stay reachable by anon and authenticated "
+            f"(granted by the platform's own role, not revocable here; recorded in {RECORDED_AT}; verify.py "
+            "accepts them only while the API refuses schema net)")
+
+
+def _quiet(_line: str) -> None:
+    return None
+
+
 def execute(db: Db, steps: list[Step], out: Callable[[str], None]) -> None:
     for s in steps:
         db.run(s.sql, list(s.params) if s.params else None)
@@ -521,7 +542,8 @@ def execute(db: Db, steps: list[Step], out: Callable[[str], None]) -> None:
 @dataclass
 class SetResult:
     changed: int = 0
-    not_revoked: list[str] = field(default_factory=list)
+    not_revoked: list[str] = field(default_factory=list)  # still reachable, not a platform default
+    platform_defaults: int = 0  # objects of pg_net's platform defaults still reachable (accepted)
     paused: list[str] = field(default_factory=list)
 
 
@@ -543,11 +565,22 @@ def apply_set(db: Db, url: str, token: str, out: Callable[[str], None] = print) 
         execute(db, steps, out)
         result.changed += len(steps)
 
-        steps = revoke_steps(verify.extension_reach(db.rows))
-        execute(db, steps, out)
-        result.changed += len(steps)
+        # Every revoke is attempted; only those that closed something are reported and counted as
+        # changes (a revoke of another role's grant succeeds and changes nothing).
+        reach = verify.extension_reach(db.rows)
+        steps = revoke_steps(reach)
+        execute(db, steps, _quiet)
+        still = verify.extension_reach(db.rows) if steps else reach
+        left = {(r.kind, r.name) for r in still}
+        keys = list(dict.fromkeys((r.kind, r.name) for r in reach))  # one step each, in this order
+        closed = [s for key, s in zip(keys, steps, strict=True) if key not in left]
+        for s in closed:
+            out(s.what)
+        result.changed += len(closed)
+        open_, defaults = verify.split_reach(still)
+        result.not_revoked = [r.label() for r in open_]
+        result.platform_defaults = len({(r.kind, r.name) for r in defaults})
         if steps:
-            result.not_revoked = [f"{r}: {k} {n}" for r, k, n in verify.extension_reach(db.rows)]
             # the revokes must not have taken anything this role (and so the jobs) needs
             refuse(catalog_problems(read_catalog(db), "set"))
 
@@ -641,6 +674,19 @@ def moment_verdict(moment: datetime | None, runs: list[tuple], responses: list[t
     return f"{head} called, but answered {answer[1]} (401: the tokens differ or RUN_TOKEN is not set)"
 
 
+def reach_line(reach: Iterable[verify.Reach]) -> str:
+    """One line for `show`: what of the three extensions the API roles can still reach."""
+    open_, defaults = verify.split_reach(reach)
+    n = len({(r.kind, r.name) for r in defaults})
+    head = (f"API roles: {n} pg_net platform default object(s) open (not revocable, recorded in {RECORDED_AT})"
+            if n else "API roles: no pg_net platform default open")
+    if not open_:
+        return head + ("; nothing else reachable" if n else "; nothing of pg_cron, pg_net or the vault reachable")
+    names = [r.label() for r in open_]
+    return (f"{head}; NOT CLOSED, {len(names)} more reachable (run set; verify.py fails): " + ", ".join(names[:20])
+            + (f" (and {len(names) - 20} more)" if len(names) > 20 else ""))
+
+
 def show(db: Db, env: Mapping[str, str], out: Callable[[str], None] = print) -> int:
     cat = read_catalog(db)
     for name in ALL_EXTENSIONS:
@@ -658,6 +704,7 @@ def show(db: Db, env: Mapping[str, str], out: Callable[[str], None] = print) -> 
     if problems:
         out("cannot read the schedule: " + "; ".join(problems))
         return 1
+    out(reach_line(verify.extension_reach(db.rows)))
     jobs = read_jobs(db)
     desired = desired_jobs()
     for name in (MONITOR_JOB, CLEANUP_JOB):
@@ -755,9 +802,11 @@ def main(argv: list[str] | None = None, *, connect=deploylib.connect_from_env) -
                       "the Worker's secret RUN_TOKEN (docs/runbooks/first-deployment.md, Part 6)")
             for name in result.paused:
                 print(f"note: {name} is paused (active = false); set leaves it paused")
+            if result.platform_defaults:
+                print(platform_defaults_line(result.platform_defaults))
             if result.not_revoked:
-                print("NOT CLOSED: these stay reachable by an API role (granted by another role; this role "
-                      "cannot revoke them): " + ", ".join(result.not_revoked))
+                print("NOT CLOSED: these stay reachable by an API role and are no pg_net platform default "
+                      "(this role could not revoke them): " + ", ".join(result.not_revoked))
                 print("verify.py fails until they are closed (docs/runbooks/alerts.md, \"The monitor's schedule\")")
                 return 2
             return 0

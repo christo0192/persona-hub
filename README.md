@@ -748,11 +748,13 @@ Done with the tools in `tools/deploy/`, in the order of `docs/runbooks/first-dep
 and the worker role's password, `auth_config.py set` sets the exposed schemas (`api` and `app`
 only, extra search path `extensions`), the two sign-in hooks and the providers as in
 `config.toml`, and `verify.py` runs the closed-door checks (including that `anon` and
-`authenticated` reach nothing of pg_cron, pg_net or the Vault). Later (Part 6),
-`monitor_schedule.py set` schedules the monitor's calls in the database (pg_cron and pg_net, the
-URL and token in the Vault, both extensions closed to the API roles). The worker connects as its
-own role `hub_worker`; it is not a member of `hub_api` and reaches only the views in schema
-`worker`.
+`authenticated` reach nothing of pg_cron, pg_net or the Vault, apart from pg_net's platform
+defaults, which it accepts only while the API refuses schema `net` in the same run). Later
+(Part 6), `monitor_schedule.py set` schedules the monitor's calls in the database (pg_cron and
+pg_net, the URL and token in the Vault, both extensions closed to the API roles as far as the
+migration role can revoke; see docs/runbooks/alerts.md, "The monitor's schedule"). The worker
+connects as its own role `hub_worker`; it is not a member of `hub_api` and reaches only the views
+in schema `worker`.
 
 A lead the facts sync has removed (`removed_at` set, after it was missing from 3 runs and a
 direct lookup confirmed it gone) is out of scope for every role, leadership and admin
