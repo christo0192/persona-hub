@@ -530,6 +530,7 @@ def main(
         finally:
             restore()
             health.stop()
+            service.runner.close()  # no transcript text outlives the run
     except psycopg.OperationalError as e:
         return _refuse(f"the database cannot be reached ({type(e).__name__})", EXIT_UNREACHABLE)
     finally:

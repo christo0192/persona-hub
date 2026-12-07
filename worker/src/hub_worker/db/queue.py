@@ -39,6 +39,7 @@ from psycopg.types.json import Jsonb
 from hub_worker.db.bookkeeping import safe_error
 from hub_worker.db.connection import DEFAULT_TIMEOUTS, Timeouts, transaction
 from hub_worker.logs import get_logger
+from hub_worker.sources.transcripts import TranscriptKey
 
 log = get_logger(__name__)
 
@@ -238,16 +239,39 @@ def resume_claims(conn: psycopg.Connection, *, release_delayed: bool = True) -> 
 # Claim, heartbeat, finish
 # ---------------------------------------------------------------------------
 
-_CANDIDATES = """
+# The order in which jobs are handed out (also the order fetch-ahead reads them in).
+CLAIM_ORDER = "j.priority, j.next_attempt_at, j.created_at, j.call_id, j.transcript_id"
+
+_CANDIDATES = f"""
 select j.call_id, j.transcript_id, j.lead_id, j.retry_alone
   from worker.analysis_job j
  where j.state in ('queued', 'delayed')
    and j.next_attempt_at <= now()
    and (j.lead_id is null or not exists (
          select 1 from worker.analysis_job r where r.lead_id = j.lead_id and r.state = 'running'))
- order by j.priority, j.next_attempt_at, j.created_at, j.call_id, j.transcript_id
+ order by {CLAIM_ORDER}
  limit %s
  for update skip locked
+"""
+
+# Fetch-ahead (job_runner): the transcript keys of the next jobs the queue would hand out, in the
+# claim order, read WITHOUT locking or claiming anything. The states and the time filter are the
+# claim's own (queued or delayed, due now): a running job is already some slot's batch, a done,
+# failed or skipped one is never handed out again, and a job due later (a capacity pause, a
+# refused fetch waiting for midnight, a retry backoff) may wait hours, longer than a cached text
+# is worth keeping. Unlike the claim it does not skip leads that have a running batch: their
+# other jobs come next once that batch ends. Keys without a lead id or a source call time are left
+# out (a fetch cannot use them).
+_WAITING_KEYS = f"""
+select j.call_id, j.transcript_id, s.hubspot_id, s.source_call_at
+  from worker.analysis_job j
+  join worker.transcript_seen s on s.call_id = j.call_id and s.transcript_id = j.transcript_id
+ where j.state in ('queued', 'delayed')
+   and j.next_attempt_at <= now()
+   and s.hubspot_id is not null
+   and s.source_call_at is not null
+ order by {CLAIM_ORDER}
+ limit %s
 """
 
 _SAME_LEAD = """
@@ -352,6 +376,16 @@ def claim_batch(
         key=lambda j: order[(j.call_id, j.transcript_id)],
     )
     return Batch(batch_id, worker_id, tuple(jobs))
+
+
+def waiting_transcript_keys(conn: psycopg.Connection, limit: int) -> list[TranscriptKey]:
+    """Up to `limit` transcript keys of the jobs the queue would hand out next, in its claim
+    order (`_WAITING_KEYS`). A plain read: nothing is locked, claimed or changed."""
+    if limit <= 0:
+        return []
+    with unit_of_work(conn):
+        rows = conn.execute(_WAITING_KEYS, [int(limit)]).fetchall()
+    return [TranscriptKey(r[0], r[1], r[2], r[3]) for r in rows]
 
 
 def _fence_args(batch: Batch, job: Job) -> list[str]:

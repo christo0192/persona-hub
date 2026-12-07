@@ -234,7 +234,7 @@ def test_an_unreachable_source_delays_without_counting_an_attempt(wconn, su, wor
     setup_lead(su, ["callA", "callB"])
 
     class Down(InMemoryTranscriptSource):
-        def fetch_text(self, keys, *, call_window_start):
+        def fetch_text(self, keys, *, call_window_start, call_window_end=None):
             raise ConnectionError("source unreachable")
 
     model = StubRunner()
@@ -263,7 +263,7 @@ def test_a_fetch_the_bigquery_day_refuses_waits_without_counting_an_attempt(
     resets = datetime.now(UTC) + timedelta(hours=3)  # the next 00:00 IST, as the account says
 
     class Spent(InMemoryTranscriptSource):
-        def fetch_text(self, keys, *, call_window_start):
+        def fetch_text(self, keys, *, call_window_start, call_window_end=None):
             raise TotalBytesCapExceeded("transcript_text: spent", resets_at=resets)
 
     model = StubRunner()
@@ -279,7 +279,7 @@ def test_a_fetch_the_bigquery_day_refuses_waits_without_counting_an_attempt(
     su.execute("update private.analysis_job set state = 'queued', next_attempt_at = now()")
 
     class Unsaved(InMemoryTranscriptSource):
-        def fetch_text(self, keys, *, call_window_start):
+        def fetch_text(self, keys, *, call_window_start, call_window_end=None):
             raise DayAccountUnavailable("cannot be saved")
 
     runner_for(worker_url, example_dir, Unsaved(), model, slots=1).tick()
@@ -504,3 +504,137 @@ def test_abort_ends_the_model_processes_and_leaves_the_jobs_to_lease_expiry(
     job = job_rows(su)[("callA", "t-callA")]
     assert (job["state"], job["attempts"]) == ("running", 0)  # left for lease expiry
     assert su.execute("select count(*) from private.lead_item").fetchone()[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# Bounded text fetches and fetch-ahead (text_fetch, queue.waiting_transcript_keys)
+# ---------------------------------------------------------------------------
+
+
+def table_source(*leads: tuple[str, str], account: Any = None, per_call: int = 10_000_000):
+    """The BigQuery transcript source on a fake client over the four invented calls of each
+    (lead_id, prefix); with `account`, counting against that day account."""
+    from fakes.fake_bigquery import TranscriptTable, TranscriptTableRow
+
+    from hub_worker.sources.bigquery import BigQueryTranscriptSource
+    from hub_worker.sources.bq_runner import BigQueryRunner
+    from hub_worker.sources.settings import BigQuerySettings
+    from hub_worker.workdays import IST
+
+    rows = [
+        TranscriptTableRow(prefix + name, f"t-{prefix}{name}", lead_id, STARTS[name], TRANSCRIPTS[name])
+        for lead_id, prefix in leads
+        for name in ORDER
+    ]
+    fake = TranscriptTable(rows, per_call=per_call)
+    settings = BigQuerySettings(
+        project="test-project-1",
+        transcript_table="test-project-1.some_dataset.some_table",
+        credentials_path=None,
+        location="US",
+        max_bytes_billed=1_000_000_000,
+    )
+    if account is None:
+        return BigQueryTranscriptSource(settings, fake), fake
+    runner = BigQueryRunner(fake, "US", 1_000_000_000, account.limit("transcripts"), day_zone=IST,
+                            account=account, kind="transcripts", keep_stats=False)  # fmt: skip
+    return BigQueryTranscriptSource(settings, runner=runner), fake
+
+
+def test_fetch_ahead_reads_the_next_waiting_jobs_in_claim_order_and_claims_nothing(wconn, su):
+    from hub_worker.db.connection import transaction
+
+    setup_lead(su)
+    setup_lead(su, lead_id=LEAD2, prefix="x")
+    su.execute("update private.analysis_job set priority = 3")
+    su.execute("update private.analysis_job set priority = 1 where call_id = 'xcallC'")
+    su.execute(
+        "update private.analysis_job set state = 'running', worker_id = 'w-other', batch_id = 'b-other',"
+        " lease_until = now() + interval '5 minutes' where call_id = 'callA'"
+    )
+    su.execute(
+        "update private.analysis_job set state = 'delayed', next_attempt_at = now() + interval '3 hours'"
+        " where call_id = 'callB'"
+    )  # due later: not handed out now
+    su.execute(
+        "update private.analysis_job set state = 'delayed', next_attempt_at = now() - interval '1 minute'"
+        " where call_id = 'xcallD'"
+    )  # delayed but due
+    before = job_rows(su)
+    with transaction(wconn):
+        keys = queue.waiting_transcript_keys(wconn, 10)
+        su.execute("select 1 from private.analysis_job for update nowait")  # nothing is locked
+    assert [k.call_id for k in keys] == ["xcallC", "xcallD", "callC", "callD", "xcallA", "xcallB"]
+    assert keys[0].transcript_id == "t-xcallC" and keys[0].hubspot_id == LEAD2
+    assert keys[0].source_call_at == STARTS["callC"]
+    assert job_rows(su) == before  # nothing claimed or changed
+    assert [k.call_id for k in queue.waiting_transcript_keys(wconn, 2)] == ["xcallC", "xcallD"]
+    # the queue hands out the same job first
+    batch = queue.claim_batch(wconn, "w-runner-test")
+    assert batch is not None and batch.jobs[0].call_id == "xcallC"
+
+
+def test_one_fetch_ahead_query_serves_the_following_batches(wconn, su, worker_url, example_dir):
+    from datetime import timedelta
+
+    setup_lead(su)
+    setup_lead(su, lead_id=LEAD2, prefix="x")
+    source, fake = table_source((LEAD, ""), (LEAD2, "x"))
+    model = StubRunner()
+    runner = runner_for(worker_url, example_dir, source, model, slots=1)
+    report = runner.tick()
+    assert set(states(su).values()) == {"done"} and report.actions["done"] == 8
+    runs = fake.text_runs()
+    assert len(runs) == 1  # one query for the first batch and every batch after it
+    p = runs[0].params
+    assert sorted(p["call_ids"]) == sorted([*ORDER, *("x" + n for n in ORDER)])
+    assert (p["call_window_start"], p["call_window_end"]) == (
+        STARTS["callA"] - timedelta(days=1),
+        STARTS["callD"] + timedelta(days=1),
+    )
+    assert report.text_cache_hits == 5 and runner.texts.counts.ahead_queries == 1
+    assert runner.texts.cached_keys() == []  # every entry went with its settled batch
+    assert sum(blocks(pr) for pr in model.prompts) == 8
+
+
+def test_fetch_ahead_off_runs_one_bounded_query_per_batch(wconn, su, worker_url, example_dir):
+    from datetime import timedelta
+
+    setup_lead(su)
+    setup_lead(su, lead_id=LEAD2, prefix="x")
+    source, fake = table_source((LEAD, ""), (LEAD2, "x"))
+    runner = runner_for(worker_url, example_dir, source, StubRunner(), slots=1, ahead_calls=0)
+    report = runner.tick()
+    assert set(states(su).values()) == {"done"} and report.text_cache_hits == 0
+    runs = fake.text_runs()
+    assert len(runs) == 4  # one per batch, each bounded on both sides
+    assert all("hubspot_call_datetime < @call_window_end" in r.sql for r in runs)
+    first = runs[0].params
+    assert first["call_ids"] == ["callA", "callB", "callC"]
+    assert (first["call_window_start"], first["call_window_end"]) == (
+        STARTS["callA"] - timedelta(days=1),
+        STARTS["callC"] + timedelta(days=1),
+    )
+
+
+def test_a_fetch_the_poll_reserve_refuses_waits_without_an_attempt(wconn, su, worker_url, example_dir):
+    from datetime import timedelta
+
+    from hub_worker.sources.bq_day import DayAccount
+    from hub_worker.workdays import IST
+
+    setup_lead(su)
+    account = DayAccount({"facts": 10_000_000_000, "transcripts": 600_000_000}, None, zone=IST)
+    account.settle("transcripts", 0, 95_000_000)  # 5 MB above the 500 MB poll reserve are left
+    source, fake = table_source((LEAD, ""), account=account)
+    model = StubRunner()
+    runner_for(worker_url, example_dir, source, model, slots=1).tick()
+    midnight = datetime.combine(datetime.now(IST).date() + timedelta(days=1), datetime.min.time(), IST)
+    for job in job_rows(su).values():
+        assert (job["state"], job["attempts"], job["last_error"]) == ("delayed", 0, "bq_poll_reserve")
+        assert abs((job["next_attempt_at"] - midnight).total_seconds()) < 2  # until the reset
+    assert fake.text_runs() == [] and model.prompts == []
+    assert not account.snapshot().spent["transcripts"]
+    # the detect poll still runs, on the reserve
+    source.detect(call_window_start=STARTS["callA"], processed_after=None)
+    assert account.used("transcripts") == 100_000_000

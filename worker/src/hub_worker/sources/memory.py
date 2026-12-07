@@ -27,6 +27,8 @@ class InMemoryTranscriptSource:
     _rows: list[_StoredTranscript] = field(default_factory=list)
     detect_calls: list[tuple[datetime, datetime | None]] = field(default_factory=list)
     fetch_calls: list[tuple[tuple[TranscriptKey, ...], datetime]] = field(default_factory=list)
+    # the upper bound of each fetch, in the order of `fetch_calls` (None: none given)
+    fetch_ends: list[datetime | None] = field(default_factory=list)
 
     def add(self, row: TranscriptRow, text: str = "", *, visible_at: datetime | None = None) -> None:
         self._rows.append(_StoredTranscript(row, text, visible_at))
@@ -52,9 +54,14 @@ class InMemoryTranscriptSource:
         return out
 
     def fetch_text(
-        self, keys: Sequence[TranscriptKey], *, call_window_start: datetime
+        self,
+        keys: Sequence[TranscriptKey],
+        *,
+        call_window_start: datetime,
+        call_window_end: datetime | None = None,
     ) -> dict[tuple[str, str], TranscriptText]:
         self.fetch_calls.append((tuple(keys), call_window_start))
+        self.fetch_ends.append(call_window_end)
         wanted = {(k.call_id, k.transcript_id): k for k in keys}
         out: dict[tuple[str, str], TranscriptText] = {}
         for stored in self._rows:
@@ -63,6 +70,8 @@ class InMemoryTranscriptSource:
             if key not in wanted or not self._visible(stored) or row.status not in (None, "completed"):
                 continue
             if row.source_call_at is None or row.source_call_at < call_window_start:
+                continue
+            if call_window_end is not None and row.source_call_at >= call_window_end:
                 continue
             if row.hubspot_id != wanted[key].hubspot_id:
                 continue
