@@ -7,8 +7,9 @@ Modes:
   --check          check settings, private content and that the database answers, say which
                    sources are configured (never their names), when the facts sync runs, and the
                    BigQuery day account (both allowances and today's bytes, read from
-                   sync_state), then exit; runs nothing, writes nothing, takes no lock, calls no
-                   model and no BigQuery
+                   sync_state) and the model's weekly limit floor with the saved reading (one
+                   line, read from sync_state), then exit; runs nothing, writes nothing, takes no
+                   lock, calls no model and no BigQuery
   --poll-dry-run   print what one transcript detect poll and the nightly sweep would scan, from
                    BigQuery dry runs only (no data read, nothing billed or counted), and the
                    day's polls at that size; needs only the BigQuery and working-hours settings
@@ -269,6 +270,19 @@ def describe_bq_day(sources: Sources) -> tuple[str, bool]:
     return describe(account.snapshot()), True
 
 
+def describe_model_limit(settings: Settings, db: DbSettings) -> str:
+    """`--check`: the weekly limit floor and the saved reading, read from sync_state (analysis /
+    model_limit; read only: nothing is saved, no model call)."""
+    from hub_worker.model_limit import SyncStateGuardStore, describe
+
+    try:
+        stored = SyncStateGuardStore(lambda: connect_from(db), read_only=True).load()
+    except (psycopg.Error, ValueError) as e:
+        return (f"model weekly limit floor: {settings.model_floor_pct:g}%; the saved reading could not be "
+                f"read ({type(e).__name__})")  # fmt: skip
+    return describe(settings.model_floor_pct, stored)
+
+
 def poll_dry_run(
     env: Mapping[str, str] | None,
     now: datetime | None = None,
@@ -451,6 +465,7 @@ def main(
         print(describe_facts_schedule(settings))
         line, readable = describe_bq_day(sources)
         print(line)
+        print(describe_model_limit(settings, db))
         return 0 if readable else _refuse("the BigQuery day account cannot be read", EXIT_UNREACHABLE)
 
     if args.backfill_facts:
@@ -474,6 +489,12 @@ def main(
             from hub_worker.sources.bq_day import describe
 
             log.info("%s", describe(sources.bq_day.snapshot()))
+        if service.limit_guard is not None and service.limit_guard.load():
+            # a stop saved before the restart holds again at once (a failed read is logged; no
+            # model call then runs until it can be read)
+            snap = service.limit_guard.snapshot()
+            if snap.stopped(time.time()):
+                log.warning("model limit: model calls stay stopped by the weekly limit floor")
         if args.housekeeping:
             return run_housekeeping(service.record_housekeeping(service.housekeeping()))
 
@@ -495,6 +516,7 @@ def main(
             reading=lambda: service.monitor,
             limits=service.monitor_limits,
             bq_day=sources.bq_day.snapshot if sources.bq_day is not None else None,
+            model_limit=service.model_limit_snapshot,
         )
         try:
             health.start()

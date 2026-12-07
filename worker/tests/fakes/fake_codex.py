@@ -16,6 +16,9 @@ Behaviour comes from environment variables:
                        "what_changed": null on a lead's first analysed call, else
                        FAKE_CODEX_CHANGED (default below)}; every other section gets null
   FAKE_CODEX_PIDFILE   for sleep_tree: where to write the grandchild's process id
+  FAKE_CODEX_LIMITS    for `limits -m <model>` (the model gate's limit reading): the answer line
+                       to print, or "fail" (exit 4) or "garbage"; default: one weekly window of
+                       an invented 40% used. Every limit reading is logged like a call
 """
 
 from __future__ import annotations
@@ -75,7 +78,31 @@ def _event(obj: dict) -> None:
     sys.stdout.write(json.dumps(obj) + "\n")
 
 
+DEFAULT_LIMITS = json.dumps(
+    {
+        "primary": {"used_percent": 40.0, "window_minutes": 10080, "resets_at": 1796897636},
+        "secondary": None,
+        "plan_type": "plus",
+    }
+)
+
+
+def _limits() -> int:
+    log = os.environ.get("FAKE_CODEX_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"argv": sys.argv[1:], "stdin_chars": 0, "story_keys": []}) + "\n")
+    answer = os.environ.get("FAKE_CODEX_LIMITS", DEFAULT_LIMITS)
+    if answer == "fail":
+        sys.stderr.write("hub-model: the limit reading failed\n")
+        return 4
+    print("not json" if answer == "garbage" else answer)
+    return 0
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["limits"]:
+        return _limits()
     if "--version" in sys.argv:
         if os.environ.get("FAKE_CODEX_MODE") == "env":
             print("codex-cli 9.9.9 " + json.dumps({"env": sorted(os.environ), "cwd": os.getcwd()}))

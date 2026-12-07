@@ -107,6 +107,12 @@ class Settings:
     # HUB_FACTS_AT: the local (IST) times of the facts sync, sorted; empty: every full hour inside
     # the working window (`facts_times` resolves it)
     facts_at: tuple[time, ...] = ()
+    # the floor under the model subscription's WEEKLY limit (model_limit): no model call while
+    # this percentage or less of it is left; 0 = off. Readings at most this many seconds and this
+    # many model calls old
+    model_floor_pct: float = 0.0
+    model_limit_check_s: float = 300.0
+    model_limit_check_runs: int = 8
 
     @property
     def codex_command(self) -> tuple[str, ...]:
@@ -364,4 +370,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             env, "HUB_ACCESS_LOG_KEEP_DAYS", 90, ACCESS_LOG_KEEP_DAYS_MIN, ACCESS_LOG_KEEP_DAYS_MAX
         ),
         facts_at=facts_at,
+        # owner's rule: the worker uses the subscription only while at least this share of its
+        # weekly limit is left (production 33: a floor of 30 plus 3 points for calls in flight)
+        model_floor_pct=_float(env, "HUB_MODEL_WEEKLY_MIN_LEFT_PCT", 0.0, 0.0, 100.0),
+        model_limit_check_s=_float(env, "HUB_MODEL_LIMIT_CHECK_S", 300.0, 30.0, 3600.0),
+        model_limit_check_runs=_int(env, "HUB_MODEL_LIMIT_CHECK_RUNS", 8, 1, 1000),
     )

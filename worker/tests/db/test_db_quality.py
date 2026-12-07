@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from hub_worker.analysis.types import CallToAnalyse
 from hub_worker.config import load_settings
 from hub_worker.db import load_db_settings, results, transaction
 from hub_worker.health import conditions
+from hub_worker.model_limit import LimitReading, LimitWindow
 from hub_worker.model_runner import RunStatus
 from hub_worker.quality import __main__ as cli
 from hub_worker.quality.folder import RunFolder, read_json, read_jsonl
@@ -491,6 +493,30 @@ def test_weekly_audit_pauses_the_queue_on_a_usage_limit(su, wconn, worker_url, e
     assert flag is not None and datetime.fromisoformat(flag[0]) > datetime.now(UTC)
     # while paused the step does not run at all
     assert svc.quality_audit()["stop"] == "model_paused" and len(runner.prompts) == 1
+
+
+def test_weekly_audit_stops_for_the_weekly_limit_floor_without_pausing_the_queue(
+    su, wconn, worker_url, example_dir
+):
+    analysed_lead(su, wconn, example_dir, "W5")
+    source = transcript_source(("W5", "W5-"))
+    runner = StubRunner(status=RunStatus.HELD, reason="held_floor")
+    svc = audit_service(worker_url, example_dir, source, runner, **AUDIT_ON)
+    out = svc.quality_audit()
+    assert out["stop"] == "model_held" and out["audited"] == 0 and len(runner.prompts) == 1
+    flag = su.execute("select value from private.app_flag where name = 'codex_paused_until'").fetchone()
+    assert flag is None  # the floor never pauses the queue
+    assert su.execute("select count(*) from private.quality_audit").fetchone()[0] == 0
+
+    # with the floor on and already reached, the step stops before it fetches or calls anything
+    ok = StubRunner()
+    svc = audit_service(worker_url, example_dir, source, ok, **AUDIT_ON, HUB_MODEL_WEEKLY_MIN_LEFT_PCT="33")
+    guard = svc.limit_guard
+    assert guard is not None
+    resets = int(time.time()) + 86400
+    guard._reader = lambda: LimitReading((LimitWindow(90.0, 10080, resets),), None, time.time())
+    assert guard.admit() is not None
+    assert svc.quality_audit()["stop"] == "model_held" and ok.prompts == []
 
 
 @pytest.mark.parametrize(

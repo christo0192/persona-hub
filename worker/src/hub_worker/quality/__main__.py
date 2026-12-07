@@ -13,7 +13,10 @@ is private and stays on this machine. The database is read as the worker role
 (HUB_DATABASE_URL) and never written. `run` and `masking-sample` read transcripts through the
 transcript source (HUB_BQ_*); only `run` calls the model, with the arm's effort
 (HUB_GATE_EFFORT_A, HUB_GATE_EFFORT_B), only inside the night window (HUB_GATE_WINDOW) unless
-`--any-time` is given. Printed lines hold counts and codes only.
+`--any-time` is given. Printed lines hold counts and codes only. The weekly limit floor
+(HUB_MODEL_WEEKLY_MIN_LEFT_PCT, model_limit) holds here as in the worker: a reading before the
+model is called, and a stop the worker saved in sync_state is obeyed (read only; this command
+saves nothing); a held run stops like a usage limit.
 
 Exit codes: 0 done (also a clean stop: window, limits, a usage limit), 2 a setting, a file of the
 run folder or a filled sheet is missing or wrong, 3 the database cannot be reached.
@@ -35,8 +38,10 @@ import psycopg
 from hub_worker.analysis.pipeline import Deps
 from hub_worker.config import ConfigError, Settings, load_settings
 from hub_worker.db import connect_from, load_db_settings, transaction
+from hub_worker.db.settings import DbSettings
 from hub_worker.logs import configure_logging
 from hub_worker.masking import Masker, MaskWords, load_spacy
+from hub_worker.model_limit import LimitGuard, SyncStateGuardStore
 from hub_worker.model_runner import CodexRunner
 from hub_worker.private_content import PrivateContentError
 from hub_worker.quality.baseline import default_method, read_candidates, snapshot
@@ -311,13 +316,30 @@ def _masking(
     return 0
 
 
+def gate_runner(settings: Settings, db: DbSettings) -> CodexRunner:
+    """The model runner of `run`. With the weekly limit floor on, its guard also reads the state
+    the worker saved (read only), so a stop the worker found holds here too without a reading."""
+    runner = CodexRunner(settings)
+    if settings.model_floor_pct > 0:
+        runner.use_guard(
+            LimitGuard(
+                settings.model_floor_pct,
+                reader=runner.read_limits,
+                check_s=settings.model_limit_check_s,
+                check_runs=settings.model_limit_check_runs,
+                store=SyncStateGuardStore(lambda: connect_from(db), read_only=True),
+            )
+        )
+    return runner
+
+
 def main(
     argv: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
     out: Out = print,
     *,
     sources: SourceFactory = default_source,
-    runner_factory: RunnerFactory = CodexRunner,
+    runner_factory: RunnerFactory | None = None,
     nlp_loader: Callable[[str], tuple[Any, str]] = load_spacy,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> int:
@@ -334,7 +356,8 @@ def main(
             if args.command == "sample":
                 return _sample(args, settings, conn, out, clock)
             if args.command == "run":
-                return _run(args, settings, gate, conn, env, out, sources, runner_factory, nlp_loader, clock)
+                factory = runner_factory or (lambda s: gate_runner(s, db))
+                return _run(args, settings, gate, conn, env, out, sources, factory, nlp_loader, clock)
             return _masking(args, settings, conn, env, out, sources, nlp_loader)
     except (ConfigError, FolderError, SheetError, PrivateContentError, MaskingSampleExists, ValueError) as e:
         out(f"quality: {e}")

@@ -149,7 +149,7 @@ What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
 | poller | every 5 minutes | asks the transcript source for new transcripts, records every one in `transcript_seen`, and creates an analysis job for each call of a qualified lead (a call over 5 minutes) |
 | job runner | continuously, 2 slots | claims up to 3 calls of one lead, fetches their text, masks it in memory, sends the masked text to the model with a digest of what is already stored about the lead (other calls' one-line summaries, stored items, the current story; never an earlier transcript), checks the answer (verbatim quotes, schema, keys), places the lead's persona by the approved rule from what the lead said, stores the model's short story of the lead across calls on the lead card (display only), and writes the results and the job's completion in one transaction |
 | facts sync | at the `HUB_FACTS_AT` times (unset: on the hour; production: five a day), and at once on start when one of those times passed since the last good run (or there is none) | people, leads, calls (only calls that connected or lasted a minute, by default: "Which calls are stored" below) and activity from the facts source on BigQuery (below); at the end of the run it measures the database size ("Database size" below); then re-checks transcripts waiting for their lead. Without `sources.json` in the private directory the loop says "not configured" once and stays idle |
-| model health | every 15 minutes | a real job that succeeded in the last 15 minutes counts; otherwise one tiny probe when the queue is idle. Recorded in `sync_state` (`analysis` / `codex_health`) |
+| model health | every 15 minutes | a real job that succeeded in the last 15 minutes counts; otherwise one tiny probe when the queue is idle (none while the weekly limit floor holds: then `held`). Recorded in `sync_state` (`analysis` / `codex_health`) |
 | lease reclaimer | every minute, also outside working hours | jobs whose lease ran out go back to the queue (failed after 3 attempts); stops the process if its single-instance lock was lost |
 | monitor | every minute, also outside working hours | reads what `/healthz` reports as warnings: the age of the last good facts run, the oldest waiting job, the model's pause and health record, today's share of quotes that passed the verbatim check, users over the lead-open limit in the last hour (a count, never who), the last nightly access check, and the database size the last facts run measured (counts, sizes, times and rates only) |
 
@@ -214,8 +214,36 @@ The exported rows carry personal data: emails (leadership allowlist, and `approv
 names (manual owner aliases), lead ids (promise marks, erasure requests, access log) and the
 filters of logged calls (access log). The results dataset must be as closed as the source data.
 
+### The weekly limit floor
+
+The model's subscription is shared with the owner's own work, so the worker may use it only while
+more than `HUB_MODEL_WEEKLY_MIN_LEFT_PCT` percent of its WEEKLY limit is left (production 33;
+unset or 0: off). It is enforced in one place that every model call passes: the model runner asks
+the floor's guard immediately before it starts the CLI for a prompt (the job runner's analysis
+runs, the model health probe, the weekly quality audit and the quality gate's runs all go through
+it). Readings come from the model gate's third request (`limits -m <model>`): the gate runs one
+tiny call with a fixed prompt that holds no data, reads the subscription's limit windows from the
+session log that call writes, deletes that log, and answers with checked numbers only. The weekly
+window is the longest one of at least 6 days; a shorter window (some plans have a 5-hour one) is
+left to the usage-limit pause. A model call needs a reading at most 5 minutes and 8 calls old
+(`HUB_MODEL_LIMIT_CHECK_S`, `HUB_MODEL_LIMIT_CHECK_RUNS`); one reading at a time.
+
+When the weekly window's left share is at or under the floor, no model call runs and no new
+reading is taken until that window resets (plus one minute). Jobs wait: no slot claims work, and
+a batch already claimed is delayed without counting an attempt and without the usage-limit pause,
+so "Resume queue" cannot start calls under the floor. Fail closed: with the floor on and no valid
+reading (the gate failed, the answer did not parse, no weekly window, the saved state could not be
+read) no model call runs; the reading is tried again after 5 minutes, doubling to at most 30. The
+newest reading and the guard's state are saved in `sync_state` (`analysis` / `model_limit`), so a
+stop survives the morning restart (a stop saved under another floor is not kept). The log has one
+line per change (running, stopped, resumed, unreadable). `/healthz` warns `model_floor_reached`
+(with the left share and the reset time) and `model_limit_unread` (no valid reading for 30
+minutes in working hours); the Ops page's Model card shows "Model weekly limit: N% left, floor M%,
+resets ..."; `--check` prints the floor and the saved reading.
+
 `--check` checks settings, the private files and that the database answers, prints which sources
-are configured (never their names), and runs nothing.
+are configured (never their names), the facts times, the BigQuery day account and the weekly
+limit floor with its saved reading, and runs nothing.
 
 Exit codes: 0 done (also when another worker already holds the lock), 1 a backfill batch
 failed, 2 a setting or private file is missing or wrong, 3 the database cannot be reached, 4 a
@@ -583,6 +611,8 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_CODEX_BACKOFF_S` | `10,30` | seconds between those tries |
 | `HUB_MODEL` | the approved model | model name passed to the CLI |
 | `HUB_MODEL_EFFORT` | `low` | `minimal`, `low`, `medium`, `high` or `xhigh` |
+| `HUB_MODEL_WEEKLY_MIN_LEFT_PCT` | 0 (off) | the floor under the model subscription's weekly limit (0 to 100): no model call of any kind while this percentage or less of the weekly limit is left, until the weekly window resets; with no valid limit reading no call runs either. Production sets 33 (the owner's floor of 30 plus 3 points for calls in flight). Only this setting changes it: "Resume queue" does not. See "The weekly limit floor" below |
+| `HUB_MODEL_LIMIT_CHECK_S` / `HUB_MODEL_LIMIT_CHECK_RUNS` | 300 / 8 | with the floor on, a model call needs a limit reading at most this many seconds and this many model calls (both job slots together) old; otherwise one is taken first |
 | `HUB_HEALTH_FRESH_S` | 900 | a real success this recent counts as a passed health check |
 | `HUB_PROMPT_VERSION` | `v6.2` | prompt version recorded with each analysis (v6.1: skill gaps carry `ai_assessed` and `confidence`, see docs/api.md "Skill gaps"; v6.2: advisor factors per call and why the lead has not enrolled, see docs/api.md "Why not enrolled") |
 | `HUB_BATCH_MAX_CALLS` | 3 | calls of one lead per model run (1 to 3) |

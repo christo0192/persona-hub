@@ -19,7 +19,8 @@ from pipeline_fixtures import LEAD, STARTS, TRANSCRIPTS, StubRunner, default_ans
 from hub_worker.analysis.pipeline import Deps
 from hub_worker.db import connect, queue
 from hub_worker.job_runner import JobRunner, RunnerSettings
-from hub_worker.model_runner import CodexRunner, RunStatus
+from hub_worker.model_limit import Hold
+from hub_worker.model_runner import CodexRunner, RunResult, RunStatus
 from hub_worker.sources import InMemoryTranscriptSource, TranscriptRow
 
 LEAD2 = "L200"
@@ -389,6 +390,59 @@ def test_a_usage_limit_pauses_and_then_one_call_probes(wconn, su, worker_url, ex
     assert not runner.probing
     assert states(su) == dict.fromkeys(ORDER, "done")  # nothing was lost
     assert all(call_state(su, n)[0] == "ready" for n in ORDER)
+
+
+class _FloorGuard:
+    """The weekly limit floor's guard as the job runner sees it (`holding`)."""
+
+    def __init__(self) -> None:
+        self.hold: Hold | None = None
+
+    def holding(self, now: float | None = None) -> Hold | None:
+        return self.hold
+
+
+class _HeldModel(StubRunner):
+    """A model runner whose guard finds the floor reached at this call: no CLI is started."""
+
+    def __init__(self, guard: _FloorGuard, until: float) -> None:
+        super().__init__(status=RunStatus.HELD, reason="held_floor")
+        self.guard = guard
+        self.until = until
+
+    def run(self, prompt: str) -> RunResult:
+        self.guard.hold = Hold("floor", self.until)
+        return super().run(prompt)
+
+
+def test_the_weekly_limit_floor_delays_the_batch_without_an_attempt_or_a_queue_pause(
+    wconn, su, worker_url, example_dir
+):
+    setup_lead(su)
+    floor = _FloorGuard()
+    until = time.time() + 3 * 86400
+    model = _HeldModel(floor, until)
+    runner = JobRunner(
+        connector(worker_url),
+        transcript_source(),
+        lambda: make_deps(example_dir, model),
+        RunnerSettings(slots=2, heartbeat_s=0.2),
+        worker_id="w-runner-test",
+        guard=floor,
+    )
+    report = runner.tick()
+    # the slot that met the floor claims no more; the other may have claimed before it was found
+    assert 1 <= report.batches <= 2 and len(model.prompts) == report.batches
+    jobs = job_rows(su)
+    held = [v for v in jobs.values() if v["state"] == "delayed"]
+    assert held and {v["attempts"] for v in jobs.values()} == {0}  # waiting is not an attempt
+    assert {v["last_error"] for v in held} == {"model_held"}
+    for v in held:  # they wait for the floor's end, not for a usage-limit pause
+        assert abs(v["next_attempt_at"].timestamp() - until) < 1
+    assert {v["state"] for v in jobs.values()} <= {"delayed", "queued"}
+    assert queue.paused_until(wconn) == (False, None)  # "Resume queue" has nothing to override
+    assert not runner.probing
+    assert runner.tick().batches == 0 and len(model.prompts) == report.batches  # nothing claimed now
 
 
 # ---------------------------------------------------------------------------

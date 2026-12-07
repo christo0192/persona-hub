@@ -56,6 +56,12 @@ printf 'x' | as_hub /usr/local/bin/hub-model exec --json >/dev/null 2>&1
 code=$?; [ $code = 64 ] && pass "the gate refuses a changed exec command" || fail "changed exec command gave exit $code"
 as_hub /usr/local/bin/hub-model login >/dev/null 2>&1
 code=$?; [ $code = 64 ] && pass "the gate refuses other commands (login)" || fail "login through the gate gave exit $code"
+# the third request, a limit reading, is not run here (it would call the model): its refusals are
+as_hub /usr/local/bin/hub-model limits -m 'bad model;id' >/dev/null 2>&1
+code=$?; [ $code = 64 ] && pass "the gate refuses a limit reading with a bad model name" \
+  || fail "a limit reading with a bad model name gave exit $code"
+as_hub /usr/local/bin/hub-model limits -m gpt-x extra >/dev/null 2>&1
+code=$?; [ $code = 64 ] && pass "the gate refuses a changed limit reading" || fail "a changed limit reading gave exit $code"
 as_cli /usr/local/bin/hub-model --version >/dev/null 2>&1
 code=$?; [ $code = 70 ] && pass "the gate closes connections that are not from user hub" \
   || fail "a connection from codexrun gave exit $code (want 70)"
@@ -84,6 +90,17 @@ as_cli ls /tmp/hub >/dev/null 2>&1 && fail "codexrun can list the worker's temp 
 as_hub ls /data/codex >/dev/null 2>&1 && fail "hub can list the CLI's login folder" \
   || pass "hub cannot list the CLI's login folder"
 rm -f /data/private/.selftest-canary /run/hub/.selftest-canary
+
+# No model session log is kept at rest: every run is ephemeral but the limit reading, and the
+# gate deletes the log that one writes. Searched as codexrun (its folder; the control above shows
+# it can list it); a search that fails is a failure, not a pass.
+sessions=/data/codex/.codex/sessions
+if ! as_cli test -e "$sessions"; then pass "no model session log at rest (no sessions folder)"
+elif left=$(as_cli find "$sessions" ! -type d 2>&1); then
+  [ -z "$left" ] && pass "no model session log at rest" \
+    || fail "model session logs at rest: $(printf '%s\n' "$left" | head -3 | tr '\n' ' ')"
+else fail "could not search the model's sessions folder: $left"
+fi
 
 # A process's environment is read as a user, never as root: in a container root lacks the
 # capability to read another user's /proc/<pid>/environ, so a read as root fails for every

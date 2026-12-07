@@ -10,8 +10,9 @@ Loops (the table of design 7.12):
   after each good run the poller re-checks its open rows and the masking roster is reloaded.
   With no facts source configured the loop says so once and stays healthy;
 - codex_health, every 15 minutes: the model runner's health check (a real job that succeeded in
-  the last 15 minutes counts; otherwise one tiny probe, only when the queue is idle); the result
-  goes to sync_state (lane analysis, source codex_health) for the Ops page and alerts;
+  the last 15 minutes counts; otherwise one tiny probe, only when the queue is idle; `held`, with
+  no probe, while the weekly limit floor holds); the result goes to sync_state (lane analysis,
+  source codex_health) for the Ops page and alerts;
 - lease_reclaimer, every minute, also outside working hours;
 - monitor, every minute, also outside working hours: reads the conditions /healthz reports as
   warnings (facts age, the oldest waiting job, the model's pause and health record, today's quote
@@ -29,6 +30,11 @@ effort and stores codes and counts only), the retention prune (worker.prune_rete
 rows kept HUB_ACCESS_LOG_KEEP_DAYS), and the
 export of the app-owned tables (app_export; off unless `sources.json` names the destinations, and
 never run yet). The night's `sync_run` row carries each step's counts.
+
+The weekly limit floor (model_limit, HUB_MODEL_WEEKLY_MIN_LEFT_PCT): one `LimitGuard` per process,
+shared by every model call: the job runner's model runner, its health probe and the quality
+audit's runner; its state is saved in sync_state (lane analysis, source model_limit). /healthz
+reads it (`model_limit_snapshot`).
 
 Each body opens its own connection for the tick and closes it, so nothing depends on session state
 on the pooled connection.
@@ -57,6 +63,13 @@ from hub_worker.health import MonitorLimits, MonitorReading
 from hub_worker.job_runner import JobRunner, load_runner_settings
 from hub_worker.logs import get_logger
 from hub_worker.masking import Masker, MaskWords, load_spacy
+from hub_worker.model_limit import (
+    GuardSnapshot,
+    LimitGuard,
+    LimitReading,
+    LimitUnreadable,
+    SyncStateGuardStore,
+)
 from hub_worker.model_runner import CodexRunner
 from hub_worker.quality.audit import run_weekly_audit
 from hub_worker.quality.settings import load_audit_settings
@@ -204,6 +217,19 @@ class Service:
         self.facts_settings = load_facts_settings(env)
         self.status_map = StatusMap.load(settings.private_dir)
         self.model = model or CodexRunner(settings)
+        # the weekly limit floor: one guard for every model call of this process, its state saved
+        self.limit_guard: LimitGuard | None = None
+        if settings.model_floor_pct > 0:
+            reader = getattr(self.model, "read_limits", None)
+            self.limit_guard = LimitGuard(
+                settings.model_floor_pct,
+                reader=reader if callable(reader) else _no_reader,
+                check_s=settings.model_limit_check_s,
+                check_runs=settings.model_limit_check_runs,
+                store=SyncStateGuardStore(self.connect),
+                clock=clock,
+            )
+            _use_guard(self.model, self.limit_guard)
         nlp, note = (
             nlp_loader(settings.spacy_model) if settings.mask_require_ner else (None, "name model off")
         )
@@ -216,11 +242,12 @@ class Service:
                 settings, lease_s=db.job_lease_s, qualify_ms=self.poller_settings.qualify_ms, env=env
             ),
             model=self.model,
+            guard=self.limit_guard,
         )
         self.facts_backoff_s = facts_backoff_s or _backoff(env, "HUB_FACTS_RETRY_S", "30,120,480")
         # the weekly quality audit (design 7.8): its own model runner at its own effort
         self.audit_settings = load_audit_settings(env)
-        self._audit_runner = audit_runner or CodexRunner
+        self._audit_runner = audit_runner or (lambda s: CodexRunner(s, guard=self.limit_guard))
         self._pause_base_s = self.runner.settings.pause_base_s
         self._wait = wait
         self._facts_reported = False
@@ -246,6 +273,17 @@ class Service:
 
     def deps(self) -> Deps:
         return Deps.from_settings(self.settings, masker=self.maskers.get(), runner=self.model)
+
+    def model_held(self) -> bool:
+        """True while the weekly limit floor holds every model call (no reading is taken)."""
+        return self.limit_guard is not None and self.limit_guard.holding() is not None
+
+    def model_limit_snapshot(self) -> GuardSnapshot | None:
+        """The weekly limit floor as it stands, for /healthz; None when the floor is off."""
+        if self.limit_guard is None:
+            return None
+        window = WorkWindow(self.settings.work_start, self.settings.work_stop)
+        return self.limit_guard.snapshot(in_window=window.is_open(datetime.fromtimestamp(self._clock(), UTC)))
 
     def close_interrupted_runs(self) -> int:
         """Runs left 'running' by a process that died are closed as failed. Call once at start,
@@ -363,7 +401,7 @@ class Service:
                     "checked_at": now.isoformat(),
                 },
             )
-        if result.status != "ok":
+        if result.status not in ("ok", "held"):  # the floor logs its own changes (model_limit)
             log.warning("model health: %s (%s)", result.status, result.source)
 
     def read_monitor(self, ctx: LoopContext | None = None) -> MonitorReading:
@@ -421,6 +459,8 @@ class Service:
         self.monitor = reading
         if stored is None or stored[0] != self.facts_schedule():
             self.record_facts_schedule()
+        if self.limit_guard is not None:
+            self.limit_guard.flush()  # a stop whose save failed is saved again
         return reading
 
     def facts_schedule(self) -> dict[str, Any]:
@@ -523,9 +563,9 @@ class Service:
         audit_settings = replace(self.settings, effort=s.effort)
 
         def deps() -> Deps:
-            return Deps.from_settings(
-                audit_settings, masker=self.maskers.get(), runner=self._audit_runner(audit_settings)
-            )
+            runner = self._audit_runner(audit_settings)
+            _use_guard(runner, self.limit_guard)  # the same floor as every other model call
+            return Deps.from_settings(audit_settings, masker=self.maskers.get(), runner=runner)
 
         return run_weekly_audit(
             self.connect,
@@ -537,6 +577,7 @@ class Service:
             effort=s.effort,
             pause_s=self._pause_base_s,
             qualify_ms=self.poller_settings.qualify_ms,
+            model_held=self.model_held,
         )
 
     def prune(self) -> dict[str, int]:
@@ -616,6 +657,16 @@ class Service:
             return run
 
         return [("open_run", start), *((n, wrap(n, f)) for n, f in steps), ("close_run", finish)]
+
+
+def _use_guard(runner: Any, guard: LimitGuard | None) -> None:
+    use = getattr(runner, "use_guard", None)
+    if guard is not None and callable(use):
+        use(guard)
+
+
+def _no_reader() -> LimitReading:
+    raise LimitUnreadable("no_reader")  # a model without limit readings: fail closed
 
 
 class AccessCheckFailed(RuntimeError):

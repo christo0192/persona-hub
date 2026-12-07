@@ -19,7 +19,9 @@ from hub_worker.config import Settings, load_settings
 WORKER = Path(__file__).resolve().parents[1]
 EXAMPLE_DIR = WORKER / "private.example"
 FAKE_CODEX = Path(__file__).resolve().parent / "fakes" / "fake_codex.py"
-FAKE_ENV_PASS = "FAKE_CODEX_MODE,FAKE_CODEX_STATE,FAKE_CODEX_LOG,FAKE_CODEX_REPLY,FAKE_CODEX_PIDFILE"
+FAKE_ENV_PASS = (
+    "FAKE_CODEX_MODE,FAKE_CODEX_STATE,FAKE_CODEX_LOG,FAKE_CODEX_REPLY,FAKE_CODEX_PIDFILE,FAKE_CODEX_LIMITS"
+)
 
 
 @pytest.fixture(autouse=True)
