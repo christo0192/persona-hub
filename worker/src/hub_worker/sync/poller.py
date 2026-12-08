@@ -21,6 +21,27 @@ watermark only moves forward, so advancing it never drops a row (B2a). Evaluatin
 function of the row, the facts in the database and the time, so polling the same data twice
 changes nothing.
 
+The 5-minute poll records every row it detects (a new lead's first call must not wait for the
+night). The nightly sweep (`sweep=True`, HUB_SWEEP_DAYS of partitions) records only the rows that
+can matter, because the source lists calls of every country and most of them never will: a row is
+recorded only when its status is completed (or absent), its lead id is a lead in `worker.lead`
+whose id is an India lead id (every loaded lead's is; a lead without one could only close as
+`not_india_or_unknown`), and its call id has a row in `worker.call` or its source call time is
+within the last HUB_SWEEP_RECENT_DAYS days (the call may still load; a future source time does
+not count as recent). Every other row is counted by reason (`not_completed`, `lead_not_loaded`,
+`call_not_loaded`; `PollReport.skipped`) and not recorded. Nothing is lost by that, only delayed:
+the sweep reads the whole window every night, so a row skipped tonight is seen again tomorrow and
+recorded the night its lead or call row has arrived. The lead and call ids are looked up in
+batches of `_LOOKUP_BATCH` in one short read transaction before the existing record-and-evaluate
+transaction, so for 400,000 detected rows the filter costs about one query per 5,000 distinct
+lead ids plus one per 5,000 call ids still in question. The sweep moves no watermark.
+
+Final rows are deleted later by `worker.prune_seen` (the nightly prune_history step): useless
+closed rows a day after closing, every other final row once its source call time is older than
+`PollerSettings.seen_keep_days` (the sweep window plus 15 days), so the sweep never meets a pruned
+row again; and an analysis job is never deleted and its key is unique, so a call is never queued
+twice even if a row were recorded again.
+
 Two checks of design 7.3 are made later, by the job runner, because they need the text and the
 detect query never selects it: the 300-character minimum (a short text is skipped with
 `queue.skip(..., call_state='no_transcript')`) and the length-based choice between rows of one
@@ -55,6 +76,10 @@ _LEAD_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _STATUS_SLUG_RE = re.compile(r"[^a-z0-9]+")
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _BATCH = 1000
+# ids a sweep looks up in one statement (an array parameter against a primary key)
+_LOOKUP_BATCH = 5000
+# why the nightly sweep did not record a detected row
+SKIP_REASONS = ("not_completed", "lead_not_loaded", "call_not_loaded")
 
 
 @dataclass(frozen=True)
@@ -119,6 +144,8 @@ class PollReport:
     # that was not kept stays here until it closes; it never becomes a job.
     waiting_for_call: int = 0
     closed_call_not_loaded: int = 0
+    # the sweep only: detected rows not recorded, by reason (SKIP_REASONS); empty for a poll
+    skipped: Counter[str] = field(default_factory=Counter)
 
 
 def _completed(status: str | None) -> bool:
@@ -210,6 +237,17 @@ update worker.transcript_seen
        retries = retries + %s
  where call_id = %s and transcript_id = %s
 """
+
+# The sweep's lookups: which of the detected lead ids are loaded India leads, and which of the
+# detected call ids have a call row.
+_KNOWN_LEADS = """
+select l.lead_id
+  from worker.lead l
+ where l.lead_id = any(%s)
+   and exists (select 1 from worker.india_lead_id i where i.lead_id = l.lead_id)
+"""
+
+_KNOWN_CALLS = "select c.call_id from worker.call c where c.call_id = any(%s)"
 
 _CALL_NO_TRANSCRIPT = """
 update worker.call
@@ -345,6 +383,49 @@ def _clean(rows: Iterable[TranscriptRow]) -> tuple[list[TranscriptRow], int]:
     return sorted(kept.values(), key=lambda r: (r.call_id, r.transcript_id)), rejected
 
 
+def _existing(conn: psycopg.Connection, statement: str, ids: Sequence[str]) -> set[str]:
+    """The ids of `ids` that `statement` (one array parameter) returns, `_LOOKUP_BATCH` at a time."""
+    found: set[str] = set()
+    for i in range(0, len(ids), _LOOKUP_BATCH):
+        found.update(r[0] for r in conn.execute(statement, [list(ids[i : i + _LOOKUP_BATCH])]).fetchall())
+    return found
+
+
+def _worth_recording(
+    conn: psycopg.Connection,
+    rows: Sequence[TranscriptRow],
+    now: datetime,
+    settings: PollerSettings,
+    timeouts: Timeouts,
+) -> tuple[list[TranscriptRow], Counter[str]]:
+    """The sweep's filter (module text): the rows to record, and the others counted by reason.
+    Reads only, in one short transaction of batched lookups."""
+    skipped: Counter[str] = Counter()
+    completed: list[TranscriptRow] = []
+    for row in rows:
+        if not _completed(row.status):
+            skipped["not_completed"] += 1
+        elif row.hubspot_id is None or not _LEAD_ID_RE.fullmatch(row.hubspot_id):
+            skipped["lead_not_loaded"] += 1
+        else:
+            completed.append(row)
+    if not completed:
+        return [], skipped
+    recent_from = now - settings.sweep_recent
+
+    def recent(row: TranscriptRow) -> bool:
+        return row.source_call_at is not None and recent_from <= row.source_call_at <= now
+
+    with transaction(conn, timeouts):
+        leads = _existing(conn, _KNOWN_LEADS, sorted({r.hubspot_id for r in completed if r.hubspot_id}))
+        with_lead = [r for r in completed if r.hubspot_id in leads]
+        skipped["lead_not_loaded"] += len(completed) - len(with_lead)
+        calls = _existing(conn, _KNOWN_CALLS, sorted({r.call_id for r in with_lead if not recent(r)}))
+    kept = [r for r in with_lead if r.call_id in calls or recent(r)]
+    skipped["call_not_loaded"] += len(with_lead) - len(kept)
+    return kept, +skipped
+
+
 def _record(conn: psycopg.Connection, rows: Sequence[TranscriptRow], now: datetime) -> int:
     new = 0
     for i in range(0, len(rows), _BATCH):
@@ -376,7 +457,8 @@ def poll(
     timeouts: Timeouts = DEFAULT_TIMEOUTS,
 ) -> PollReport:
     """One poll (every 5 minutes), or with `sweep=True` the nightly wide sweep (60 days of
-    partitions, no watermark filter, watermark left as it is)."""
+    partitions, no watermark filter, watermark left as it is, only the rows that can matter
+    recorded: module text)."""
     settings = settings or PollerSettings()
     with transaction(conn, timeouts):
         db_now = conn.execute("select now()").fetchone()[0]  # type: ignore[index]
@@ -392,6 +474,9 @@ def poll(
         log.warning(
             "transcript poll: %d rows without a usable call or transcript id were not recorded", rejected
         )
+    if sweep:
+        # the 5-minute poll records everything it detects; only the sweep filters (module text)
+        rows, report.skipped = _worth_recording(conn, rows, now, settings, timeouts)
 
     with transaction(conn, timeouts):
         report.new_rows = _record(conn, rows, now)
@@ -401,7 +486,19 @@ def poll(
             if stamps:
                 bookkeeping.put_state(conn, LANE, SOURCE, watermark=max(stamps), detail={})
                 report.watermark = max([*stamps, *([state.watermark] if state.watermark else [])])
-    if report.new_rows or report.jobs_created:
+    if sweep:
+        log.info(
+            "transcript sweep: %d detected, %d new, %d skipped (not completed %d, lead not loaded %d,"
+            " call not loaded %d), %d jobs created, %d still open (%d waiting for a call)",
+            report.detected,
+            report.new_rows,
+            sum(report.skipped.values()),
+            *(report.skipped.get(reason, 0) for reason in SKIP_REASONS),
+            report.jobs_created,
+            report.still_open,
+            report.waiting_for_call,
+        )
+    elif report.new_rows or report.jobs_created:
         log.info(
             "transcript poll: %d detected, %d new, %d jobs created, %d still open (%d waiting for a call)",
             report.detected,

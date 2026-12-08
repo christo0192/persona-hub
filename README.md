@@ -136,8 +136,9 @@ once if no browser is installed).
 One long-running Python process (`python -m hub_worker`) that keeps Postgres up to date and
 reads each sales call once with one model, through the model's command line (`codex exec`).
 It logs in as `hub_worker`, a plain login role that reaches the data only through the views in
-schema `worker` and may execute five narrow functions in that schema:
+schema `worker` and may execute six narrow functions in that schema:
 `worker.prune_retention(integer)` (the access-log days, 14 to 365, default 90),
+`worker.prune_seen(integer)` (the days final seen-transcript rows are kept, 30 to 500),
 `worker.access_check()`, `worker.lead_open_burst(integer)`, `worker.export_rows(text)` and
 `worker.export_access_log(bigint, integer)` (none of them executable by any web role). It also
 reads the database's size with the catalog function `pg_database_size` (no function of its own).
@@ -200,13 +201,13 @@ lists the failed steps and each step's counts:
 
 | Step | What |
 |---|---|
-| `late_transcript_sweep` | sweeps 60 days of transcripts for late rows |
+| `late_transcript_sweep` | sweeps `HUB_SWEEP_DAYS` (60) days of transcripts for late rows, and records only the rows that can matter: status completed (or none), the lead loaded in `lead` (with an India lead id), and the call's row in `call` or a source call time in the last `HUB_SWEEP_RECENT_DAYS` (3) days (the call may still load). Every other row is counted by reason (`skipped`: `not_completed`, `lead_not_loaded`, `call_not_loaded`) and not recorded; the source lists calls of every country, and recording all of them would fill the database. Nothing is lost, only delayed: the sweep reads the whole window every night, so a skipped row is recorded the night its lead or call row has arrived. The 5-minute poll still records every row it detects |
 | `reconciliation` | re-checks rows waiting for their lead or its qualification; counts rows waiting for a call row (`waiting_for_call`; a transcript of a dial that was not stored waits there and closes as `call_not_loaded` after 48 hours, never becoming a job) |
 | `approach_stat` | "what moved leads forward" (design 7.10) for today: per persona, objection and approach, leads and enrolled with the rate and its 95% Wilson interval; the unit is a lead and objection at the first raise before the sale, the outcome a sale within 60 days (only raises whose 60 days have passed count); `gate_passed` on the winner only, when it has 30 leads or more, 10 enrolled or more, a 95% interval of its difference from the rest of the cell (Newcombe) that excludes zero, and holds in both halves of a stable split of the leads. While no exchange carries an approach code (the approach list is not approved yet) it writes nothing and says so once in the log |
 | `persona_stat` | each persona's row for today: `leads`, `enrolled` (enrolled and not a prior customer), `provisional`, and the method split of design 7.11 (`by_method`, `new_method_leads`); removed and erased leads are not counted. A rerun the same day replaces that day's nightly rows; earlier days, and a same-day row written by the importer, are never changed |
 | `access_check` | the nightly production access check (design 10.2): for every user who has signed in, the lead count the access rules give (written out again from the design) against what the API's own identity check and scope predicate give, through `worker.access_check()`, which logs nothing and returns only counts and opaque user keys of differences. The result goes to `sync_state` (`housekeeping` / `access_check`); a difference fails the step and `/healthz` warns `access_check_failed` until a later night passes |
 | `quality_audit` | the weekly quality audit (design 7.8), **off by default** because it spends model capacity (`HUB_QUALITY_AUDIT=true` switches it on): see "The quality gate and the weekly audit" below. Off, it says `{"skipped": "off"}` |
-| `prune_history` | deletes rate counters older than 2 days, access-log rows older than `HUB_ACCESS_LOG_KEEP_DAYS` (90 by default; `worker.prune_retention` refuses anything outside 14 to 365, so a typo cannot wipe the log), replaced lead cards older than 30 days and quality audit rows older than 90 days. With the nightly export off (it has never run), access-log rows older than the setting are gone for good |
+| `prune_history` | deletes rate counters older than 2 days, access-log rows older than `HUB_ACCESS_LOG_KEEP_DAYS` (90 by default; `worker.prune_retention` refuses anything outside 14 to 365, so a typo cannot wipe the log), replaced lead cards older than 30 days and quality audit rows older than 90 days. With the nightly export off (it has never run), access-log rows older than the setting are gone for good. Then `worker.prune_seen` trims the seen-transcript record (`transcript_seen`): closed rows that can never matter again (`not_india_or_unknown`, `lead_not_loaded`, `call_not_loaded`, `transcript_status_*`) a day after closing, and every other final row (`closed`, `not_eligible`, `job_created`) once its source call time is older than `HUB_SWEEP_DAYS` + 15 days (never under 30), so the sweep cannot meet it again. It never deletes an open row, a row closed in the last day, or a row whose analysis job can still run or finished in the last 61 days; analysis jobs themselves are never deleted, so a call is never queued twice. Counts: `seen_useless`, `seen_old`, `seen_keep_days` |
 | `export_app_tables` | **built, never run** (it needs write access to a BigQuery results dataset that no account of this project has yet): replaces six app-owned tables of design 5.4 in the results dataset and keeps a date-stamped copy (`<table>_YYYYMMDD`) of each for `HUB_EXPORT_KEEP_DAYS` days; the access log is append-only instead (BigQuery keeps it longer than the database's `HUB_ACCESS_LOG_KEEP_DAYS`, 90 by default): each night only the rows with an id above the last id sent (kept in `sync_state`, `housekeeping` / `export_access_log`), in batches in id order, appended and never truncated, copied or pruned. Delivery of the log is at least once: a crash between a load and the write of the last id sends that batch again, with the same ids, so duplicates can be removed by id. It writes only to the destinations named in the `exports` object of `sources.json` (all seven tables, none ending in `_` and eight digits; without it the step says "not configured" and does nothing). Its own module (`app_export.py`), separate from the read-only query guard, sends no query text, only load, copy, list and delete jobs |
 
 The exported rows carry personal data: emails (leadership allowlist, and `approved_by` or
@@ -660,7 +661,8 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_FETCH_AHEAD_MAX_CHARS` | 20000000 | characters of fetched-ahead text kept in memory at most (1,000,000 to 200,000,000) |
 | `HUB_FETCH_AHEAD_TTL_S` | 10800 | a fetched-ahead text not used within this many seconds is dropped (60 to 86400) |
 | `HUB_FACTS_RETRY_S` | `30,120,480` | facts sync retries after transient errors |
-| `HUB_POLL_WINDOW_H` / `HUB_SWEEP_DAYS` | 48 / 60 | transcript partitions read by a poll and by the nightly sweep |
+| `HUB_POLL_WINDOW_H` / `HUB_SWEEP_DAYS` | 48 / 60 | transcript partitions read by a poll and by the nightly sweep; final seen rows are kept `HUB_SWEEP_DAYS` + 15 days (at least 30) |
+| `HUB_SWEEP_RECENT_DAYS` | 3 | the nightly sweep records a row whose call has no row in `call` yet only when its source call time is within this many days (0 to 60; 0: only rows whose call row exists). The 5-minute poll records every row |
 | `HUB_POLL_OVERLAP_MIN` | 30 | watermark overlap of a poll |
 | `HUB_PENDING_CLOSE_H` / `HUB_WAITING_CLOSE_D` | 48 / 60 | when unknown-lead and unqualified rows are closed |
 | `HUB_QUALIFY_MS` | 300000 | a lead qualifies at its first call longer than this |
@@ -748,7 +750,7 @@ measured on invented data, and an invented example volume:
 | Analysed leads (`lead_insight` about 6,500, plus items about 350 and exchanges about 570 each, and the per-call analyses) | 6,500 and more | 650 MB and more | the leads analysed that month |
 | Access log (`access_log`) | 210 | 21 MB | every read, until `HUB_ACCESS_LOG_KEEP_DAYS` holds it flat |
 | Activity events (`activity_event`) | 220 | 22 MB | status and owner changes, and any CRM activity source |
-| Rate counters, run log, transcript bookkeeping, statistics | small | small | `transcript_seen` keeps one row per transcript ever detected |
+| Rate counters, run log, transcript bookkeeping (`transcript_seen`, about 490 a row), statistics | small | small | `transcript_seen` holds the rows of the last `HUB_SWEEP_DAYS` + 15 days plus open rows; the nightly `worker.prune_seen` deletes the rest |
 
 Analysed leads take far more space a lead than anything else, and the access log is the one
 table that grows with use rather than with data. The worker measures the size after every facts
@@ -756,7 +758,9 @@ run and warns at 70% and 85% of `HUB_DB_SIZE_LIMIT_MB` (`db_size_high`, `db_size
 `/healthz`, alert lines from the cron, the "Database size" card on the Ops page). The levers, in
 order: keep the access log for fewer days (`HUB_ACCESS_LOG_KEEP_DAYS`), narrow the working set
 (`HUB_FACTS_WORKING_MONTHS`, slows growth only), remove unanswered dials if
-`HUB_FACTS_CALLS_KEEP=all` was ever used, move to a paid plan. Commands, and why a delete only
+`HUB_FACTS_CALLS_KEEP=all` was ever used, move to a paid plan. The seen-transcript record needs no
+lever: the nightly sweep records only rows that can matter and `worker.prune_seen` deletes the
+rest every night (if it grows anyway: `docs/runbooks/alerts.md`, "Database size"). Commands, and why a delete only
 shrinks the measured size after `vacuum full`: `docs/runbooks/alerts.md`, "Database size".
 
 ## Database design in brief

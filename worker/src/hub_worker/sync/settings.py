@@ -23,6 +23,15 @@ class PollerSettings:
     waiting_close_after: timedelta = timedelta(days=60)
     # design 7.4: a lead qualifies at its first call over 5 minutes
     qualify_ms: int = 300_000
+    # the nightly sweep records a row whose call has no row in worker.call yet only when its source
+    # call time is this recent (the call may still load); older ones wait for a later night
+    sweep_recent: timedelta = timedelta(days=3)
+
+    @property
+    def seen_keep_days(self) -> int:
+        """Days a final seen row is kept (worker.prune_seen): the sweep window plus 15, never
+        under 30, so a pruned row is always outside the window the sweep reads."""
+        return max(30, self.sweep_window.days + 15)
 
 
 @dataclass(frozen=True)
@@ -50,6 +59,7 @@ def load_poller_settings(env: Mapping[str, str] | None = None) -> PollerSettings
         pending_close_after=timedelta(hours=_int(env, "HUB_PENDING_CLOSE_H", 48, 1, 24 * 30)),
         waiting_close_after=timedelta(days=_int(env, "HUB_WAITING_CLOSE_D", 60, 1, 400)),
         qualify_ms=_int(env, "HUB_QUALIFY_MS", 300_000, 1, 3_600_000),
+        sweep_recent=timedelta(days=_int(env, "HUB_SWEEP_RECENT_DAYS", 3, 0, 60)),
     )
 
 
