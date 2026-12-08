@@ -20,7 +20,12 @@ The generated database also:
     because every date in the data is relative to that day;
   * raises every rate limit to 1,000,000 an hour, so repeated timing runs are not refused
     (the cost of the rate check does not depend on the limit);
-  * keeps its parameters in table loadtest.meta for the timing harness (loadbench.py).
+  * keeps its parameters in table loadtest.meta for the timing harness (loadbench.py);
+  * gives the leads packed dials without a call row (private.lead_dial, migration 20261212001900):
+    dials a lead drawn from a piecewise quantile curve through --dials-p50, --dials-p90,
+    --dials-p99 and --dials-max (invented round defaults; pass a measured shape on the command
+    line), over the last --dial-days days, and marks them loaded, so loadsize.py prints the
+    table's real size and loadbench.py times open_lead and lead_activity with them.
 """
 
 from __future__ import annotations
@@ -58,7 +63,8 @@ STATUSES: dict[str, list[tuple[str, str]]] = {
     "other": [("Fresh", "new"), ("Fresh - no answer", "new"), ("Fresh - call later", "new"),
               ("Parked - stale", "archived"), ("Parked - invalid", "archived"), ("Screening", "followup")],
 }
-EVENT_KINDS = ("call_logged", "task", "email", "status_change", "owner_change", "attempts_day")
+# attempts_day is not stored: the Activity tab computes one entry per day from the dials
+EVENT_KINDS = ("call_logged", "task", "email", "status_change", "owner_change")
 
 
 @dataclass
@@ -116,6 +122,12 @@ class Params:
     rate_counter_days: int = 3
     vocabulary: int = 2000
     sentences: int = 5000
+    # dials without a call row, per lead: the quantiles of the count and the days they span
+    dials_p50: int = 8
+    dials_p90: int = 25
+    dials_p99: int = 50
+    dials_max: int = 200
+    dial_days: int = 180
 
     @property
     def n_leads(self) -> int:
@@ -156,6 +168,10 @@ class Params:
             raise ValueError("--persona-share plus --provisional-share must be at most 1")
         if self.matched_owners < 1:
             raise ValueError("--matched-owners must be at least 1")
+        if not 0 <= self.dials_p50 <= self.dials_p90 <= self.dials_p99 <= self.dials_max <= 1000:
+            raise ValueError("--dials-p50 <= --dials-p90 <= --dials-p99 <= --dials-max <= 1000")
+        if not 1 <= self.dial_days <= 730:
+            raise ValueError("--dial-days must be 1 to 730")
         if self.calls_per_lead < 0 or self.events_per_lead < 0 or self.india_ratio < 1:
             raise ValueError("calls and events per lead must not be negative; --india-ratio at least 1")
         self.shares()
@@ -303,6 +319,11 @@ def _values(p: Params) -> dict:
         "vocab_thr": zipf_thresholds(p.vocabulary, 1.0),
         "sentences": p.sentences,
         "domain": DOMAIN,
+        "d50": p.dials_p50,
+        "d90": p.dials_p90,
+        "d99": p.dials_p99,
+        "dmax": p.dials_max,
+        "dial_days": p.dial_days,
     }
 
 
@@ -731,8 +752,8 @@ cross join lateral (
   select case when loadtest.r(l.n * 1000 + e.e, %(seed)s * 1000 + 92) < 0.7 then 'salesforce'
               when loadtest.r(l.n * 1000 + e.e, %(seed)s * 1000 + 92) < 0.9 then 'transcript'
               else 'persona_hub' end as source,
-         (array['call_logged', 'task', 'email', 'status_change', 'owner_change', 'attempts_day'])
-           [loadtest.pick(l.n * 1000 + e.e, %(seed)s * 1000 + 93, 6)] as kind) as x
+         (array['call_logged', 'task', 'email', 'status_change', 'owner_change'])
+           [loadtest.pick(l.n * 1000 + e.e, %(seed)s * 1000 + 93, 5)] as kind) as x
 """),
         ("insight history and lead ids", """
 insert into private.lead_insight_history (lead_id, analysed_at, card, placement, superseded_at)
@@ -849,6 +870,35 @@ cross join (values (1, 'list'), (2, 'open'), (3, 'home'), (4, 'search'), (5, 'op
 where %(rate_days)s > 0
   and loadtest.r(u.k * 10000000 + dd.k * 100000 + m.m * 10 + a.k, %(seed)s * 1000 + 120) < 0.15;
 """),
+        ("dials", """
+insert into private.lead_dial (lead_id, first_at, last_at, dialled_at, duration_ms, pa_person_ids)
+select x.lead_id, min(x.at), max(x.at),
+       array_agg(x.at order by x.at, x.ms, x.pa), array_agg(x.ms order by x.at, x.ms, x.pa),
+       array_agg(x.pa order by x.at, x.ms, x.pa)
+from (
+  select l.lead_id,
+         %(anchor)s::timestamptz
+           - %(dial_days)s * loadtest.r(l.n * 1000 + k.k, %(seed)s * 1000 + 131) * interval '1 day' as at,
+         case when loadtest.r(l.n * 1000 + k.k, %(seed)s * 1000 + 132) < 0.7 then 0
+              else 1000 * (1 + floor(loadtest.r(l.n * 1000 + k.k, %(seed)s * 1000 + 133) * 59))::int end as ms,
+         case when loadtest.r(l.n * 1000 + k.k, %(seed)s * 1000 + 134) < 0.8 then o.person_id::int end as pa
+  from loadtest.glead l
+  left join loadtest.owner o on o.rank = l.owner_rank
+  cross join lateral (select loadtest.r(l.n, %(seed)s * 1000 + 130) as u) as q
+  cross join lateral generate_series(1, least(%(dmax)s, case
+      when q.u < 0.5 then floor(q.u / 0.5 * %(d50)s)
+      when q.u < 0.9 then %(d50)s + floor((q.u - 0.5) / 0.4 * (%(d90)s - %(d50)s))
+      when q.u < 0.99 then %(d90)s + floor((q.u - 0.9) / 0.09 * (%(d99)s - %(d90)s))
+      else %(d99)s + floor((q.u - 0.99) / 0.01 * (%(dmax)s - %(d99)s)) end)::int) as k (k)
+) as x
+group by x.lead_id;
+
+insert into private.sync_state (lane, source, detail)
+values ('facts', 'dials', jsonb_build_object(
+  'loaded', true, 'keep_days', %(dial_days)s,
+  'kept_from', ((%(today)s::date - %(dial_days)s)::timestamp at time zone 'Asia/Kolkata')))
+on conflict (lane, source) do update set detail = excluded.detail;
+"""),
         ("clean up", """
 drop table loadtest.glead, loadtest.gcall, loadtest.gagg, loadtest.ganal, loadtest.owner, loadtest.unowner;
 """),
@@ -865,7 +915,11 @@ def fill(conn: psycopg.Connection, p: Params, log=print) -> dict[str, int]:
     # Client-side binding: a step holds several statements, and every value is a number, a date
     # or a list of numbers or fixed words, quoted by psycopg.
     with psycopg.ClientCursor(conn) as cur:
+        # a database migrated only up to an earlier migration (the read tests) has no dials table
+        has_dials = cur.execute("select to_regclass('private.lead_dial') is not null").fetchone()[0]
         for label, statement in steps:
+            if label == "dials" and not has_dials:
+                continue
             started = time.monotonic()
             if label == "sentences":
                 with cur.copy("copy loadtest.vocab (idx, word) from stdin") as copy:
@@ -891,13 +945,15 @@ def fill(conn: psycopg.Connection, p: Params, log=print) -> dict[str, int]:
 COUNTED = ("private.person", "private.app_user", "private.lead", "private.lead_persona", "private.lead_insight",
            "private.lead_insight_history", "private.lead_item", "private.objection_exchange", "private.promise",
            "private.promise_mark", "private.call", "private.call_analysis", "private.analysis_job",
-           "private.activity_event", "private.india_lead_id", "private.access_log", "private.rate_counter",
-           "app.persona_stat", "app.approach_stat")
+           "private.activity_event", "private.lead_dial", "private.india_lead_id", "private.access_log",
+           "private.rate_counter", "app.persona_stat", "app.approach_stat")
 
 
 def counts(conn: psycopg.Connection) -> dict[str, int]:
     out = {}
     for table in COUNTED:
+        if conn.execute("select to_regclass(%s) is null", [table]).fetchone()[0]:
+            continue  # a table of a later migration
         schema, name = table.split(".")
         out[table] = conn.execute(sql.SQL("select count(*) from {}.{}").format(
             sql.Identifier(schema), sql.Identifier(name))).fetchone()[0]

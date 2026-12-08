@@ -59,6 +59,16 @@ def test_repository_migrations_are_well_formed_and_each_has_a_down_file():
         assert (migrate.DEFAULT_DIR / "migrations_down" / f.path.name).is_file(), f.path.name
 
 
+def test_lead_dials_applies_on_a_database_that_already_has_prune_seen():
+    """Production has 20261211001800_prune_seen applied when the lead dials ship; a pending file
+    numbered before it would be refused, so the dials migration must sort after it."""
+    files = migrate.read_migrations(migrate.DEFAULT_DIR / "migrations")
+    production = {f.version for f in files if f.version <= "20261211001800"}
+    assert "20261211001800" in production
+    todo = migrate.pending(files, production)  # refused if any pending file sorted before it
+    assert todo[0].path.name == "20261212001900_lead_dials.sql"
+
+
 def _conn(conninfo: str):
     return deploylib.connect(deploylib.parse_db_url(as_url(conninfo)), [], autocommit=True)
 

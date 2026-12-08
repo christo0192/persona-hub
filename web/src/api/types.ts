@@ -445,6 +445,30 @@ export interface LeadCall {
   state_changed_at: IsoTime | null;
 }
 
+/** One row of the lead's merged call list (api.open_lead `dials.rows`): a stored call, or a dial
+ * that has no call row (`attempt`: it did not connect and lasted under a minute). */
+export interface LeadDial {
+  kind: "call" | "attempt";
+  call_id: string | null;
+  call_no: number | null;
+  started_at: IsoTime;
+  duration_ms: number | null;
+  connected: boolean;
+  pa_person_id: number | null;
+  pa_name: string | null;
+  analysis_state: AnalysisState | null;
+}
+
+/** Every dialled call of the lead (migration 20261212001900): `complete` false while the dials are
+ * not loaded (or switched off): `rows` then hold the stored calls only. `listed` counts every row
+ * that exists; at most 400 are sent, newest first. */
+export interface LeadDials {
+  complete: boolean;
+  kept_from: IsoDate | null;
+  listed: number;
+  rows: LeadDial[];
+}
+
 export interface ActivityRow {
   source: "transcript" | "salesforce" | "persona_hub";
   source_id: string;
@@ -517,6 +541,8 @@ export interface OpenLead {
   /** Why the lead has not enrolled: null for an enrolled lead; absent from a server older than
    * migration 20261207001300. */
   not_enrolled?: NotEnrolled | null;
+  /** Absent from a server older than migration 20261212001900. */
+  dials?: LeadDials;
   exchanges: ObjectionExchange[];
   promises: LeadPromise[];
   calls: LeadCall[];

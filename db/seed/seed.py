@@ -10,6 +10,11 @@ SYN-, and every quote is an invented sentence that says it is synthetic.
 Run it with a role that owns or is a member of hub_api (the migration role). It refuses
 to run when the database holds any lead that is not synthetic. Re-running replaces the
 previous synthetic rows.
+
+Besides the stored calls, many leads get synthetic dials that have no call row (private.lead_dial,
+the dials that did not connect), drawn from a generator of their own so the rest of the data does
+not change, and the dials are marked loaded (sync_state facts / dials), so the lead page lists
+every dial and the Activity tab has one entry per day dialled.
 """
 
 from __future__ import annotations
@@ -188,6 +193,10 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
     manager_of = {p["email"]: p["manager_email"] for p in people}
 
     leads, personas, insights, items, calls, analyses, events, promises, exchanges = ([] for _ in range(9))
+    # dials without a call row: their own generator, so every other synthetic row stays as it was
+    drnd = random.Random(f"dials-{n_leads}")
+    dials: list[tuple] = []
+    advisor_ids = [ids[p["email"]] for p in advisors]
     stories = {"fresh": 0, "stale": 0}
     buckets = list(BUCKET_WEIGHTS)
     weights = list(BUCKET_WEIGHTS.values())
@@ -222,10 +231,25 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
         )
         connected_flags = [rnd.random() < 0.6 for _ in call_times]
         connected_times = [t for t, c in zip(call_times, connected_flags, strict=True) if c]
+        n_dials = 0
+        if drnd.random() < 0.85:
+            n_dials = drnd.randint(18, 45) if drnd.random() < 0.15 else drnd.randint(0, 12)
+        if n_dials:
+            span = max(1, (today - entry).days)
+            packed = sorted(
+                (datetime.combine(entry + timedelta(days=drnd.randint(0, span - 1)), datetime.min.time(), IST)
+                 + timedelta(hours=drnd.randint(9, 20), minutes=drnd.randint(0, 59), seconds=drnd.randint(0, 59)),
+                 0 if drnd.random() < 0.6 else drnd.randint(1, 50) * 1000,
+                 None if drnd.random() < 0.1 else (owner_id if owner_id and drnd.random() < 0.8
+                                                   else drnd.choice(advisor_ids)))
+                for _ in range(n_dials))
+            packed.sort(key=lambda d: (d[0], d[1], -1 if d[2] is None else d[2]))
+            dials.append((lead_id, packed[0][0], packed[-1][0], [d[0] for d in packed], [d[1] for d in packed],
+                          [d[2] for d in packed]))
         leads.append((
             lead_id, f"00Q{n:015d}", owner_raw, owner_id, manager_id, pod, status, bucket, stage, entry,
             entry + timedelta(days=rnd.randint(5, 40)) if enrolled else None, enrolled, rnd.random() < 0.03,
-            n_calls, len(connected_times), call_times[0] if call_times else None,
+            n_calls + n_dials, len(connected_times), call_times[0] if call_times else None,
             call_times[-1] if call_times else None, connected_times[-1] if connected_times else None,
             today + timedelta(days=rnd.randint(-3, 5)) if bucket == "fu" and rnd.random() < 0.3 else None,
             today + timedelta(days=rnd.randint(1, 30)) if stage == "later" else None,
@@ -323,6 +347,13 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
         copy_rows(cur, "private.call", (
             "call_id", "lead_id", "pa_person_id", "started_at", "duration_ms", "connected", "connected_3min",
             "analysis_state", "call_no"), calls)
+        # a database migrated only up to an earlier migration (the read tests) has no dials table
+        has_dials = cur.execute("select to_regclass('private.lead_dial') is not null").fetchone()[0]
+        if not has_dials:
+            dials = []
+        cur.executemany(
+            """insert into private.lead_dial (lead_id, first_at, last_at, dialled_at, duration_ms, pa_person_ids)
+               values (%s, %s, %s, %s::timestamptz[], %s::integer[], %s::integer[])""", dials)
         cur.executemany(
             """insert into private.call_analysis (call_id, version, lead_id, card, timings, checks)
                values (%s, %s, %s, %s, %s, %s)""", analyses)
@@ -342,8 +373,16 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
            values ('facts', now() - interval '20 minutes', now() - interval '15 minutes', 'ok', %s, 'synthetic')""",
         [Jsonb({"leads": len(leads)})],
     )
+    if has_dials:
+        kept_from = datetime.combine(today - timedelta(days=183), datetime.min.time(), IST)
+        conn.execute(
+            """insert into private.sync_state (lane, source, detail) values ('facts', 'dials', %s)
+               on conflict (lane, source) do update set detail = excluded.detail, updated_at = now()""",
+            [Jsonb({"loaded": True, "kept_from": kept_from.isoformat(), "keep_days": 183, "synthetic": "true"})],
+        )
     reference = seed_reference(conn, rnd, today, leads, personas, exchanges, calls)
-    return {"people": len(people), "leads": len(leads), "calls": len(calls), "items": len(items),
+    return {"people": len(people), "leads": len(leads), "calls": len(calls), "dials": sum(len(d[3]) for d in dials),
+            "items": len(items),
             "promises": len(promises), "events": len(events), "insights": len(insights),
             "stories": stories["fresh"], "stale_stories": stories["stale"], **reference}
 

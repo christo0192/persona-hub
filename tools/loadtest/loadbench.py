@@ -15,7 +15,8 @@ leadership and admin. The call mix per screen follows web/src/api and web/src/pa
   Search      search_leads (a common word, a rare word, a lead id, part of a lead id)
   Calls       recent_calls (first page and the next)
   Personas    personas, persona_page, list_leads (one persona, 25 rows)
-  Lead page   open_lead (few calls and many calls), lead_activity (second page), call_card
+  Lead page   open_lead (few calls, many calls, most dials), lead_activity (second page; first
+              page of the lead with most dials), call_card
   Admin       admin_ops_status, admin_access_log, admin_unmatched_owners (admin only)
 
 Warm runs repeat the whole mix --reps times, round robin, so no call type has the cache to
@@ -182,6 +183,12 @@ def cases_for(su: psycopg.Connection, actor: Actor, meta: dict) -> list[Case]:
     many = su.execute(
         f"select l.lead_id from private.lead l where {where} order by l.n_attempts desc, l.lead_id limit 1",
         params).fetchone()
+    # 20261212001900: the lead with the most packed dials (open_lead sends at most 400 merged rows)
+    dialled = None
+    if su.execute("select to_regclass('private.lead_dial') is not null").fetchone()[0]:
+        dialled = su.execute(
+            f"""select l.lead_id from private.lead l join private.lead_dial d on d.lead_id = l.lead_id
+                where {where} order by cardinality(d.dialled_at) desc, l.lead_id limit 1""", params).fetchone()
     card = su.execute(
         f"""select c.call_id from private.call c join private.lead l on l.lead_id = c.lead_id
             where {where} and c.analysis_state = 'ready' order by l.n_attempts desc, c.call_id limit 1""",
@@ -222,6 +229,9 @@ def cases_for(su: psycopg.Connection, actor: Actor, meta: dict) -> list[Case]:
                 Case("open_lead many calls", "lead page", "open_lead", {"p_lead_id": many[0]})]
     if few:
         out.append(Case("open_lead few calls", "lead page", "open_lead", {"p_lead_id": few[0]}))
+    if dialled:
+        out += [Case("open_lead most dials", "lead page", "open_lead", {"p_lead_id": dialled[0]}),
+                Case("lead_activity most dials", "lead page", "lead_activity", {"p_lead_id": dialled[0]})]
     if card:
         out.append(Case("call_card", "lead page", "call_card", {"p_call_id": card[0]}))
     if actor.app_role in ("leadership", "admin"):

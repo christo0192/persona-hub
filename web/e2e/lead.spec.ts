@@ -6,7 +6,7 @@
  */
 import { expect, test, type Page } from "@playwright/test";
 import { sql } from "./db";
-import { signIn } from "./helpers";
+import { clippedText, signIn } from "./helpers";
 import { USERS, fmt, rpcAs } from "./stack";
 
 interface Row {
@@ -23,6 +23,12 @@ interface Activity {
   source: string;
   source_id: string;
   occurred_at: string;
+  kind?: string;
+}
+interface Dials {
+  complete: boolean;
+  listed: number;
+  rows: { kind: "call" | "attempt" }[];
 }
 interface Lead {
   lead: { lead_id: string; lead_status: string | null; calls: number; owner_person_id: number | null; manager_person_id: number | null };
@@ -34,6 +40,7 @@ interface Lead {
   exchanges: unknown[];
   promises: Promise_[];
   activity: { rows: Activity[]; next_cursor: string | null };
+  dials?: Dials;
 }
 interface Me {
   person_id: number | null;
@@ -213,5 +220,95 @@ test.describe("lead page", () => {
     const ids = await page.getByTestId("activity-row").evaluateAll((els) => els.map((e) => e.getAttribute("data-id")));
     expect(ids).toEqual(all.map((r) => r.source_id));
     await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
+  });
+});
+
+// Every dialled call (migration 20261212001900). The seed writes synthetic dials and marks them
+// loaded, so the Overview lists every dial and the Activity tab has one entry per day dialled.
+async function dialledLead(email: string, minRows = 21): Promise<{ id: string; d: Lead }> {
+  for (const r of await list(email, {}, 50)) {
+    const d = await rpcAs<Lead>(email, "open_lead", { p_lead_id: r.lead_id });
+    if (d.dials?.complete && d.dials.rows.length >= minRows && d.dials.rows.some((x) => x.kind === "call")) return { id: r.lead_id, d };
+  }
+  throw new Error("the seed gives this user no lead with enough dials");
+}
+
+test.describe("every dialled call", () => {
+  for (const width of [1280, 375]) {
+    test(`the calls table and the day entries at ${width} px, in both looks, nothing cut`, async ({ page }) => {
+      const { id, d } = await dialledLead(USERS.pa);
+      await page.setViewportSize({ width, height: 900 });
+      await signIn(page, USERS.pa);
+      await expect(page.getByTestId("home-pa")).toBeVisible();
+      await page.goto(`/leads/${id}`);
+      const section = page.getByTestId("lead-calls");
+      await expect(section.getByRole("heading", { name: "Calls dialled" })).toBeVisible();
+      await expect(section.getByTestId("dial-row")).toHaveCount(Math.min(20, d.dials!.rows.length));
+      await expect(section.getByTestId("calls-note")).toContainText("Times are IST.");
+      for (const look of ["Dark", "Bold"]) {
+        await page.getByRole("radio", { name: look }).click();
+        await section.getByTestId("dials-more").click();
+        await expect(section.getByTestId("dial-row")).toHaveCount(d.dials!.rows.length);
+        expect(await clippedText(page)).toEqual([]);
+        await section.getByTestId("dials-more").click();
+      }
+      if (width < 640) {
+        // a dial that did not connect hides its empty Analysis line at phone width
+        const attempt = section.locator('tr[data-kind="attempt"]').first();
+        await expect(attempt.locator('td[data-l="Analysis"]')).toBeHidden();
+      }
+      await page.getByRole("tab", { name: "Activity" }).click();
+      const days = d.activity.rows.filter((r) => r.kind === "attempts_day").length;
+      expect(days).toBeGreaterThan(0);
+      await expect(page.locator('[data-testid="activity-row"][data-kind="day"]')).toHaveCount(days);
+      await expect(page.locator('[data-testid="activity-row"][data-kind="day"]').first()).toContainText("dialled");
+      for (const look of ["Dark", "Bold"]) {
+        await page.getByRole("radio", { name: look }).click();
+        expect(await clippedText(page)).toEqual([]);
+      }
+    });
+  }
+
+  test("keyboard: Tab reaches Show all, Enter expands, focus stays", async ({ page }) => {
+    const { id, d } = await dialledLead(USERS.pa);
+    await signIn(page, USERS.pa);
+    await expect(page.getByTestId("home-pa")).toBeVisible();
+    await page.goto(`/leads/${id}`);
+    const more = page.getByTestId("dials-more");
+    await expect(more).toBeVisible();
+    for (let i = 0; i < 200; i++) {
+      if (await more.evaluate((el) => el === document.activeElement)) break;
+      await page.keyboard.press("Tab");
+    }
+    await expect(more).toBeFocused();
+    await expect(more).toHaveAttribute("aria-expanded", "false");
+    await page.keyboard.press("Enter");
+    await expect(more).toHaveAttribute("aria-expanded", "true");
+    await expect(more).toBeFocused();
+    await expect(page.getByTestId("dial-row")).toHaveCount(d.dials!.rows.length);
+  });
+
+  test("activity: Load more across day entries", async ({ page }) => {
+    const { id, d } = await dialledLead(USERS.pa, 1);
+    const all = d.activity.rows;
+    const at = all.findIndex((r) => r.kind === "attempts_day");
+    test.skip(all.length < 3 || at < 0, "no lead with day entries and a few other entries");
+    const cut = all[Math.max(1, at)]!;
+    const keep = all.indexOf(cut) + 1;
+    const cursor = Buffer.from(JSON.stringify({ kind: "activity", lead: id, t: cut.occurred_at, s: cut.source, i: cut.source_id })).toString("base64");
+    await page.route("**/rest/v1/rpc/open_lead", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as Lead;
+      body.activity = { rows: body.activity.rows.slice(0, keep), next_cursor: cursor };
+      await route.fulfill({ response, json: body });
+    });
+    await signIn(page, USERS.pa);
+    await expect(page.getByTestId("home-pa")).toBeVisible();
+    await page.goto(`/leads/${id}?tab=activity`);
+    await expect(page.getByTestId("activity-row")).toHaveCount(keep);
+    await page.getByRole("button", { name: "Load more" }).click();
+    await expect(page.getByTestId("activity-row")).toHaveCount(all.length);
+    const ids = await page.getByTestId("activity-row").evaluateAll((els) => els.map((e) => e.getAttribute("data-id")));
+    expect(ids).toEqual(all.map((r) => r.source_id));
   });
 });

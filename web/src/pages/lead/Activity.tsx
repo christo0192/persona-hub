@@ -3,6 +3,8 @@
  * (PRODUCTION-NOTES "Activity tab"), newest first. Each entry says where it came from. The
  * first page arrives with api.open_lead; "Load more" fetches the next pages with
  * api.lead_activity and its keyset cursor. A refused cursor reloads the lead from the top.
+ * The server adds one entry per IST day on which the lead was dialled (kind attempts_day: how many
+ * calls were dialled and connected, from when to when, by which PAs); its sort time is never shown.
  */
 import { useState } from "react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
@@ -14,7 +16,7 @@ import { Icon, type IconName } from "../../components/Icon";
 import { personaLabel } from "../../components/PersonaMark";
 import { ErrorBlock } from "../../components/States";
 import { fmt, shortDayOf, timeIst } from "../../lib/format";
-import { ACTIVITY_KIND, ACTIVITY_SOURCE } from "./logic";
+import { ACTIVITY_KIND, ACTIVITY_SOURCE, dayEntryView } from "./logic";
 
 const KIND_ICON: Record<string, IconName> = {
   call_logged: "phone",
@@ -95,6 +97,26 @@ function str(v: unknown): string | null {
 
 function ActivityEntry({ row }: { row: ActivityRow }) {
   const { names } = usePersonaNames();
+  const day = row.kind === "attempts_day" ? dayEntryView(row.detail) : null;
+  if (day) {
+    return (
+      <li data-testid="activity-row" data-source={row.source} data-id={row.source_id} data-kind="day">
+        <span className="tl-i">
+          <Icon name="phone" size={16} />
+        </span>
+        <div>
+          <div className="tl-h">
+            <b>{day.title}</b>
+            <span className="tl-m">{day.meta}</span>
+          </div>
+          <p className="act-s">
+            <span className="act-src">{ACTIVITY_SOURCE[row.source] ?? row.source}</span>
+            <span data-testid="day-pa">{day.pa}</span>
+          </p>
+        </div>
+      </li>
+    );
+  }
   const kindLabel = ACTIVITY_KIND[row.kind] ?? row.kind;
   let title = row.title ?? kindLabel;
   if (row.kind === "persona_change" && row.detail) {

@@ -37,7 +37,13 @@ Rules applied here (design 4.1, 4.5):
   `analysis_import pull-leads`); from then on it is a lead outside the working set like any other;
 - leads under erasure suppression are never loaded;
 - people absent from HR, or marked inactive there, are set inactive (leavers);
-- a change of lead status or owner on a lead that already exists writes an `activity_event`.
+- a change of lead status or owner on a lead that already exists writes an `activity_event`;
+- with HUB_FACTS_DIALS=on the source hands over every dial with `kept` set: the kept rows are the
+  calls above, unchanged (and the calls watermark is theirs); the others are the lead's dials
+  without a call row, written right after the calls into `lead_dial` by replacing, per lead, the
+  slice of dials inside the window this run read (`_write_dials`, sync.dials). With the dials off
+  nothing is written there and sync_state facts / dials gets `loaded` false (the page then shows
+  the stored calls only).
 """
 
 from __future__ import annotations
@@ -66,8 +72,10 @@ from hub_worker.sources.facts import (
     LeadRow,
     PersonRow,
     call_rank,
+    dials_on,
 )
 from hub_worker.status_map import StatusMap, StatusMapper
+from hub_worker.sync import dials as dialmod
 from hub_worker.sync.settings import FactsSettings
 
 log = get_logger(__name__)
@@ -212,6 +220,23 @@ class _Person:
                 self.role_hr, self.pod, self.is_active)  # fmt: skip
 
 
+def name_owners(people: Iterable[tuple[str, str | None, str | None]]) -> dict[str, set[str]]:
+    """Name key -> the emails of the people (email, HR name, PA name) whose HR name or PA name has
+    that key (`alias_key`)."""
+    owners_of: dict[str, set[str]] = defaultdict(set)
+    for email, name, pa_name in people:
+        for text in (name, pa_name):
+            key = alias_key(text)
+            if key:
+                owners_of[key].add(email)
+    return owners_of
+
+
+def shared_names(owners_of: dict[str, set[str]]) -> set[str]:
+    """The name keys two or more people share: ambiguous, so never resolved to one person."""
+    return {k for k, v in owners_of.items() if len(v) > 1}
+
+
 def normalise_people(rows: Iterable[PersonRow]) -> tuple[list[_Person], int, set[str]]:
     """Clean HR rows: lower-case emails, one row per email (active first), manager email from the
     manager's name when HR gives only a name. Returns (people, rejected, ambiguous name keys)."""
@@ -227,13 +252,8 @@ def normalise_people(rows: Iterable[PersonRow]) -> tuple[list[_Person], int, set
         if old is None or (row.is_active, row.name) > (old.is_active, old.name):
             by_email[email] = replace(row, email=email)
     # name -> emails, to turn a manager's name into an email and to find names two people share
-    owners_of: dict[str, set[str]] = defaultdict(set)
-    for email, row in by_email.items():
-        for text in (row.name, row.pa_name):
-            key = alias_key(text)
-            if key:
-                owners_of[key].add(email)
-    ambiguous = {k for k, v in owners_of.items() if len(v) > 1}
+    owners_of = name_owners((email, row.name, row.pa_name) for email, row in by_email.items())
+    ambiguous = shared_names(owners_of)
     people = []
     for email in sorted(by_email):
         row = by_email[email]
@@ -435,6 +455,16 @@ class _Snapshot:
     india_ids: set[str]
     calls: list[CallRow]
     activity: list[ActivityRow]
+    # HUB_FACTS_DIALS=on: the rows the source handed over with `kept` false (no call row)
+    dials: list[CallRow] = field(default_factory=list)
+
+
+def _split_kept(rows: list[CallRow], dials: bool) -> tuple[list[CallRow], list[CallRow]]:
+    """(calls, dials): with the dials on, the rows the keep rule keeps and the others; with the
+    dials off every row handed over is a call, exactly as before."""
+    if not dials:
+        return rows, []
+    return [r for r in rows if r.kept], [r for r in rows if not r.kept]
 
 
 def _trim_calls(rows: Iterable[CallRow]) -> list[CallRow]:
@@ -449,6 +479,7 @@ def _trim_ids(snap: _Snapshot) -> _Snapshot:
         india_ids={(i or "").strip() for i in snap.india_ids},
         calls=_trim_calls(snap.calls),
         activity=[replace(a, lead_id=(a.lead_id or "").strip()) for a in snap.activity],
+        dials=_trim_calls(snap.dials),
     )
 
 
@@ -517,13 +548,29 @@ def run_facts_sync(
         activity_since = (
             states["activity"].watermark - settings.overlap if states["activity"].watermark else None
         )
+        with_dials = dials_on(source)
+        # the window the calls read covers: its stored dials are replaced by what the read returns
+        window = source.calls_window(calls_since) if with_dials else None
+        people_read, leads_read, india_read = source.people(), source.leads(), source.india_lead_ids()
+        calls_read = source.calls(calls_since)
+        window_moved = False
+        if window is not None:
+            # with no calls watermark the window starts from the source's clock (its working-set
+            # start); asked again after the read, a different answer means the day turned during
+            # the read, so which of the two the read used is not known: this run only adds dials
+            after = source.calls_window(calls_since)
+            if after != window:
+                window_moved = True
+                window = (min(window[0], after[0]), None if None in (window[1], after[1]) else window[1])
+        kept_calls, unkept = _split_kept(calls_read, with_dials)
         snap = _trim_ids(
             _Snapshot(
-                people=source.people(),
-                leads=source.leads(),
-                india_ids=source.india_lead_ids(),
-                calls=source.calls(calls_since),
+                people=people_read,
+                leads=leads_read,
+                india_ids=india_read,
+                calls=kept_calls,
                 activity=source.activity(activity_since),
+                dials=unkept,
             )
         )
         people, rejected_people, ambiguous_names = normalise_people(snap.people)
@@ -573,7 +620,8 @@ def run_facts_sync(
         )
         pulled_ids = {r.lead_id for r in pulled_rows}
         india_ids |= pulled_ids
-        pulled_calls = _trim_calls(source.lookup_calls(sorted(pulled_ids))) if pulled_ids else []
+        pulled_read = _trim_calls(source.lookup_calls(sorted(pulled_ids))) if pulled_ids else []
+        pulled_calls, pulled_dials = _split_kept(pulled_read, with_dials)
         confirmed_gone = set(to_confirm) - found
 
         mapper = StatusMapper(status_map)
@@ -622,6 +670,26 @@ def run_facts_sync(
                 settings,
                 report,
             )
+            if with_dials:
+                assert window is not None
+                _write_dials(
+                    conn,
+                    snap.dials + pulled_dials,
+                    window,
+                    pulled_ids,
+                    lead_ids_now,
+                    india_ids,
+                    suppressed,
+                    person_ids,
+                    owner_of,
+                    settings,
+                    now,
+                    report,
+                    read=len(calls_read) + len(pulled_read),
+                    insert_only=window_moved,
+                )
+            else:
+                _dials_off(conn)
             _write_activity(
                 conn, snap.activity, lead_ids_now, suppressed, person_ids, owner_of, settings, report
             )
@@ -743,7 +811,14 @@ def _write_aliases(
     ]
     _executemany(conn, _ALIAS_UPSERT, writes, settings.batch_size)
     report.counts["aliases_written"] = len(writes)
+    return owner_lookup(conn, ambiguous)
 
+
+def owner_lookup(
+    conn: psycopg.Connection, ambiguous: set[str] | frozenset[str] = frozenset()
+) -> dict[str, int | None]:
+    """Alias key -> person id from the stored aliases (None when two people share it, or the
+    name is in `ambiguous`); an admin's manual alias wins."""
     by_key: dict[str, set[int]] = defaultdict(set)
     manual: dict[str, set[int]] = defaultdict(set)
     for alias, pid, source in conn.execute(
@@ -764,6 +839,16 @@ def _write_aliases(
         else:
             owner_of[key] = None
     return owner_of
+
+
+def stored_owner_lookup(conn: psycopg.Connection) -> dict[str, int | None]:
+    """The owner lookup for a writer that reads no HR snapshot (the dials load, sync.dials_load):
+    `owner_lookup` with the names two people share found the way the facts run finds them
+    (`name_owners`, `shared_names`), over the HR copy the facts runs keep (`worker.person`). One
+    difference is left: that copy also keeps people who have since left HR's list, so a name they
+    share with someone still there is ambiguous here (advisor not known), never someone else's."""
+    rows = conn.execute("select email, name, pa_name from worker.person").fetchall()
+    return owner_lookup(conn, shared_names(name_owners((r[0], r[1], r[2]) for r in rows)))
 
 
 def _resolve_owner(
@@ -1001,6 +1086,134 @@ def _write_calls(
     touched = sorted({w[1] for w in writes} | {existing[w[0]][0] for w in writes if w[0] in existing})
     for chunk in _chunks(touched, settings.batch_size):
         conn.execute(_CALL_NUMBERS, [list(chunk)])
+
+
+def _write_dials(
+    conn: psycopg.Connection,
+    rows: list[CallRow],
+    window: tuple[datetime, datetime | None],
+    whole_line: set[str],
+    lead_ids: set[str],
+    india_ids: set[str],
+    suppressed: set[str],
+    person_ids: dict[str, int],
+    owner_of: dict[str, int | None],
+    settings: FactsSettings,
+    now: datetime,
+    report: FactsReport,
+    *,
+    read: int,
+    insert_only: bool = False,
+) -> None:
+    """The lead's dials without a call row (sync.dials), right after the calls, in the run's
+    transaction. `rows`: the dials this run read (kept false), from the calls read of `window` and
+    from the direct lookup of the pulled leads (`whole_line`: their lookup read their whole
+    history, so their window is all time). Per affected lead, the stored dials inside its window
+    are replaced by the ones read; outside it they stay. Only leads this run's query could have
+    returned (in `india_ids` and in the table) are rebuilt; another stored row overlapping the
+    window is left as it is. The window guard turns the run insert-only when the source returned
+    far fewer dials than are stored for the window; `insert_only` does so too (the run cannot be
+    sure which window its read covered). Counts go to `sync_run.rows`."""
+    lo, hi = window
+    valid: list[CallRow] = []
+    rejected = unknown_lead = 0
+    for row in rows:
+        _aware(row.started_at, "dial started_at")
+        if row.started_at is None or not _CALL_ID_RE.fullmatch(row.call_id or ""):
+            rejected += 1
+        elif row.lead_id in suppressed or row.lead_id not in lead_ids:
+            unknown_lead += 1
+        else:
+            valid.append(row)
+    unique, _ = dedupe_calls(valid)
+    # a dial with a call row (written in this run or before) is never listed twice
+    with_call = dialmod.stored_call_ids(conn, [r.call_id for r in unique], settings.batch_size)
+    cutoff = dialmod.retention_cutoff(now, settings.dials_keep_days)
+    candidates: dict[str, list[dialmod.Dial]] = defaultdict(list)
+    n_candidates = too_old = 0
+    for row in unique:
+        if row.call_id in with_call:
+            continue
+        n_candidates += 1
+        dial = dialmod.make_dial(
+            row.started_at, row.duration_ms, _person_for(row.pa_email, row.pa_name, person_ids, owner_of)
+        )
+        if dial.at < cutoff:
+            too_old += 1
+            continue
+        candidates[row.lead_id].append(dial)
+
+    stored: dict[str, list[dialmod.Dial]] = {}
+    for lead_id, a, m, p in conn.execute(dialmod.OVERLAPPING, {"lo": lo, "hi": hi}).fetchall():
+        stored[lead_id] = dialmod.unpack(a, m, p)
+    overlapping = set(stored)
+    more = sorted((set(candidates) | (whole_line & lead_ids)) - overlapping)
+    stored.update(dialmod.read_packed(conn, more, settings.batch_size))
+    in_run = india_ids & lead_ids
+    affected = set(candidates) | (overlapping & in_run) | (whole_line & set(stored))
+    outside_run = overlapping - affected
+
+    def window_of(lead_id: str) -> tuple[datetime, datetime | None]:
+        return (dialmod.EPOCH, None) if lead_id in whole_line else (lo, hi)
+
+    in_store = sum(
+        1 for lead in affected for d in stored.get(lead, ()) if dialmod.in_window(d.at, *window_of(lead))
+    )
+    in_source = sum(
+        1 for lead in affected for d in candidates.get(lead, ()) if dialmod.in_window(d.at, *window_of(lead))
+    )
+    held = insert_only or dialmod.guard_holds(
+        in_store, in_source, settings.dials_guard_ratio, settings.dials_guard_min
+    )
+    if insert_only:
+        log.warning(
+            "facts run: the calls window moved while the calls were read; dials only added this run"
+        )
+    elif held:
+        log.warning(
+            "facts run: dials guard held: %d dials read for the window against %d stored; only adding",
+            in_source,
+            in_store,
+        )
+
+    writes: list[tuple[Any, ...]] = []
+    dropped_cap = unchanged = 0
+    for lead_id in sorted(affected):
+        old = stored.get(lead_id, [])
+        new_dials = candidates.get(lead_id, [])
+        if held:
+            merged, dropped = dialmod.add_missing(old, new_dials, settings.dials_max_per_lead)
+        else:
+            merged, dropped = dialmod.merge_dials(
+                old, new_dials, *window_of(lead_id), settings.dials_max_per_lead
+            )
+        dropped_cap += dropped
+        if merged == old:
+            unchanged += 1
+            continue
+        writes.append(dialmod.packed_row(lead_id, merged, now))
+    dialmod.write_packed(conn, writes, settings.batch_size)
+    dialmod.update_state(conn, keep_days=settings.dials_keep_days)
+    report.counts.update(
+        dials_read=read,
+        dials_rejected=rejected,
+        dials_unknown_lead=unknown_lead,
+        dials_candidates=n_candidates,
+        dials_too_old=too_old,
+        dials_leads_written=len(writes),
+        dials_leads_unchanged=unchanged,
+        dials_leads_outside_run=len(outside_run),
+        dials_dropped_cap=dropped_cap,
+        dials_guard_held=1 if held else 0,
+        dials_window_moved=1 if insert_only else 0,
+    )
+
+
+def _dials_off(conn: psycopg.Connection) -> None:
+    """HUB_FACTS_DIALS=off: nothing is written to lead_dial, and the page is told the dials are not
+    complete (sync_state facts / dials `loaded` false, written only when it was true)."""
+    if dialmod.state_detail(conn).get("loaded") is True:
+        dialmod.update_state(conn, loaded=False)
 
 
 def _write_activity(

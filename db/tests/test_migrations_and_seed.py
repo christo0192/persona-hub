@@ -132,6 +132,16 @@ def test_seed_fills_a_fresh_database(server):
             assert all(c["situation"] for c in cards)
             assert conn.execute("select count(*) from private.lead_insight where not card ? 'story'").fetchone()[0]
             assert Api(conn, leader).call("search_leads", p_q="weekday")["rows"] == []  # a word only stories use
+
+            # 20261212001900: synthetic dials without a call row, marked loaded, listed on the lead page
+            assert counts["dials"] > 0
+            synthetic = "select count(*) from private.lead_dial where lead_id not like 'SYN-%'"
+            assert conn.execute(synthetic).fetchone()[0] == 0
+            lead_id = conn.execute("select lead_id from private.lead_dial"
+                                   " order by cardinality(dialled_at) desc, lead_id limit 1").fetchone()[0]
+            dials = Api(conn, leader).call("open_lead", p_lead_id=lead_id)["dials"]
+            assert dials["complete"] is True and any(r["kind"] == "attempt" for r in dials["rows"])
+            assert dials["listed"] == len(dials["rows"])
     finally:
         pgtest.drop_database(server, name)
 

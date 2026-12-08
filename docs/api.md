@@ -272,10 +272,51 @@ conversation is call 1 even after ten unanswered dials). The dial totals come fr
 and still count every dial: `lead.calls` (dialled) and `lead.connected_calls`, as the CRM
 counts them. Label the two so they cannot read as a contradiction: the lead page shows "Calls
 dialled" in Lead facts and "Calls that connected" over the list, with a line saying that calls
-that did not connect are not listed. An item or exchange may name a call that is not stored (a
-call before the facts window): it carries its own call time, and `call_no` is null for it. With
-`HUB_FACTS_CALLS_KEEP=all` every dial is stored, as before.
+that did not connect are not listed (the fallback below). An item or exchange may name a call
+that is not stored (a call before the facts window): it carries its own call time, and `call_no`
+is null for it. With `HUB_FACTS_CALLS_KEEP=all` every dial is stored, as before. The dials that
+get no call row are kept apart, packed one row per lead (`private.lead_dial`, with
+`HUB_FACTS_DIALS=on`), and listed through `dials`.
+- `dials` (every dialled call, below): `{complete, kept_from, listed, rows}`; absent from a
+  server older than migration 20261212001900
 - `activity`: the first page of `lead_activity`
+
+#### Every dialled call (`dials`)
+
+The lead's stored calls and its dials that have no call row (they did not connect and lasted
+under a minute), merged, newest first: at the same instant a stored call before a dial, then
+`call_id` descending, then the dial's place in its row, latest first. At most 400 rows are sent;
+`listed` is how many exist. Each row: `kind (call | attempt), call_id, call_no, started_at,
+duration_ms, connected, pa_person_id, pa_name, analysis_state`; an `attempt` has no call id, no
+call number and no analysis state, `connected` false, and the advisor who dialled it (not the
+lead's current owner; null when HR does not know them).
+
+```json
+"dials": {
+  "complete": true,
+  "kept_from": "2026-06-08",
+  "listed": 29,
+  "rows": [
+    {"kind": "call", "call_id": "00T0000000000AB", "call_no": 3,
+     "started_at": "2026-12-02T04:32:00+00:00", "duration_ms": 720000, "connected": true,
+     "pa_person_id": 41, "pa_name": "Synthetic Advisor 041", "analysis_state": "ready"},
+    {"kind": "attempt", "call_id": null, "call_no": null,
+     "started_at": "2026-12-02T04:11:05+00:00", "duration_ms": 20000, "connected": false,
+     "pa_person_id": 41, "pa_name": "Synthetic Advisor 041", "analysis_state": null}
+  ]
+}
+```
+
+`complete` is true only once the worker's first load of the dials has finished and while the
+dials are on (`sync_state` facts / dials: `loaded` and `kept_from`). Until then `rows` holds the
+stored calls only, `listed` counts them and `kept_from` is null: show the stored calls as before
+("Calls that connected" and its line). Dials before `kept_from` (the retention cutoff,
+`HUB_FACTS_DIALS_KEEP_DAYS`, 183 days by default) are not kept; stored calls before it still
+are. The page lists the first 20 rows, then all it was sent ("Show all 29 calls", or "Show the
+latest 400 calls" when `listed` is larger), can narrow the list to the stored calls ("With talk
+time"), calls a stored call without the connected flag "Not marked connected", and sets `listed`
+against the CRM's own counts (`lead.calls`, `lead.connected_calls`) in a footnote, since the two
+counters may differ. Times are instants; the page shows IST.
 
 #### The lead card (`insight.card`)
 
@@ -425,6 +466,17 @@ The Activity tab after the first page. Logged, `open` limit. `{rows, next_cursor
 newest first; each row `source (transcript | salesforce | persona_hub), source_id, occurred_at,
 kind (call_logged | task | email | status_change | owner_change | attempts_day |
 persona_change), actor_person_id, actor_name, title, detail`.
+
+**Day entries.** While the dials are complete (above), the page also holds one computed entry per
+IST day on which the lead was dialled, from `kept_from` on, merged by time with the stored rows
+in the same keyset (a cursor from before migration 20261212001900 stays valid). Such a row has
+`kind` attempts_day, `source` salesforce (the CRM's call log), `source_id` `dials:YYYY-MM-DD`,
+`title` null, `actor_person_id` and `actor_name` only when one advisor dialled that day, and
+`detail` `{dialled, connected, first_at, last_at, pa_count, pa_unknown, pa_names}` (`pa_names`:
+at most 3, by name; `pa_count` the number of known advisors; `pa_unknown` true when some dial had
+no known advisor). Its `occurred_at` is the last instant of that IST day, a sort key only: show
+`first_at` to `last_at` instead ("2 Dec, 09:41 to 17:45"). Read `detail` defensively: an entry
+whose detail is missing or odd is shown as a plain entry. No such row is stored.
 
 ### `recent_calls(p_cursor text default null)`
 

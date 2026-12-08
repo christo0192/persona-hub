@@ -45,6 +45,52 @@ def _url_as(url: str, user: str, password: str) -> str:
     return make_conninfo(**params)
 
 
+# Modules whose facts runs are run twice: with the dials off (the in-memory and BigQuery sources'
+# own default when built in code, the SQL and writes exactly as before) and on (HUB_FACTS_DIALS=on:
+# every dial handed over with `kept`, the unconnected ones packed into lead_dial). Their tests are
+# not changed for it: what they check about people, leads, calls and activity must hold either way.
+DIALS_MODULES = {
+    "test_db_facts",
+    "test_db_bq_facts",
+    "test_db_end_to_end",
+    "test_db_service",
+    "test_db_analysis_import",
+    "test_db_results",
+}
+
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    if (
+        "facts_dials" in metafunc.fixturenames
+        and metafunc.module.__name__.rsplit(".", 1)[-1] in DIALS_MODULES
+    ):
+        metafunc.parametrize("facts_dials", ["off", "on"], indirect=True)
+
+
+@pytest.fixture(autouse=True)
+def facts_dials(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """`on`: the in-memory and BigQuery facts sources hand over every dial (HUB_FACTS_DIALS=on)
+    unless told otherwise. A test that sets the mode itself passes `dials_enabled` or settings
+    `dials`: an explicit False stays off, True stays on; only the unset default (None) follows the
+    mode."""
+    mode = getattr(request, "param", "off")
+    if mode == "on":
+        from hub_worker.sources.bigquery_facts import BigQueryFactsSource, dials_apply
+        from hub_worker.sources.memory import InMemoryFactsSource
+
+        monkeypatch.setattr(
+            InMemoryFactsSource,
+            "dials",
+            property(lambda s: s.dials_enabled is not False and not s.call_keep.keeps_all),
+        )
+        monkeypatch.setattr(
+            BigQueryFactsSource,
+            "dials",
+            property(lambda s: dials_apply(s.call_keep, s.settings.dials is not False)),
+        )
+    return mode
+
+
 @pytest.fixture(scope="session")
 def server_url() -> str:
     return pgtest.server_url()

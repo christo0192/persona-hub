@@ -48,6 +48,15 @@ class FactsSettings:
     shrink_guard_min_rows: int = 20
     # the database-size watch, measured at the end of every facts run (hub_worker.db_size)
     size_watch: DbSizeSettings = field(default_factory=DbSizeSettings)
+    # the dials without a call row (lead_dial), with HUB_FACTS_DIALS=on: kept this many IST days
+    # back (the loader's cutoff, the run's drop and the nightly prune), at most this many newest
+    # a lead, and the window guard: a run whose source dials of the window fall under
+    # dials_guard_ratio of the stored ones, or are none (with at least dials_guard_min stored),
+    # only adds; a ratio of 0 switches the guard off (sync.dials.guard_holds)
+    dials_keep_days: int = 183
+    dials_max_per_lead: int = 400
+    dials_guard_ratio: float = 0.5
+    dials_guard_min: int = 200
 
 
 def load_poller_settings(env: Mapping[str, str] | None = None) -> PollerSettings:
@@ -72,4 +81,8 @@ def load_facts_settings(env: Mapping[str, str] | None = None) -> FactsSettings:
         shrink_guard_ratio=_float(env, "HUB_FACTS_SHRINK_RATIO", 0.8, 0.0, 1.0),
         shrink_guard_min_rows=_int(env, "HUB_FACTS_SHRINK_MIN_ROWS", 20, 0, 10_000_000),
         size_watch=load_db_size_settings(env),
+        dials_keep_days=_int(env, "HUB_FACTS_DIALS_KEEP_DAYS", 183, 30, 730),
+        dials_max_per_lead=_int(env, "HUB_FACTS_DIALS_MAX_PER_LEAD", 400, 50, 1000),
+        dials_guard_ratio=_float(env, "HUB_FACTS_DIALS_GUARD_RATIO", 0.5, 0.0, 1.0),
+        dials_guard_min=_int(env, "HUB_FACTS_DIALS_GUARD_MIN", 200, 0, 1_000_000),
     )

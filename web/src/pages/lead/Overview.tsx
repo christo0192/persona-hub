@@ -5,11 +5,13 @@
  * the quoted items by kind with the call they came from, what the advisor said or did not do on
  * each call (kept apart from what the lead said), the skill gaps (the lead's side set against the
  * advisor's), the objection exchanges ("Objections so far"), pay quotes when the card has them,
- * and the lead's latest calls with their analysis state.
+ * and every call dialled to the lead ("Calls dialled", or the stored calls while the dials are
+ * not complete) with the analysis state of each stored call.
  */
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useTaxonomyLabels } from "../../api/queries";
-import type { CardQuote, LeadItem, NotEnrolledEvidence, OpenLead } from "../../api/types";
+import type { CardQuote, LeadDial, LeadDials, LeadItem, NotEnrolledEvidence, OpenLead } from "../../api/types";
 import { Icon } from "../../components/Icon";
 import { StatusDot } from "../../components/StatusDot";
 import { StoryBlock } from "../../components/StoryBlock";
@@ -20,6 +22,12 @@ import {
   ANALYSIS_STATE,
   CALL_LIST_LIMIT,
   callsNote,
+  dialCallWords,
+  type DialFilter,
+  dialListView,
+  dialsComplete,
+  dialsNote,
+  dialWhen,
   duration,
   evidenceWhere,
   factorsByCall,
@@ -27,6 +35,7 @@ import {
   ITEM_KINDS,
   itemWhere,
   NOT_ENROLLED_EMPTY,
+  NOT_MARKED_CONNECTED_NOTE,
   notEnrolledView,
   OUTCOME,
   skillGapsView,
@@ -154,57 +163,159 @@ export function LeadOverview({ data }: { data: OpenLead }) {
         </div>
       ) : null}
 
-      <div className="sect" data-testid="lead-calls">
-        <h3>Calls that connected</h3>
-        {data.calls.length ? (
-          <div className="flat tw">
-            <table className="dt lc">
-              <caption className="vh">The lead&apos;s latest calls that connected</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Call</th>
-                  <th scope="col">When</th>
-                  <th scope="col">PA</th>
-                  <th scope="col">Analysis</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.calls.map((c) => {
-                  const s = ANALYSIS_STATE[c.analysis_state] ?? { label: c.analysis_state, tone: "neu" as const };
-                  return (
-                    <tr key={c.call_id}>
-                      <th scope="row" data-l="Call">
-                        <div className="cv">
-                          {c.call_no != null ? `Call ${c.call_no}` : "Call"}
-                          <span className="cs">{[c.connected ? "Connected" : "Not connected", duration(c.duration_ms)].filter(Boolean).join(", ")}</span>
-                        </div>
-                      </th>
-                      <td data-l="When">
-                        <div className="cv">
-                          {shortDayOf(c.started_at)}, {timeIst(c.started_at)}
-                        </div>
-                      </td>
-                      <td data-l="PA">
-                        <div className="cv">{c.pa_name ?? <span className="muted">Not known</span>}</div>
-                      </td>
-                      <td data-l="Analysis">
-                        <div className="cv">
-                          <StatusDot label={s.label} tone={s.tone} />
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-            {data.calls.length >= CALL_LIST_LIMIT ? <p className="cs">The latest {fmt(CALL_LIST_LIMIT)} are shown.</p> : null}
-          </div>
-        ) : (
-          <p className="muted">{data.lead.calls > 0 ? "No call has connected yet" : "No call yet"}</p>
-        )}
-        {data.lead.calls > 0 ? <p className="cs" data-testid="calls-note">{callsNote(data.lead.calls, data.lead.connected_calls)}</p> : null}
-      </div>
+      {dialsComplete(data.dials) ? <DialsSection data={data} dials={data.dials} /> : <StoredCallsSection data={data} />}
     </div>
+  );
+}
+
+/** The stored calls only, as before the dials: while the dials are not complete (the first load
+ * has not finished, or they are switched off) or from a server older than them. */
+function StoredCallsSection({ data }: { data: OpenLead }) {
+  return (
+    <div className="sect" data-testid="lead-calls">
+      <h3>Calls that connected</h3>
+      {data.calls.length ? (
+        <div className="flat tw">
+          <table className="dt lc">
+            <caption className="vh">The lead&apos;s latest calls that connected</caption>
+            <thead>
+              <tr>
+                <th scope="col">Call</th>
+                <th scope="col">When</th>
+                <th scope="col">PA</th>
+                <th scope="col">Analysis</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.calls.map((c) => {
+                const s = ANALYSIS_STATE[c.analysis_state] ?? { label: c.analysis_state, tone: "neu" as const };
+                return (
+                  <tr key={c.call_id}>
+                    <th scope="row" data-l="Call">
+                      <div className="cv">
+                        {c.call_no != null ? `Call ${c.call_no}` : "Call"}
+                        <span className="cs">{[c.connected ? "Connected" : "Not connected", duration(c.duration_ms)].filter(Boolean).join(", ")}</span>
+                      </div>
+                    </th>
+                    <td data-l="When">
+                      <div className="cv">
+                        {shortDayOf(c.started_at)}, {timeIst(c.started_at)}
+                      </div>
+                    </td>
+                    <td data-l="PA">
+                      <div className="cv">{c.pa_name ?? <span className="muted">Not known</span>}</div>
+                    </td>
+                    <td data-l="Analysis">
+                      <div className="cv">
+                        <StatusDot label={s.label} tone={s.tone} />
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          {data.calls.length >= CALL_LIST_LIMIT ? <p className="cs">The latest {fmt(CALL_LIST_LIMIT)} are shown.</p> : null}
+        </div>
+      ) : (
+        <p className="muted">{data.lead.calls > 0 ? "No call has connected yet" : "No call yet"}</p>
+      )}
+      {data.lead.calls > 0 ? <p className="cs" data-testid="calls-note">{callsNote(data.lead.calls, data.lead.connected_calls)}</p> : null}
+    </div>
+  );
+}
+
+/**
+ * Every dialled call: the stored calls and the dials without a call row, newest first, 20 at a
+ * time ("Show all" expands without a request), narrowed to the calls with talk time when asked.
+ * Below: the line explaining "Not marked connected" when such a row is shown, and the footnote
+ * setting what is listed against the CRM's own count.
+ */
+function DialsSection({ data, dials }: { data: OpenLead; dials: LeadDials }) {
+  const [filter, setFilter] = useState<DialFilter>("all");
+  const [expanded, setExpanded] = useState(false);
+  const v = dialListView(dials, filter, expanded);
+  const note = dialsNote(data.lead.calls, data.lead.connected_calls, dials.listed, dials.kept_from);
+  const choose = (f: DialFilter) => {
+    setFilter(f);
+    setExpanded(false);
+  };
+  return (
+    <div className="sect" data-testid="lead-calls">
+      <h3>Calls dialled</h3>
+      {v.filter ? (
+        <div className="acts dl-f" role="group" aria-label="Which calls to list" data-testid="dials-filter">
+          <button type="button" className="btn btn-sm" aria-pressed={filter === "all"} onClick={() => choose("all")} data-testid="dials-filter-all">
+            {v.filter.all}
+          </button>
+          <button type="button" className="btn btn-sm" aria-pressed={filter === "talk"} onClick={() => choose("talk")} data-testid="dials-filter-talk">
+            {v.filter.talk}
+          </button>
+        </div>
+      ) : null}
+      {v.rows.length ? (
+        <div className="flat tw">
+          <table className="dt lc" id="lead-dials">
+            <caption className="vh">Every call dialled to this lead, newest first</caption>
+            <thead>
+              <tr>
+                <th scope="col">Call</th>
+                <th scope="col">When</th>
+                <th scope="col">PA</th>
+                <th scope="col">Analysis</th>
+              </tr>
+            </thead>
+            <tbody>
+              {v.rows.map((r, i) => (
+                <DialRow key={r.kind === "call" && r.call_id ? `c:${r.call_id}` : `a:${r.started_at}:${i}`} row={r} seconds={v.seconds[i] ?? false} />
+              ))}
+            </tbody>
+          </table>
+          {v.more ? (
+            <button type="button" className="btn btn-sm mt8" aria-expanded={expanded} aria-controls="lead-dials" onClick={() => setExpanded((e) => !e)} data-testid="dials-more">
+              {v.more}
+            </button>
+          ) : null}
+          {v.latestNote ? <p className="cs">{v.latestNote}</p> : null}
+        </div>
+      ) : (
+        <p className="muted">{data.lead.calls > 0 ? "No dialled call is listed yet" : "No call yet"}</p>
+      )}
+      {v.notMarkedShown ? (
+        <p className="cs" data-testid="nmc-note">
+          {NOT_MARKED_CONNECTED_NOTE}
+        </p>
+      ) : null}
+      {note ? (
+        <p className="cs" data-testid="calls-note">
+          {note}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function DialRow({ row, seconds }: { row: LeadDial; seconds: boolean }) {
+  const w = dialCallWords(row);
+  const s = row.kind === "call" && row.analysis_state ? (ANALYSIS_STATE[row.analysis_state] ?? { label: row.analysis_state, tone: "neu" as const }) : null;
+  return (
+    <tr data-testid="dial-row" data-kind={row.kind}>
+      <th scope="row" data-l="Call">
+        <div className="cv">
+          {w.main}
+          {w.second ? <span className="cs">{w.second}</span> : null}
+        </div>
+      </th>
+      <td data-l="When">
+        <div className="cv">{dialWhen(row.started_at, seconds)}</div>
+      </td>
+      <td data-l="PA">
+        <div className="cv">{row.pa_name ?? <span className="muted">Not known</span>}</div>
+      </td>
+      <td data-l="Analysis">
+        <div className="cv">{s ? <StatusDot label={s.label} tone={s.tone} /> : <span className="muted">Nothing to analyse</span>}</div>
+      </td>
+    </tr>
   );
 }
 

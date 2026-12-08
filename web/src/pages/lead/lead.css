@@ -32,6 +32,11 @@
 .dt.lx th .lq-q{font-weight:400;color:var(--tx2)}
 .dt.lx th,.dt.lx td,.dt.lc th,.dt.lc td{overflow-wrap:anywhere}
 .lc+.cs,.tw>.cs{margin-top:8px}
+/* every dialled call: the filter above the list; the chosen one in the selection colours */
+.dl-f{margin-bottom:12px}
+.dl-f .btn[aria-pressed=true]{background:var(--sel);border-color:var(--sel);color:var(--sel-on)}
+/* phone width: a dial that did not connect has nothing to say under Analysis */
+@media (max-width:639px){.dt.lc tr[data-kind=attempt] td[data-l=Analysis]{display:none}}
 
 /* skill gaps: the lead's side against the advisor's; the state is words beside a dot */
 .gp-state{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;margin-bottom:8px}

@@ -17,6 +17,12 @@ Modes:
                    --months (default 6) through the facts sync, in batches of --batch-days
                    (default 31), resuming an unfinished backfill; --restart starts it again;
                    --dry-run prints the bytes the queries would scan and runs nothing
+  --load-dials     (HUB_FACTS_DIALS=on only) take the lock and load every lead's dials without
+                   a call row from the retention cutoff (HUB_FACTS_DIALS_KEEP_DAYS) into
+                   lead_dial, one source query and one transaction per --chunk-leads leads
+                   (default 20000; about 400 MB of memory a chunk, fewer leads use less),
+                   resuming an unfinished load; --restart loads again (the page shows the stored
+                   calls only until it finishes); --dry-run prints the bytes and runs nothing
 
 Before anything runs, the settings and the private content are checked; a missing or invalid
 setting stops the process with exit code 2 and a message naming it. Required beyond the
@@ -26,8 +32,8 @@ HUB_DATABASE_URL (and HUB_DATABASE_SESSION_URL behind a transaction pooler), and
 source settings (HUB_BQ_PROJECT, HUB_BQ_TRANSCRIPT_TABLE). The facts source is used when the
 private directory also holds `sources.json`; without it the facts loop says "not configured".
 A database that cannot be reached gives exit code 3. When another worker process already holds
-the lock, this one exits with 0 (a backfill exits with 4: it did not run). A backfill batch that
-fails gives exit code 1.
+the lock, this one exits with 0 (a backfill or a dials load exits with 4: it did not run). A
+backfill batch or a dials load chunk that fails gives exit code 1.
 """
 
 from __future__ import annotations
@@ -62,7 +68,7 @@ log = get_logger("hub_worker")
 MIN_SALT_CHARS = 16
 EXIT_CONFIG = 2
 EXIT_UNREACHABLE = 3
-EXIT_BUSY = 4  # a backfill found another worker process holding the lock and did not run
+EXIT_BUSY = 4  # a backfill or dials load found another worker process holding the lock and did not run
 
 SourcesFactory = Callable[[Settings, Mapping[str, str] | None], Sources]
 
@@ -244,17 +250,59 @@ def _parser() -> argparse.ArgumentParser:
         "--backfill-facts", action="store_true", help="load the facts for the last --months, in batches"
     )
     mode.add_argument(
+        "--load-dials",
+        action="store_true",
+        help="load every lead's dials without a call row once (HUB_FACTS_DIALS=on), in chunks of leads",
+    )
+    mode.add_argument(
         "--poll-dry-run",
         action="store_true",
         help="print the bytes one transcript detect poll (and the nightly sweep) would scan; dry runs only",
     )
     p.add_argument("--months", type=int, default=6, help="backfill window in months (default 6)")
     p.add_argument("--batch-days", type=int, default=31, help="days of calls per backfill batch (default 31)")
-    p.add_argument("--restart", action="store_true", help="start the backfill again from a new window")
     p.add_argument(
-        "--dry-run", action="store_true", help="backfill: print the bytes it would scan, run nothing"
+        "--restart", action="store_true", help="start the backfill (or the dials load) again from the start"
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="backfill or dials load: print the bytes it would scan, run nothing",
+    )
+    p.add_argument(
+        "--chunk-leads",
+        type=int,
+        default=20_000,
+        help="dials load: leads per source query and transaction, 1000 to 50000 (default 20000, "
+        "about 400 MB of memory a chunk; 10000 halves it for twice the queries)",
     )
     return p
+
+
+def describe_dials(env: Mapping[str, str] | None, db: DbSettings) -> str:
+    """`--check`: whether the dials are kept, their limits, and the load state read from
+    sync_state facts / dials (loaded, kept_from); never a lead id. Read only."""
+    from hub_worker.sources.settings import load_facts_query_settings
+    from hub_worker.sync.settings import load_facts_settings
+
+    try:
+        query, facts = load_facts_query_settings(env), load_facts_settings(env)
+    except ConfigError as e:
+        return f"dials: settings invalid ({e})"
+    if not (query.dials and not query.call_keep.keeps_all):
+        head = "dials: off"
+    else:
+        head = f"dials: on, keep {facts.dials_keep_days} days, max {facts.dials_max_per_lead} a lead"
+    try:
+        with connect_from(db) as conn, transaction(conn):
+            row = conn.execute(
+                "select detail from worker.sync_state where lane = 'facts' and source = 'dials'"
+            ).fetchone()
+    except psycopg.Error as e:
+        return f"{head}; the load state could not be read ({type(e).__name__})"
+    detail = dict(row[0] or {}) if row else {}
+    loaded = "yes" if detail.get("loaded") is True else "no"
+    return f"{head}; loaded {loaded}, kept from {detail.get('kept_from') or 'not set'}"
 
 
 def describe_bq_day(sources: Sources) -> tuple[str, bool]:
@@ -433,6 +481,93 @@ def _backfill_dry_run(source: Any, batches: list[tuple[datetime, datetime]], act
     return 0
 
 
+def load_dials(
+    args: argparse.Namespace,
+    settings: Settings,
+    db: DbSettings,
+    sources: Sources,
+    env: Mapping[str, str] | None,
+) -> int:
+    """`--load-dials`: the first load of the dials (see sync.dials_load)."""
+    from hub_worker.sources.settings import load_facts_query_settings
+    from hub_worker.sync.dials_load import CHUNK_MAX, CHUNK_MIN, run_dials_load
+    from hub_worker.sync.settings import load_facts_settings
+
+    source = sources.facts
+    if source is None:
+        return _refuse("the facts source is not configured (no sources.json in HUB_PRIVATE_DIR)", EXIT_CONFIG)
+    if not CHUNK_MIN <= args.chunk_leads <= CHUNK_MAX:
+        return _refuse(f"--chunk-leads must be {CHUNK_MIN} to {CHUNK_MAX}", EXIT_CONFIG)
+    try:
+        limits = load_facts_query_settings(env)
+        facts_settings = load_facts_settings(env)
+    except ConfigError as e:
+        return _refuse(str(e), EXIT_CONFIG)
+    if not getattr(source, "dials", False):
+        return _refuse(
+            "the dials load needs HUB_FACTS_DIALS=on (and HUB_FACTS_CALLS_KEEP=talked)", EXIT_CONFIG
+        )
+    use_process_cap(source, limits.max_bytes_total)
+
+    if args.dry_run:
+        return _dials_load_dry_run(source, db, args.chunk_leads)
+
+    lock = SingleInstanceLock(db.session_url, application_name="hub-worker-load-dials")
+    try:
+        if not lock.acquire():
+            print(
+                "hub-worker: another worker process holds the lock; stop it before the dials load",
+                file=sys.stderr,
+            )
+            return EXIT_BUSY
+    except psycopg.Error as e:
+        return _refuse(f"the database cannot be reached for the lock ({type(e).__name__})", EXIT_UNREACHABLE)
+    try:
+        result = run_dials_load(
+            lambda: connect_from(db),
+            source,
+            facts_settings,
+            chunk_leads=args.chunk_leads,
+            restart=args.restart,
+            timeouts=Timeouts.from_settings(db, facts=True),
+        )
+    except psycopg.OperationalError as e:
+        return _refuse(f"the database cannot be reached ({type(e).__name__})", EXIT_UNREACHABLE)
+    finally:
+        lock.release()
+    return 0 if result.ok else 1
+
+
+def _dials_load_dry_run(source: Any, db: DbSettings, chunk_leads: int) -> int:
+    """The bytes one chunk's query would scan (a BigQuery dry run: nothing read or billed) and the
+    estimate for every chunk. Reads only the number of leads from the database; writes nothing."""
+    from hub_worker.sync.dials_load import lead_ids_to_load
+
+    planned = {name: (sql, params) for name, sql, params in getattr(source, "planned_queries", lambda: [])()}
+    runner = getattr(source, "runner", None)
+    if "dials_load" not in planned or runner is None:
+        return _refuse("this facts source cannot report a dry run of the dials load", EXIT_CONFIG)
+    try:
+        with connect_from(db) as conn, transaction(conn):
+            leads = len(lead_ids_to_load(conn))
+    except psycopg.Error as e:
+        return _refuse(f"the database cannot be reached ({type(e).__name__})", EXIT_UNREACHABLE)
+    sql, params = planned["dials_load"]
+    try:
+        one = runner.dry_run("dials_load", sql, params)
+    except Exception as e:
+        print(f"dials load dry run: FAILED: {e}")
+        return 1
+    chunks = -(-leads // chunk_leads)
+    total = one * chunks
+    print(f"dials load dry run: one chunk's query would scan {one:,} bytes ({one / 1e9:.2f} GB)")
+    print(
+        f"dials load dry run: {leads} leads in {chunks} chunks of up to {chunk_leads}; estimated scan "
+        f"{total:,} bytes ({total / 1e9:.2f} GB) against the process cap of {runner.max_bytes_total:,}"
+    )
+    return 0
+
+
 def main(
     argv: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
@@ -463,6 +598,8 @@ def main(
         log.info("settings, private content and the database are fine")
         print(describe_sources(sources))
         print(describe_facts_schedule(settings))
+        if sources.facts is not None:
+            print(describe_dials(env, db))
         line, readable = describe_bq_day(sources)
         print(line)
         print(describe_model_limit(settings, db))
@@ -470,6 +607,8 @@ def main(
 
     if args.backfill_facts:
         return backfill_facts(args, settings, db, sources, env)
+    if args.load_dials:
+        return load_dials(args, settings, db, sources, env)
 
     lock = SingleInstanceLock(db.session_url, application_name="hub-worker-lock")
     try:
