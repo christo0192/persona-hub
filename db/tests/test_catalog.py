@@ -181,6 +181,8 @@ WORKER_FUNCTIONS = {
     "worker.lead_open_burst(integer)": 1,
     "worker.export_rows(text)": 1,
     "worker.export_access_log(bigint,integer)": 2,
+    # 20261211001800: the nightly prune of the seen-transcript record (keep days, 30 to 500)
+    "worker.prune_seen(integer)": 1,
 }
 
 

@@ -227,6 +227,25 @@ select n.nspname || '.' || c.relname as table_name, pg_size_pretty(pg_total_rela
  order by pg_total_relation_size(c.oid) desc limit 15;
 ```
 
+**The seen-transcript record (`private.transcript_seen`) is pruned every night** and needs no
+lever: the nightly sweep records only transcript rows that can matter (a loaded lead, a completed
+transcript, a call row or a recent call), and the housekeeping step `prune_history` then calls
+`worker.prune_seen`, which deletes useless closed rows a day after closing and every other final
+row once its source call time is older than `HUB_SWEEP_DAYS` + 15 days (at least 30). The night's
+`sync_run` row (lane `housekeeping`) shows `seen_useless`, `seen_old` and `seen_keep_days` under
+`prune_history`, and the sweep's `skipped` counts. If the table still grows:
+
+```sql
+select state, count(*) from private.transcript_seen group by 1 order by 2 desc;
+select min(coalesce(source_call_at, first_seen_at)) from private.transcript_seen where state in ('closed', 'not_eligible', 'job_created');
+```
+
+Many `pending_lead` rows are normal for two days (the 5-minute poll records every country's calls,
+and they close after 48 hours); final rows older than the keep days mean the prune did not run:
+check that night's run row for a failed `prune_history` step. Do not delete seen rows by hand: a
+row inside the sweep window would be recorded again (the analysis job's unique key still stops a
+second job, but the row comes back).
+
 Then, **in this order** (each step is cheaper to undo than the next):
 
 1. **Keep the access log for fewer days.** Every read of the app writes a row. Set

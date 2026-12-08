@@ -23,11 +23,13 @@ Loops (the table of design 7.12):
   reads for the app's data-age line (`facts_schedule`).
 
 Housekeeping (`--housekeeping`), in order, each step on its own (a failure is logged and the next
-step runs): the late transcript sweep (60 days), a re-check of open seen rows, `approach_stat`
+step runs): the late transcript sweep (60 days; it records only the rows that can matter,
+sync.poller), a re-check of open seen rows, `approach_stat`
 and `persona_stat` (stats), the access check (access_check), the weekly quality audit
 (quality.audit; off unless HUB_QUALITY_AUDIT is on: it re-reads a few analysed calls at high
 effort and stores codes and counts only), the retention prune (worker.prune_retention, access-log
-rows kept HUB_ACCESS_LOG_KEEP_DAYS), and the
+rows kept HUB_ACCESS_LOG_KEEP_DAYS; then worker.prune_seen, the seen-transcript rows that can never
+matter again, final rows kept HUB_SWEEP_DAYS + 15 days, at least 30), and the
 export of the app-owned tables (app_export; off unless `sources.json` names the destinations, and
 never run yet). The night's `sync_run` row carries each step's counts.
 
@@ -527,7 +529,8 @@ class Service:
             return {"skipped": "bq_day_unsaved"}
         return {"detected": r.detected, "new_rows": r.new_rows, "jobs_created": r.jobs_created,
                 "still_open": r.still_open, "waiting_for_call": r.waiting_for_call,
-                "closed_call_not_loaded": r.closed_call_not_loaded}  # fmt: skip
+                "closed_call_not_loaded": r.closed_call_not_loaded,
+                "skipped": {reason: r.skipped.get(reason, 0) for reason in poller.SKIP_REASONS}}  # fmt: skip
 
     def recheck(self) -> dict[str, int]:
         with self.connect() as conn:
@@ -580,8 +583,9 @@ class Service:
             model_held=self.model_held,
         )
 
-    def prune(self) -> dict[str, int]:
+    def prune(self) -> dict[str, Any]:
         days = self.settings.access_log_keep_days
+        keep_seen = self.poller_settings.seen_keep_days
         with self.connect() as conn, transaction(conn):
             counts = conn.execute("select worker.prune_retention(%s)", [days]).fetchone()[0]  # type: ignore[index]
         log.info(
@@ -593,7 +597,18 @@ class Service:
             counts.get("lead_insight_history", 0),
             counts.get("quality_audit", 0),
         )
-        return {**counts, "access_log_keep_days": days}
+        # the seen-transcript record (worker.prune_seen), after the sweep and the re-check; its own
+        # transaction, so the retention prune above stands even if this one fails
+        with self.connect() as conn, transaction(conn):
+            seen = conn.execute("select worker.prune_seen(%s)", [keep_seen]).fetchone()[0]  # type: ignore[index]
+        log.info(
+            "seen-transcript prune: %d useless closed rows, %d final rows older than %d days",
+            seen.get("useless", 0),
+            seen.get("old", 0),
+            keep_seen,
+        )
+        return {**counts, "access_log_keep_days": days, "seen_useless": seen.get("useless", 0),
+                "seen_old": seen.get("old", 0), "seen_keep_days": keep_seen}  # fmt: skip
 
     def export_app_tables(self) -> dict[str, Any]:
         export = self.sources.exports
