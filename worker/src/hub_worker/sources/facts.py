@@ -10,7 +10,7 @@ Every datetime must carry its UTC offset.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import Any, Protocol
 
@@ -67,6 +67,10 @@ class CallRow:
     connected_3min: bool = False
     pa_name: str | None = None
     pa_email: str | None = None
+    # HUB_FACTS_DIALS=on: whether the keep rule (`CallKeep`) keeps this call id, judged on the row
+    # chosen for it (`call_rank`). A row with `kept` false is a dial that gets no call row; the
+    # facts sync packs it into `lead_dial` instead. With the dials off every row handed over is kept.
+    kept: bool = True
 
 
 # Which calls get a row (HUB_FACTS_CALLS_KEEP). The call source holds one row per dial and most
@@ -125,6 +129,26 @@ def keep_calls(rows: Iterable[CallRow], keep: CallKeep) -> list[CallRow]:
     return [r for r in rows if r.call_id in kept]
 
 
+def mark_kept(rows: Iterable[CallRow], keep: CallKeep) -> list[CallRow]:
+    """Every row, with `kept` set by `keep` on the row chosen for its call id (`call_rank`), as the
+    BigQuery calls queries set their `kept` column with HUB_FACTS_DIALS=on: the same rule on the
+    same row as `keep_calls`, only reported instead of applied."""
+    rows = list(rows)
+    best: dict[str, CallRow] = {}
+    for row in rows:
+        old = best.get(row.call_id)
+        if old is None or call_rank(row) > call_rank(old):
+            best[row.call_id] = row
+    kept = {call_id for call_id, row in best.items() if keep.keeps(row)}
+    return [replace(r, kept=r.call_id in kept) for r in rows]
+
+
+def dials_on(source: object) -> bool:
+    """Whether a facts source hands over every dial with `kept` set (HUB_FACTS_DIALS=on and calls
+    kept `talked`). A source without the attribute hands over kept calls only (the dials are off)."""
+    return bool(getattr(source, "dials", False))
+
+
 ACTIVITY_KINDS = ("call_logged", "task", "email", "status_change", "owner_change", "attempts_day")
 
 
@@ -155,7 +179,13 @@ class FactsSource(Protocol):
 
     def calls(self, since: datetime | None) -> list[CallRow]:
         """Calls of India leads started at or after `since` (None: the backfill window), only
-        those the source's `CallKeep` keeps."""
+        those the source's `CallKeep` keeps; with the dials on (`dials_on`), every dial with
+        `kept` set instead."""
+        ...
+
+    def calls_window(self, since: datetime | None) -> tuple[datetime, datetime | None]:
+        """The window [start, end) the next `calls(since)` reads (end None: up to now). The facts
+        sync replaces the stored dials of that window with the dials it read."""
         ...
 
     def activity(self, since: datetime | None) -> list[ActivityRow]:
@@ -170,5 +200,5 @@ class FactsSource(Protocol):
     def lookup_calls(self, lead_ids: Iterable[str]) -> list[CallRow]:
         """Every call of the given leads, whenever made (for leads pulled in from outside the
         working set, so their earlier calls count towards qualification), only those the
-        source's `CallKeep` keeps."""
+        source's `CallKeep` keeps; with the dials on, every dial with `kept` set instead."""
         ...

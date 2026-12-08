@@ -29,7 +29,8 @@ and `persona_stat` (stats), the access check (access_check), the weekly quality 
 (quality.audit; off unless HUB_QUALITY_AUDIT is on: it re-reads a few analysed calls at high
 effort and stores codes and counts only), the retention prune (worker.prune_retention, access-log
 rows kept HUB_ACCESS_LOG_KEEP_DAYS; then worker.prune_seen, the seen-transcript rows that can never
-matter again, final rows kept HUB_SWEEP_DAYS + 15 days, at least 30), and the
+matter again, final rows kept HUB_SWEEP_DAYS + 15 days, at least 30; then worker.prune_dials, the
+packed dials kept HUB_FACTS_DIALS_KEEP_DAYS, only while the dials are on), and the
 export of the app-owned tables (app_export; off unless `sources.json` names the destinations, and
 never run yet). The night's `sync_run` row carries each step's counts.
 
@@ -89,7 +90,7 @@ from hub_worker.sources.bq_runner import (
     TotalBytesCapExceeded,
     is_transient_source_error,
 )
-from hub_worker.sources.facts import FactsSource
+from hub_worker.sources.facts import FactsSource, dials_on
 from hub_worker.sources.transcripts import TranscriptSource
 from hub_worker.stats import write_approach_stats, write_persona_stats
 from hub_worker.status_map import StatusMap
@@ -607,8 +608,35 @@ class Service:
             seen.get("old", 0),
             keep_seen,
         )
-        return {**counts, "access_log_keep_days": days, "seen_useless": seen.get("useless", 0),
-                "seen_old": seen.get("old", 0), "seen_keep_days": keep_seen}  # fmt: skip
+        out: dict[str, Any] = {
+            **counts,
+            "access_log_keep_days": days,
+            "seen_useless": seen.get("useless", 0),
+            "seen_old": seen.get("old", 0),
+            "seen_keep_days": keep_seen,
+        }
+        # the packed dials without a call row (lead_dial), kept HUB_FACTS_DIALS_KEEP_DAYS; only
+        # while the facts runs keep them (the same test the facts run makes): with the dials off
+        # nothing is pruned, and after the documented rollback (off, then the down migration)
+        # the function is gone. Its own transaction, so the prunes above stay done if it fails.
+        if not dials_on(self.sources.facts):
+            log.info("dials prune: skipped, the dials are off")
+            return {**out, "dials_prune": "off"}
+        keep = self.facts_settings.dials_keep_days
+        with self.connect() as conn, transaction(conn):
+            dials = conn.execute("select worker.prune_dials(%s)", [keep]).fetchone()[0]  # type: ignore[index]
+        log.info(
+            "dials prune: %d leads' dials deleted, %d trimmed (kept %d days)",
+            dials.get("lead_dial_deleted", 0),
+            dials.get("lead_dial_trimmed", 0),
+            keep,
+        )
+        return {
+            **out,
+            "lead_dial_deleted": dials.get("lead_dial_deleted", 0),
+            "lead_dial_trimmed": dials.get("lead_dial_trimmed", 0),
+            "dials_keep_days": keep,
+        }
 
     def export_app_tables(self) -> dict[str, Any]:
         export = self.sources.exports

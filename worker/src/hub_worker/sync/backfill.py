@@ -11,6 +11,8 @@ How it runs:
 - Progress is kept in `sync_state` (lane facts, source `facts_backfill`): the window and the end of
   the last batch that committed. A rerun resumes after it; a finished backfill is not repeated
   unless `restart` is asked for. A batch that fails leaves the earlier batches in place.
+- With HUB_FACTS_DIALS=on each batch also replaces the stored dials of its own slice of time
+  (`lead_dial`, sync.facts); `--load-dials` is the cheaper first load of the dials.
 - Only counts are printed: no ids, names or text.
 """
 
@@ -25,7 +27,7 @@ import psycopg
 
 from hub_worker.db import bookkeeping
 from hub_worker.db.connection import Timeouts, transaction
-from hub_worker.sources.facts import ActivityRow, CallRow, LeadRow, PersonRow
+from hub_worker.sources.facts import ActivityRow, CallRow, LeadRow, PersonRow, dials_on
 from hub_worker.status_map import StatusMap
 from hub_worker.sync.facts import FactsReport, run_facts_sync
 from hub_worker.sync.settings import FactsSettings
@@ -79,8 +81,17 @@ class BatchSource:
     def india_lead_ids(self) -> set[str]:
         return set(self._snap.india_ids)
 
+    @property
+    def dials(self) -> bool:
+        """The base source's HUB_FACTS_DIALS: every dial of the batch with `kept` set."""
+        return dials_on(self._base)
+
     def calls(self, since: datetime | None) -> list[CallRow]:
         return self._base.calls_between(self.start, self.end)
+
+    def calls_window(self, since: datetime | None) -> tuple[datetime, datetime | None]:
+        """A batch reads [start, end): the facts run replaces the stored dials of that slice only."""
+        return (self.start, self.end)
 
     def activity(self, since: datetime | None) -> list[ActivityRow]:
         if self.activity_from is None or self.end <= self.activity_from:

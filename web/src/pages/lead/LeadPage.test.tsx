@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { AppError } from "../../api/errors";
-import type { AdvisorFactor, GapItem, LeadCard, LeadItem, NotEnrolled, NotEnrolledAssessment, OpenLead, PersonaPage, SkillGaps } from "../../api/types";
+import type { ActivityRow, AdvisorFactor, GapItem, LeadCard, LeadDial, LeadDials, LeadItem, NotEnrolled, NotEnrolledAssessment, OpenLead, PersonaPage, SkillGaps } from "../../api/types";
 import { writeGate } from "../../state/writeGate";
 import { ME, fakeApi, renderApp } from "../../test/fakes";
 
@@ -229,6 +229,170 @@ describe("the lead's calls: conversations listed, dial totals from the lead row"
     const data = lead({ situation: "Synthetic situation." });
     open({ ...data, insight: data.insight ? { ...data.insight, calls_since_analysis: 2 } : null });
     expect(await screen.findByTestId("calls-since")).toHaveTextContent("2 connected calls since the last analysis");
+  });
+});
+
+const attempt = (iso: string, over: Partial<LeadDial> = {}): LeadDial => ({
+  kind: "attempt",
+  call_id: null,
+  call_no: null,
+  started_at: iso,
+  duration_ms: 20_000,
+  connected: false,
+  pa_person_id: 41,
+  pa_name: "Synthetic Advisor 41",
+  analysis_state: null,
+  ...over,
+});
+
+const callRow = (n: number, iso: string, connected = true): LeadDial => ({
+  kind: "call",
+  call_id: `C-SYN-9-${n}`,
+  call_no: n,
+  started_at: iso,
+  duration_ms: connected ? 720_000 : 61_000,
+  connected,
+  pa_person_id: ME.person_id,
+  pa_name: ME.name,
+  analysis_state: "ready",
+});
+
+/** 29 rows: 26 dials, one a day from 26 Nov back, and three stored calls (one not marked connected). */
+function manyDials(listed = 29): LeadDials {
+  const rows: LeadDial[] = [];
+  for (let i = 0; i < 26; i++) rows.push(attempt(new Date(Date.UTC(2026, 10, 26, 5, 0) - i * 86_400_000).toISOString(), { duration_ms: i % 2 ? 0 : 20_000 }));
+  rows.push(callRow(3, "2026-11-28T06:00:00+00:00"), callRow(2, "2026-10-30T06:00:00+00:00", false), callRow(1, "2026-10-25T06:00:00+00:00"));
+  rows.sort((a, b) => b.started_at.localeCompare(a.started_at));
+  return { complete: true, kept_from: "2026-06-08", listed, rows };
+}
+
+function dialled(dials: LeadDials | undefined, calls = 29, connected = 3): OpenLead {
+  const data = lead({});
+  return { ...data, lead: { ...data.lead, calls, connected_calls: connected }, dials };
+}
+
+describe("every dialled call on the overview", () => {
+  it("lists every dial newest first with calls and dials", async () => {
+    open(dialled({ complete: true, kept_from: "2026-06-08", listed: 3, rows: [attempt("2026-12-02T04:41:05+00:00"), callRow(3, "2026-11-28T06:00:00+00:00"), attempt("2026-11-27T06:00:00+00:00", { duration_ms: 0, pa_name: null, pa_person_id: null })] }, 3, 1));
+    const section = await screen.findByTestId("lead-calls");
+    expect(within(section).getByRole("heading", { name: "Calls dialled" })).toBeInTheDocument();
+    const rows = within(section).getAllByTestId("dial-row");
+    expect(rows.map((r) => r.getAttribute("data-kind"))).toEqual(["attempt", "call", "attempt"]);
+    expect(rows[0]).toHaveTextContent("Not connectedLasted 20 s");
+    expect(rows[0]).toHaveTextContent("2 Dec, 10:11");
+    expect(rows[0]).toHaveTextContent("Nothing to analyse");
+    expect(rows[1]).toHaveTextContent("Call 3Connected, 12 min");
+    expect(rows[1]).toHaveTextContent("Analysed");
+    expect(rows[2]).toHaveTextContent("Not known");
+    expect(rows[2]).not.toHaveTextContent("Lasted");
+    expect(within(section).getByTestId("calls-note")).toHaveTextContent("All 3 calls dialled are listed, 1 connected, as the CRM counts them. Times are IST.");
+    expect(within(section).queryByTestId("dials-more")).not.toBeInTheDocument();
+    expect(within(section).queryByTestId("nmc-note")).not.toBeInTheDocument();
+  });
+
+  it("shows 20 then all, and back, without a request", async () => {
+    const api = open(dialled(manyDials()));
+    const section = await screen.findByTestId("lead-calls");
+    expect(within(section).getAllByTestId("dial-row")).toHaveLength(20);
+    const more = within(section).getByTestId("dials-more");
+    expect(more).toHaveTextContent("Show all 29 calls");
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    expect(more).toHaveAttribute("aria-controls", "lead-dials");
+    const before = api.calls.length;
+    more.focus();
+    fireEvent.click(more);
+    expect(within(section).getAllByTestId("dial-row")).toHaveLength(29);
+    expect(more).toHaveAttribute("aria-expanded", "true");
+    expect(more).toHaveTextContent("Show the latest 20");
+    expect(document.activeElement).toBe(more);
+    fireEvent.click(more);
+    expect(within(section).getAllByTestId("dial-row")).toHaveLength(20);
+    expect(api.calls.length).toBe(before);
+  });
+
+  it("filters to the calls with talk time and back, collapsed each time", async () => {
+    open(dialled(manyDials(437)));
+    const section = await screen.findByTestId("lead-calls");
+    const group = within(section).getByRole("group", { name: "Which calls to list" });
+    const all = within(group).getByRole("button", { name: "All calls (29 of 437)" });
+    const talk = within(group).getByRole("button", { name: "With talk time (3)" });
+    expect(all).toHaveAttribute("aria-pressed", "true");
+    expect(within(section).getByTestId("dials-more")).toHaveTextContent("Show the latest 29 calls");
+    fireEvent.click(within(section).getByTestId("dials-more"));
+    expect(within(section).getByText("The latest 29 are shown.")).toBeInTheDocument();
+    fireEvent.click(talk);
+    expect(talk).toHaveAttribute("aria-pressed", "true");
+    expect(within(section).getAllByTestId("dial-row").map((r) => r.getAttribute("data-kind"))).toEqual(["call", "call", "call"]);
+    expect(within(section).queryByTestId("dials-more")).not.toBeInTheDocument();
+    fireEvent.click(all);
+    expect(within(section).getAllByTestId("dial-row")).toHaveLength(20);
+  });
+
+  it("explains Not marked connected only when such a row is shown", async () => {
+    open(dialled(manyDials()));
+    const section = await screen.findByTestId("lead-calls");
+    expect(within(section).queryByTestId("nmc-note")).not.toBeInTheDocument(); // call 2 is row 28
+    fireEvent.click(within(section).getByTestId("dials-more"));
+    expect(within(section).getByTestId("nmc-note")).toHaveTextContent(
+      "Not marked connected: a minute or more of talk time that the CRM does not count as connected.",
+    );
+    expect(within(section).getByText("Not marked connected, 1 min")).toBeInTheDocument();
+  });
+
+  it("falls back to connected calls while the dials are not complete", async () => {
+    open(dialled({ ...manyDials(), complete: false }, 14, 3));
+    const section = await screen.findByTestId("lead-calls");
+    expect(within(section).getByRole("heading", { name: "Calls that connected" })).toBeInTheDocument();
+    expect(within(section).queryByTestId("dial-row")).not.toBeInTheDocument();
+    expect(within(section).getByTestId("calls-note")).toHaveTextContent("Calls that did not connect are not listed.");
+  });
+
+  it("falls back when the server sends no dials", async () => {
+    open(dialled(undefined, 14, 3));
+    const section = await screen.findByTestId("lead-calls");
+    expect(within(section).getByRole("heading", { name: "Calls that connected" })).toBeInTheDocument();
+    expect(within(section).getAllByRole("row")).toHaveLength(4);
+  });
+
+  it("footnote names the kept-from date when fewer are listed", async () => {
+    open(dialled(manyDials(), 31, 3));
+    expect(await screen.findByTestId("calls-note")).toHaveTextContent(
+      "29 of the 31 calls the CRM counts as dialled are listed, 3 connected. Calls that did not connect are kept from 8 Jun 2026; any others the CRM counts are not in its call log. Times are IST.",
+    );
+  });
+
+  it("says when nothing is listed yet", async () => {
+    open(dialled({ complete: true, kept_from: "2026-06-08", listed: 0, rows: [] }, 4, 0));
+    const section = await screen.findByTestId("lead-calls");
+    expect(section).toHaveTextContent("No dialled call is listed yet");
+    expect(within(section).getByTestId("calls-note")).toHaveTextContent("0 of the 4 calls");
+    open(dialled({ complete: true, kept_from: "2026-06-08", listed: 0, rows: [] }, 0, 0));
+    expect((await screen.findAllByText("No call yet")).length).toBeGreaterThan(0);
+  });
+});
+
+describe("activity day entries", () => {
+  it("activity shows day entries with title, times and PA words", async () => {
+    const day: ActivityRow = {
+      source: "salesforce",
+      source_id: "dials:2026-12-02",
+      occurred_at: "2026-12-02T18:29:59.999999+00:00",
+      kind: "attempts_day",
+      actor_person_id: null,
+      actor_name: null,
+      title: null,
+      detail: { dialled: 4, connected: 1, first_at: "2026-12-02T04:11:00+00:00", last_at: "2026-12-02T12:15:00+00:00", pa_count: 2, pa_unknown: true, pa_names: ["Synthetic Advisor A", "Synthetic Advisor B"] },
+    };
+    const odd: ActivityRow = { ...day, source_id: "dials:2026-12-01", occurred_at: "2026-12-01T18:29:59.999999+00:00", detail: { dialled: "x" } };
+    open(lead({}, { activity: { rows: [day, odd], next_cursor: null } }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Activity/ }));
+    const rows = await screen.findAllByTestId("activity-row");
+    expect(rows[0]).toHaveTextContent("4 calls dialled, 1 connected");
+    expect(rows[0]).toHaveTextContent("2 Dec, 09:41 to 17:45");
+    expect(rows[0]).not.toHaveTextContent("23:59");
+    expect(within(rows[0]!).getByTestId("day-pa")).toHaveTextContent("By Synthetic Advisor A and Synthetic Advisor B, plus a PA not known");
+    expect(rows[0]).toHaveTextContent("From the CRM");
+    expect(rows[1]).toHaveTextContent("Calls dialled"); // an odd detail: the generic entry
   });
 });
 

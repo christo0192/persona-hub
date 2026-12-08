@@ -146,12 +146,18 @@ class ActivityMapping:
         kind = data.get("kind")
         if kind not in ACTIVITY_KINDS:
             raise _err(f"{what}.kind must be one of {', '.join(ACTIVITY_KINDS)}")
+        if kind == "attempts_day":
+            # the day entries of the Activity tab are computed from the calls source (lead_dial)
+            raise _err(f"{what}.kind attempts_day is not allowed: attempts come from the calls source")
         source = data.get("source", "salesforce")
         if source not in ACTIVITY_SOURCES:
             raise _err(f"{what}.source must be one of {', '.join(ACTIVITY_SOURCES)}")
         prefix = data.get("id_prefix", "") or ""
         if not isinstance(prefix, str) or not _PREFIX_RE.fullmatch(prefix):
             raise _err(f"{what}.id_prefix must be up to 20 of letters, digits and _ : . -")
+        if prefix.startswith("dials:"):
+            # source ids starting dials: belong to the computed day entries (private.dial_days)
+            raise _err(f"{what}.id_prefix may not start with dials: (the computed day entries use it)")
         via = data.get("lead_key_via_lookup", False)
         if not isinstance(via, bool):
             raise _err(f"{what}.lead_key_via_lookup must be true or false")

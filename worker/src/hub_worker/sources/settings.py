@@ -170,6 +170,11 @@ class FactsQuerySettings:
     # connected for 3 minutes, or lasted at least call_keep_min_ms; `all` keeps every dial
     calls_keep: str = "talked"
     call_keep_min_ms: int = CALL_KEEP_MIN_MS_DEFAULT
+    # HUB_FACTS_DIALS (on by default in the environment; off when the settings are built in code):
+    # the calls queries hand over every dial with a `kept` column and the facts sync keeps the
+    # unconnected ones in `lead_dial`. Off: the calls SQL is exactly as before. In code, unset
+    # (None) is off too; the database tests' fixture may run a module with it on, never a False.
+    dials: bool | None = None
 
     @property
     def call_keep(self) -> CallKeep:
@@ -188,6 +193,16 @@ def load_facts_query_settings(env: Mapping[str, str] | None = None) -> FactsQuer
         raise ConfigError(f"HUB_FACTS_CALLS_KEEP must be one of {', '.join(CALLS_KEEP_MODES)}, got {mode!r}")
     min_ms = _int(env, "HUB_FACTS_CALL_KEEP_MIN_MS", CALL_KEEP_MIN_MS_DEFAULT, 0, CALL_KEEP_MIN_MS_MAX)
     qualify_ms = _int(env, "HUB_QUALIFY_MS", 300_000, 1, 3_600_000)
+    dials_raw = (_get(env, "HUB_FACTS_DIALS", None) or "").strip().lower()
+    if dials_raw not in ("", "on", "off"):
+        raise ConfigError(f"HUB_FACTS_DIALS must be on or off, got {dials_raw!r}")
+    if dials_raw == "on" and mode == "all":
+        raise ConfigError(
+            "HUB_FACTS_DIALS=on needs HUB_FACTS_CALLS_KEEP=talked: with all, every dial is a call row "
+            "already and the dials have no meaning"
+        )
+    # unset: on, except with HUB_FACTS_CALLS_KEEP=all (every dial is a call row then)
+    dials = dials_raw == "on" or (dials_raw == "" and mode != "all")
     if min_ms > qualify_ms:
         raise ConfigError(
             f"HUB_FACTS_CALL_KEEP_MIN_MS ({min_ms}) may not be above HUB_QUALIFY_MS ({qualify_ms}): a call "
@@ -201,4 +216,5 @@ def load_facts_query_settings(env: Mapping[str, str] | None = None) -> FactsQuer
         activity_backfill_days=_int(env, "HUB_FACTS_ACTIVITY_BACKFILL_D", 90, 1, 730),
         calls_keep=mode,
         call_keep_min_ms=min_ms,
+        dials=dials,
     )

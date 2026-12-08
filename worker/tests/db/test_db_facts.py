@@ -789,3 +789,26 @@ def test_settings_batch_size_does_not_change_the_result(wconn, su, status_map):
     )
     assert su.execute("select count(*) from private.lead").fetchone()[0] == 25
     assert su.execute("select count(*) from private.india_lead_id").fetchone()[0] == 25
+
+
+def test_the_dials_mode_never_overrides_an_explicit_setting(facts_dials, example_dir):
+    """This module runs with the dials off and on; a source built with the dials set either way
+    keeps that setting, only an unset one follows the mode."""
+    from fakes.fake_bigquery import FakeBigQuery
+
+    from hub_worker.sources.bigquery_facts import BigQueryFactsSource
+    from hub_worker.sources.bq_runner import BigQueryRunner
+    from hub_worker.sources.facts_config import FactsSourcesConfig
+    from hub_worker.sources.settings import FactsQuerySettings
+
+    on = facts_dials == "on"
+    assert InMemoryFactsSource(dials_enabled=False).dials is False
+    assert InMemoryFactsSource(dials_enabled=True).dials is True
+    assert InMemoryFactsSource().dials is on
+    config = FactsSourcesConfig.load(example_dir)
+
+    def bq(dials):
+        runner = BigQueryRunner(FakeBigQuery(respond=lambda sql, params: []), "US", 10**9, 10**10)
+        return BigQueryFactsSource(config, runner, FactsQuerySettings(dials=dials), now=lambda: NOW)
+
+    assert bq(False).dials is False and bq(True).dials is True and bq(None).dials is on

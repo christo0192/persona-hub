@@ -5,9 +5,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 
-from hub_worker.sources.facts import ActivityRow, CallKeep, CallRow, LeadRow, PersonRow, keep_calls
+from hub_worker.sources.facts import ActivityRow, CallKeep, CallRow, LeadRow, PersonRow, keep_calls, mark_kept
 from hub_worker.sources.transcripts import TranscriptKey, TranscriptRow, TranscriptText
 
 
@@ -86,7 +86,8 @@ class InMemoryFactsSource:
 
     Calls obey `call_keep` exactly as the BigQuery queries do (`keep_calls`): by default only
     calls that connected or lasted long enough are handed over; `CallKeep("all")` hands over every
-    dial."""
+    dial. With `dials` (HUB_FACTS_DIALS=on) every dial is handed over with `kept` set by the same
+    rule on the same row (`mark_kept`), as the BigQuery queries then do."""
 
     people_rows: list[PersonRow] = field(default_factory=list)
     lead_rows: list[LeadRow] = field(default_factory=list)
@@ -96,10 +97,15 @@ class InMemoryFactsSource:
     # leads outside the working set that a direct lookup still finds (old leads called again)
     archive_rows: list[LeadRow] = field(default_factory=list)
     call_keep: CallKeep = field(default_factory=CallKeep)
+    # HUB_FACTS_DIALS: off (unset, the default here, or False) hands over kept calls only, as
+    # before; unset (None) lets the database tests' fixture run a module with the dials on too,
+    # while an explicit False always stays off
+    dials_enabled: bool | None = None
     fail_on: str | None = None  # name of a method that raises, to test a failing source
     calls_since: list[datetime | None] = field(default_factory=list)
     activity_since: list[datetime | None] = field(default_factory=list)
     lookups: list[tuple[str, ...]] = field(default_factory=list)
+    dial_loads: list[tuple[tuple[str, ...], datetime]] = field(default_factory=list)
 
     def _check(self, name: str) -> None:
         if self.fail_on == name:
@@ -119,11 +125,22 @@ class InMemoryFactsSource:
             return set(self.india_ids)
         return {r.lead_id for r in self.lead_rows} | {r.lead_id for r in self.archive_rows}
 
+    @property
+    def dials(self) -> bool:
+        """Every dial is handed over with `kept` set (never with `CallKeep("all")`)."""
+        return bool(self.dials_enabled) and not self.call_keep.keeps_all
+
+    def _handed_over(self, rows: list[CallRow]) -> list[CallRow]:
+        return mark_kept(rows, self.call_keep) if self.dials else keep_calls(rows, self.call_keep)
+
     def calls(self, since: datetime | None) -> list[CallRow]:
         self._check("calls")
         self.calls_since.append(since)
         rows = [c for c in self.call_rows if since is None or c.started_at >= since]
-        return keep_calls(rows, self.call_keep)
+        return self._handed_over(rows)
+
+    def calls_window(self, since: datetime | None) -> tuple[datetime, datetime | None]:
+        return (since if since is not None else datetime(1970, 1, 1, tzinfo=UTC), None)
 
     def activity(self, since: datetime | None) -> list[ActivityRow]:
         self._check("activity")
@@ -141,4 +158,15 @@ class InMemoryFactsSource:
     def lookup_calls(self, lead_ids: Iterable[str]) -> list[CallRow]:
         self._check("lookup_calls")
         wanted = set(lead_ids)
-        return keep_calls([c for c in self.call_rows if c.lead_id in wanted], self.call_keep)
+        return self._handed_over([c for c in self.call_rows if c.lead_id in wanted])
+
+    def dials_load(self, lead_ids: Iterable[str], cutoff: datetime) -> list[CallRow]:
+        """The first load of the dials (`--load-dials`): every dial of the given leads from
+        `cutoff`, with `kept` set, as one BigQuery query per chunk of leads."""
+        self._check("dials_load")
+        wanted = tuple(sorted(set(lead_ids)))
+        self.dial_loads.append((wanted, cutoff))
+        ids = set(wanted)
+        return mark_kept(
+            [c for c in self.call_rows if c.lead_id in ids and c.started_at >= cutoff], self.call_keep
+        )

@@ -277,7 +277,14 @@ Then, **in this order** (each step is cheaper to undo than the next):
 
    Numbers already written into promises (`promise.call_no`) and into analysis cards keep the
    number they were written with.
-4. **Move to the paid plan.** Then set `HUB_DB_SIZE_LIMIT_MB` to the new plan's limit.
+4. **Keep fewer dials.** The dials without a call row (`private.lead_dial`, one packed row a lead,
+   about 30 MB for six months) shrink with `HUB_FACTS_DIALS_KEEP_DAYS` (default 183, allowed 30
+   to 730; 90 days is about half: the next nightly prune trims them) or
+   `HUB_FACTS_DIALS_MAX_PER_LEAD` (default 400; applied as each lead's row is next written). To
+   free all of it at once: `HUB_FACTS_DIALS=off` (the next facts run marks them not loaded, and
+   the lead page shows the stored calls only), then as the administrator
+   `truncate private.lead_dial;`. Switching them on again needs `--load-dials --restart`.
+5. **Move to the paid plan.** Then set `HUB_DB_SIZE_LIMIT_MB` to the new plan's limit.
 
 **Deleting does not shrink the measured size by itself.** Postgres reuses the space of deleted
 rows for new rows, so growth stops, but the files (and `pg_database_size`) only get smaller

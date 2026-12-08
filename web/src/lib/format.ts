@@ -67,6 +67,12 @@ export function timeIst(ts: string | Date): string {
   return `${p.hour}:${p.minute}`;
 }
 
+/** "14:05:09" in IST for a timestamp (two calls in the same minute). */
+export function timeIstSec(ts: string | Date): string {
+  const p = parts(typeof ts === "string" ? new Date(ts) : ts, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+  return `${p.hour}:${p.minute}:${p.second}`;
+}
+
 /** The IST calendar date of a timestamp, as "2026-12-02". */
 export function istDate(ts: string | Date): string {
   const p = parts(typeof ts === "string" ? new Date(ts) : ts, { year: "numeric", month: "2-digit", day: "2-digit" });

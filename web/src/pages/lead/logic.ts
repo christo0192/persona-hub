@@ -14,6 +14,8 @@ import type {
   GapSource,
   LeadCall,
   LeadCard,
+  LeadDial,
+  LeadDials,
   LeadItem,
   LeadPromise,
   LeadStory,
@@ -29,7 +31,7 @@ import type {
   QuoteSpeaker,
   SkillGaps,
 } from "../../api/types";
-import { daysBetween, fmt, istDate, pl, shortDay, shortDayOf } from "../../lib/format";
+import { daysBetween, fmt, istDate, pl, shortDay, shortDayOf, timeIst, timeIstSec } from "../../lib/format";
 import type { Tone } from "../../lib/labels";
 
 // ---------------------------------------------------------------------------
@@ -43,6 +45,196 @@ export const CALL_LIST_LIMIT = 20;
 
 export function callsNote(dialled: number, connected: number): string {
   return `Calls that did not connect are not listed. In all, the CRM counts ${fmt(dialled)} ${pl(dialled, "call")} dialled, ${fmt(connected)} connected.`;
+}
+
+// ---------------------------------------------------------------------------
+// Every dialled call (docs/api.md "Every dialled call"): with `dials` complete the server sends the
+// stored calls and the dials that have no call row, merged and newest first. The page lists them
+// 20 at a time, can narrow them to the calls with talk time, explains "Not marked connected", and
+// sets what is listed against the CRM's own count. Times are IST.
+// ---------------------------------------------------------------------------
+
+/** The rows shown before "Show all". */
+export const DIAL_LIST_FIRST = 20;
+
+export type DialFilter = "all" | "talk";
+
+/** True when the server sent every dial: otherwise the page shows the stored calls as before. */
+export function dialsComplete(d: LeadDials | null | undefined): d is LeadDials {
+  return !!d && d.complete === true && Array.isArray(d.rows);
+}
+
+/** "8 Jun 2026" for a server date string. */
+function dayYear(isoDate: string): string {
+  return `${shortDay(isoDate)} ${isoDate.slice(0, 4)}`;
+}
+
+/**
+ * The footnote under the list: what is listed against the CRM's counts (`dialled` and `connected`,
+ * from the lead row), or null when there is nothing to say (no call dialled and none listed).
+ */
+export function dialsNote(dialled: number, connected: number, listed: number, keptFrom: string | null): string | null {
+  if (dialled === 0 && listed === 0) return null;
+  if (listed === dialled) {
+    if (dialled === 1) return `The 1 call dialled is listed, ${connected > 0 ? "connected" : "not connected"}, as the CRM counts it. Times are IST.`;
+    return `All ${fmt(dialled)} calls dialled are listed, ${fmt(connected)} connected, as the CRM counts them. Times are IST.`;
+  }
+  if (listed < dialled) {
+    const kept = keptFrom ? ` Calls that did not connect are kept from ${dayYear(keptFrom)}; any others the CRM counts are not in its call log.` : "";
+    return `${fmt(listed)} of the ${fmt(dialled)} calls the CRM counts as dialled are listed, ${fmt(connected)} connected.${kept} Times are IST.`;
+  }
+  return `${fmt(listed)} ${pl(listed, "call is", "calls are")} listed. The CRM's own count is ${fmt(dialled)} dialled, ${fmt(connected)} connected. Times are IST.`;
+}
+
+/** The line under "Not marked connected" rows. */
+export const NOT_MARKED_CONNECTED_NOTE = "Not marked connected: a minute or more of talk time that the CRM does not count as connected.";
+
+export interface DialWords {
+  /** "Call 3", "Call" or "Not connected" */
+  main: string;
+  /** "Connected, 12 min", "Not marked connected, 1 min", "Lasted 20 s", or null */
+  second: string | null;
+  /** the row is a stored call the CRM does not mark as connected */
+  notMarked: boolean;
+}
+
+/**
+ * A dial's length: under a minute in whole seconds rounded down, so a dial that did not last a
+ * minute never reads "1 min" (a minute or more makes a stored call); "" when under a second or
+ * unknown.
+ */
+function dialLength(ms: number | null | undefined): string {
+  if (ms == null || ms < 1000) return "";
+  return ms < 60_000 ? `${Math.floor(ms / 1000)} s` : duration(ms);
+}
+
+/** The Call cell of one row. */
+export function dialCallWords(r: Pick<LeadDial, "kind" | "call_no" | "connected" | "duration_ms">): DialWords {
+  if (r.kind === "attempt") {
+    const d = dialLength(r.duration_ms);
+    return { main: "Not connected", second: d ? `Lasted ${d}` : null, notMarked: false };
+  }
+  const d = duration(r.duration_ms);
+  const state = r.connected ? "Connected" : "Not marked connected";
+  return { main: r.call_no != null ? `Call ${r.call_no}` : "Call", second: [state, d].filter(Boolean).join(", "), notMarked: !r.connected };
+}
+
+/** For each row: whether another row falls in the same IST minute (both then show seconds). */
+export function sameMinute(rows: Pick<LeadDial, "started_at">[]): boolean[] {
+  const minute = (iso: string) => `${istDate(iso)} ${timeIst(iso)}`;
+  const counts = new Map<string, number>();
+  for (const r of rows) counts.set(minute(r.started_at), (counts.get(minute(r.started_at)) ?? 0) + 1);
+  return rows.map((r) => (counts.get(minute(r.started_at)) ?? 0) > 1);
+}
+
+/** "2 Dec, 10:02", or "2 Dec, 10:02:05" when another row shares the minute. */
+export function dialWhen(iso: string, withSeconds: boolean): string {
+  return `${shortDayOf(iso)}, ${withSeconds ? timeIstSec(iso) : timeIst(iso)}`;
+}
+
+export interface DialListView {
+  /** the rows of the chosen filter that are shown now */
+  rows: LeadDial[];
+  /** seconds shown for these rows (same order as `rows`) */
+  seconds: boolean[];
+  /** the filter buttons, or null when only one kind of row is listed */
+  filter: { all: string; talk: string } | null;
+  /** "Show all 29 calls" / "Show the latest 400 calls" / "Show the latest 20", or null */
+  more: string | null;
+  /** "The latest 400 are shown." when expanded and the server holds more than it sent */
+  latestNote: string | null;
+  /** a "Not marked connected" row is shown */
+  notMarkedShown: boolean;
+}
+
+/** What the list shows for a filter and the expanded state. */
+export function dialListView(d: LeadDials, filter: DialFilter, expanded: boolean): DialListView {
+  const all = d.rows;
+  const calls = all.filter((r) => r.kind === "call");
+  const chosen = filter === "talk" ? calls : all;
+  const sentAll = d.listed <= all.length;
+  const allSeconds = sameMinute(all);
+  const seconds = new Map(all.map((r, i) => [r, allSeconds[i] ?? false]));
+  const rows = expanded ? chosen : chosen.slice(0, DIAL_LIST_FIRST);
+  const both = calls.length > 0 && calls.length < all.length;
+  let more: string | null = null;
+  if (chosen.length > DIAL_LIST_FIRST) {
+    if (expanded) more = `Show the latest ${fmt(DIAL_LIST_FIRST)}`;
+    else more = sentAll ? `Show all ${fmt(chosen.length)} calls` : `Show the latest ${fmt(chosen.length)} calls`;
+  }
+  return {
+    rows,
+    seconds: rows.map((r) => seconds.get(r) ?? false),
+    filter: both
+      ? {
+          all: sentAll ? `All calls (${fmt(all.length)})` : `All calls (${fmt(all.length)} of ${fmt(d.listed)})`,
+          talk: `With talk time (${fmt(calls.length)})`,
+        }
+      : null,
+    more,
+    latestNote: expanded && !sentAll ? `The latest ${fmt(all.length)} are shown.` : null,
+    notMarkedShown: rows.some((r) => r.kind === "call" && !r.connected),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The Activity tab's day entries (kind attempts_day, computed by the server from the dials)
+// ---------------------------------------------------------------------------
+
+/** "1 call dialled, connected", "3 calls dialled, none connected", "4 calls dialled, 1 connected". */
+export function dayTitle(dialled: number, connected: number): string {
+  if (dialled === 1) return `1 call dialled, ${connected > 0 ? "connected" : "not connected"}`;
+  return `${fmt(dialled)} calls dialled, ${connected > 0 ? `${fmt(connected)} connected` : "none connected"}`;
+}
+
+/** "2 Dec, 09:41 to 17:45", or "2 Dec, 09:41" when both fall in the same minute. */
+export function dayTimes(first: string, last: string): string {
+  const a = timeIst(first);
+  const b = timeIst(last);
+  return istDate(first) === istDate(last) && a === b ? `${shortDayOf(first)}, ${a}` : `${shortDayOf(first)}, ${a} to ${b}`;
+}
+
+function joinNames(names: string[]): string {
+  if (names.length <= 1) return names.join("");
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/** "By Asha R and Vikram S", "By A, B, C and 2 more", "PA not known"; ", plus a PA not known" when
+ * some dials that day had no known PA. `count` is the number of known PAs, `names` up to 3. */
+export function paWords(names: string[], count: number, unknown: boolean): string {
+  const known = names.slice(0, 3);
+  if (count <= 0 || !known.length) return "PA not known";
+  const extra = count - known.length;
+  const words = extra > 0 ? `By ${known.join(", ")} and ${fmt(extra)} more` : `By ${joinNames(known)}`;
+  return unknown ? `${words}, plus a PA not known` : words;
+}
+
+export interface DayEntryView {
+  title: string;
+  meta: string;
+  pa: string;
+}
+
+function num(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+/** The words of a day entry, or null when its detail is missing or odd (the page then shows the
+ * generic entry). */
+export function dayEntryView(detail: Record<string, unknown> | null | undefined): DayEntryView | null {
+  if (!detail || typeof detail !== "object") return null;
+  const dialled = num(detail.dialled);
+  const connected = num(detail.connected);
+  const first = typeof detail.first_at === "string" ? detail.first_at : null;
+  const last = typeof detail.last_at === "string" ? detail.last_at : null;
+  if (dialled == null || dialled < 1 || connected == null || !first || !last) return null;
+  if (Number.isNaN(Date.parse(first)) || Number.isNaN(Date.parse(last))) return null;
+  const names = Array.isArray(detail.pa_names) ? detail.pa_names.filter((n): n is string => typeof n === "string" && n.trim() !== "") : [];
+  return {
+    title: dayTitle(dialled, connected),
+    meta: dayTimes(first, last),
+    pa: paWords(names, num(detail.pa_count) ?? 0, detail.pa_unknown === true),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +402,7 @@ export const ACTIVITY_KIND: Record<string, string> = {
   email: "Email",
   status_change: "Status changed",
   owner_change: "Owner changed",
-  attempts_day: "Call attempts",
+  attempts_day: "Calls dialled",
   persona_change: "Persona changed",
 };
 

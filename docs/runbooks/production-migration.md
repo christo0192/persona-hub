@@ -58,3 +58,42 @@ Use this if the migration applied but breaks the app.
 4. If a down file cannot undo it (data was rewritten), restore from the dump:
    [database-restore.md](database-restore.md), "From your own dump".
 5. Revert the migration's commit on `main` so the next deploy does not apply it again.
+
+## Every dialled call (migration 20261212001900_lead_dials)
+
+This change has a data step after the migration: the first load of the dials. In this order:
+
+1. **Before.** `python -m hub_worker --check` on the worker machine: the facts source's activity
+   kinds must not include `attempts_day` (a mapping of that kind is refused anyway). In the
+   Supabase SQL editor, `select kind, count(*) from private.activity_event group by kind`: no
+   `attempts_day` rows (they would show twice). Then the load's bytes, which read nothing:
+   `python -m hub_worker --load-dials --dry-run` (about one scan of the call view a chunk). Tell
+   the owner the load's bytes before it runs: it is a production load counted against the
+   one-shot process cap (`HUB_BQ_TOTAL_MAX_BYTES`).
+2. **Migration up** (this runbook, "Apply"). The API then sends `dials.complete = false` and the
+   lead page looks exactly as before. Its number sorts after `20261211001800_prune_seen`, which
+   production already has: `migrate.py` refuses a pending file older than the newest applied one.
+3. **Deploy the web app.** It handles `dials` absent, not complete and complete.
+4. **Deploy the worker** (`HUB_FACTS_DIALS=on` by default). Its facts runs start keeping the dials
+   of each window they read; the page still shows the stored calls only.
+5. **The first load**, in a gap between facts runs (after the 20:00 run, or before 08:00 IST):
+   hold the worker (`/data/HOLD`, then restart the machine so the lock is free), then through
+   `hub-run`: `python -m hub_worker --load-dials` (default `--chunk-leads 20000`, about 400 MB of
+   memory a chunk; `--chunk-leads 10000` if memory is short). It prints one line a chunk; when it
+   says complete, remove the hold and start the worker (or let the monitor start it). A failed
+   chunk keeps the chunks before it: run it again to resume. If the worker ran in between and the
+   leads changed, the resume refuses (exit 1, "the leads changed since this load started"): run
+   `python -m hub_worker --load-dials --restart`.
+6. **Check.** The loader's lines (dials a lead, `kept_not_stored`, durations: values that never
+   pass 1,000 would mean seconds, not milliseconds: stop and ask the owner); the next facts run's
+   `dials_*` counts and `db_size` in `sync_run.rows`;
+   `select pg_size_pretty(pg_total_relation_size('private.lead_dial'))`; and a lead the owner
+   knows, on the page.
+
+**Roll back.** `HUB_FACTS_DIALS=off` in the worker's settings: the next facts run marks the dials
+not loaded and the page falls back to the stored calls at once, and the nightly prune stops
+calling `worker.prune_dials`. The down migration drops the table, the view and the three
+functions, deletes the `sync_state` rows `facts` / `dials` and `facts` / `dials_load`, and puts
+back `api.open_lead` version 4 and `private.activity_page` version 1. Switching the dials on
+again needs a new load: `--load-dials --restart` after the setting alone, `--load-dials` after the
+down migration and a new up (which starts with the dials not loaded).

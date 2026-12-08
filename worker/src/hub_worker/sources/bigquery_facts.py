@@ -11,6 +11,10 @@ Source rules applied here, in SQL:
 - with HUB_FACTS_CALLS_KEEP=talked (the default) only calls that connected, connected for 3
   minutes, or lasted at least HUB_FACTS_CALL_KEEP_MIN_MS are returned (`KEEP_TALKED`, judged on
   the one row chosen per call id); unanswered dials never leave BigQuery. `all` returns every dial;
+- with HUB_FACTS_DIALS=on (the default) and `talked`, the two calls queries return every dial
+  instead, with the same rule as a `kept` column judged on the same chosen row (`KEPT_COLUMN`):
+  the same columns are read, so the same bytes are scanned; the facts sync stores the kept calls
+  as before and packs the rest into `lead_dial`. `dials_load_sql` is the one-shot first load;
 - only the columns the facts need are read.
 
 The rest (one row per lead, enrolment from the sale date, owner matching, status mapping) is the
@@ -45,6 +49,8 @@ from hub_worker.sources.facts_config import ActivityMapping, FactsSourcesConfig
 from hub_worker.sources.settings import FactsQuerySettings
 
 ID_CHUNK = 50_000
+# the loader's default chunk (`--load-dials --chunk-leads`), the size of the dry run's sample
+DIALS_LOAD_SAMPLE_IDS = 20_000
 FUTURE_SLACK_HOURS = 1
 TALKED = CallKeep()  # the default rule: calls that connected or lasted long enough
 
@@ -182,12 +188,32 @@ KEEP_TALKED = (
 )
 
 
-def _one_per_call(keep: CallKeep) -> str:
-    return _ONE_PER_CALL if keep.keeps_all else f"{_ONE_PER_CALL}\n  AND {KEEP_TALKED}"
+# HUB_FACTS_DIALS=on: the same rule as a column instead of a filter. QUALIFY keeps one row per
+# call id as before, and `kept` is evaluated on that row, so a call id is judged exactly as with the
+# rule in QUALIFY. It names only columns `_CALL_COLUMNS` already reads (BigQuery bills the columns
+# a query references), so the scan is the same.
+KEPT_COLUMN = f"{KEEP_TALKED} AS kept"
+
+
+def _call_columns(dials: bool) -> str:
+    return f"{_CALL_COLUMNS},\n       {KEPT_COLUMN}" if dials else _CALL_COLUMNS
+
+
+def _one_per_call(keep: CallKeep, dials: bool = False) -> str:
+    if keep.keeps_all or dials:
+        return _ONE_PER_CALL
+    return f"{_ONE_PER_CALL}\n  AND {KEEP_TALKED}"
+
+
+def dials_apply(keep: CallKeep, dials: bool | None) -> bool:
+    """The dials form is used only with `talked`: with `all` every dial is a call row already.
+    Unset (None) is off."""
+    return bool(dials) and not keep.keeps_all
 
 
 def keep_params(keep: CallKeep) -> list[Param]:
-    """The parameters the calls queries need for `keep` (none for `all`)."""
+    """The parameters the calls queries need for `keep` (none for `all`; with the dials on the
+    rule is in the `kept` column and needs the same one)."""
     return [] if keep.keeps_all else [Param("keep_min_ms", "INT64", keep.min_ms)]
 
 
@@ -198,10 +224,12 @@ def _india_cte(cfg: FactsSourcesConfig) -> str:
 """
 
 
-def calls_sql(cfg: FactsSourcesConfig, *, india_ids: bool = False, keep: CallKeep = TALKED) -> str:
+def calls_sql(
+    cfg: FactsSourcesConfig, *, india_ids: bool = False, keep: CallKeep = TALKED, dials: bool = False
+) -> str:
     """Calls of India leads made from @since (and before @until when it is set), one row per call
     id, only the calls `keep` keeps (`talked` needs @keep_min_ms; `all` is the query without the
-    rule).
+    rule). With `dials` (and `talked`): every dial, with the rule as the `kept` column.
 
     The call master is restricted to the leads view's ids: by a join on the view, or, with
     `india_ids`, by the array @india of the ids this run's leads read already returned (the same
@@ -210,25 +238,42 @@ def calls_sql(cfg: FactsSourcesConfig, *, india_ids: bool = False, keep: CallKee
         head, join = "", "\nWHERE CAST(cm.lead_email AS STRING) IN UNNEST(@india)\n  AND "
     else:
         head, join = _india_cte(cfg), "\nJOIN india ON india.lead_id = CAST(cm.lead_email AS STRING)\nWHERE "
-    return f"""{head}SELECT {_CALL_COLUMNS}
+    dials = dials_apply(keep, dials)
+    return f"""{head}SELECT {_call_columns(dials)}
 FROM `{cfg.calls}` cm{join}cm.call_id IS NOT NULL
   AND cm.activity_date >= DATE(@since, @zone)
   AND cm.activity_date_time >= DATETIME(@since, @zone)
   AND (@until IS NULL OR cm.activity_date_time < DATETIME(@until, @zone))
   AND {_NOT_AHEAD}
-{_one_per_call(keep)}
+{_one_per_call(keep, dials)}
 """
 
 
-def lookup_calls_sql(cfg: FactsSourcesConfig, *, keep: CallKeep = TALKED) -> str:
+def lookup_calls_sql(cfg: FactsSourcesConfig, *, keep: CallKeep = TALKED, dials: bool = False) -> str:
     """Every call of the given leads (already known India leads), whenever made, one row per call
-    id, only the calls `keep` keeps."""
-    return f"""SELECT {_CALL_COLUMNS}
+    id, only the calls `keep` keeps. With `dials` (and `talked`): every dial, with `kept`."""
+    dials = dials_apply(keep, dials)
+    return f"""SELECT {_call_columns(dials)}
 FROM `{cfg.calls}` cm
 WHERE cm.call_id IS NOT NULL
   AND CAST(cm.lead_email AS STRING) IN UNNEST(@ids)
   AND {_NOT_AHEAD}
-{_one_per_call(keep)}
+{_one_per_call(keep, dials)}
+"""
+
+
+def dials_load_sql(cfg: FactsSourcesConfig) -> str:
+    """The first load of the dials (`--load-dials`): every dial of the leads @ids made from
+    @cutoff, one row per call id, with `kept` (needs @keep_min_ms). The call view is not
+    partitioned, so one query scans it once (about the bytes of one calls query)."""
+    return f"""SELECT {_call_columns(True)}
+FROM `{cfg.calls}` cm
+WHERE cm.call_id IS NOT NULL
+  AND CAST(cm.lead_email AS STRING) IN UNNEST(@ids)
+  AND cm.activity_date >= DATE(@cutoff, @zone)
+  AND cm.activity_date_time >= DATETIME(@cutoff, @zone)
+  AND {_NOT_AHEAD}
+{_ONE_PER_CALL}
 """
 
 
@@ -368,6 +413,7 @@ def call_from_row(r: dict[str, Any]) -> CallRow | None:
     if started is None or call_id is None or lead_id is None:
         return None
     duration = _int(r.get("duration_ms"))
+    kept = r.get("kept", True)  # no `kept` column (the dials are off): every row is a kept call
     return CallRow(
         call_id=call_id,
         lead_id=lead_id,
@@ -377,6 +423,7 @@ def call_from_row(r: dict[str, Any]) -> CallRow | None:
         connected_3min=_bool(r.get("connected_3min")),
         pa_name=_text(r.get("pa_name")),
         pa_email=_text(r.get("pa_email")),
+        kept=True if kept is None else _bool(kept),
     )
 
 
@@ -460,11 +507,22 @@ class BigQueryFactsSource:
         return self.runner.take_stats()
 
     def describe(self) -> dict[str, Any]:
-        return {**self.config.describe(), "calls_keep": self.settings.calls_keep}
+        out = {**self.config.describe(), "calls_keep": self.settings.calls_keep}
+        if self.dials:
+            out["dials"] = "on"
+        return out
 
     @property
     def call_keep(self) -> CallKeep:
         return self.settings.call_keep
+
+    @property
+    def dials(self) -> bool:
+        """HUB_FACTS_DIALS=on with `talked`: the calls queries hand over every dial with `kept`."""
+        return dials_apply(self.call_keep, self.settings.dials)
+
+    def calls_window(self, since: datetime | None) -> tuple[datetime, datetime | None]:
+        return (since if since is not None else self.window_start(), None)
 
     # ------------------------------------------------------------ FactsSource
     def people(self) -> list[PersonRow]:
@@ -512,7 +570,8 @@ class BigQueryFactsSource:
             *india,
             *keep_params(keep),
         ]
-        rows = self.runner.query(name, calls_sql(self.config, india_ids=bool(india), keep=keep), params)
+        sql = calls_sql(self.config, india_ids=bool(india), keep=keep, dials=self.dials)
+        rows = self.runner.query(name, sql, params)
         return [c for r in rows if (c := call_from_row(r)) is not None]
 
     def calls(self, since: datetime | None) -> list[CallRow]:
@@ -564,10 +623,28 @@ class BigQueryFactsSource:
         for i in range(0, len(wanted), ID_CHUNK):
             params = [self._zone(), Param("ids", "STRING", wanted[i : i + ID_CHUNK], array=True)]
             rows = self.runner.query(
-                "lookup_calls", lookup_calls_sql(self.config, keep=keep), [*params, *keep_params(keep)]
+                "lookup_calls",
+                lookup_calls_sql(self.config, keep=keep, dials=self.dials),
+                [*params, *keep_params(keep)],
             )
             out.extend(c for r in rows if (c := call_from_row(r)) is not None)
         return out
+
+    def dials_load_params(self, lead_ids: Sequence[str], cutoff: datetime) -> list[Param]:
+        return [
+            self._zone(),
+            Param("ids", "STRING", list(lead_ids), array=True),
+            Param("cutoff", "TIMESTAMP", cutoff),
+            Param("keep_min_ms", "INT64", self.call_keep.min_ms),
+        ]
+
+    def dials_load(self, lead_ids: Iterable[str], cutoff: datetime) -> list[CallRow]:
+        """The first load of the dials: one query for the given leads (one chunk of the loader)."""
+        wanted = sorted({i for i in lead_ids if i})
+        rows = self.runner.query(
+            "dials_load", dials_load_sql(self.config), self.dials_load_params(wanted, cutoff)
+        )
+        return [c for r in rows if (c := call_from_row(r)) is not None]
 
     # ------------------------------------------------------------ dry runs (bytes only)
     def planned_queries(self, sample_ids: int = 200_000) -> list[tuple[str, str, list[Param]]]:
@@ -582,20 +659,25 @@ class BigQueryFactsSource:
         since_date = Param("since_date", "DATE", start.date())
         keep = self.call_keep
         kp = keep_params(keep)
+        dials = self.dials
         out: list[tuple[str, str, list[Param]]] = [
             ("people", people_sql(self.config), [active]),
             ("leads", leads_sql(self.config), [*self._lead_params(), since_date]),
             ("india_ids", india_ids_sql(self.config), []),
-            ("calls", calls_sql(self.config, india_ids=True, keep=keep),
+            ("calls", calls_sql(self.config, india_ids=True, keep=keep, dials=dials),
              [self._zone(), *recent, *sample, *kp]),
-            ("calls_joined", calls_sql(self.config, keep=keep), [self._zone(), *recent, *kp]),
-            ("calls_backfill_batch", calls_sql(self.config, india_ids=True, keep=keep),
+            ("calls_joined", calls_sql(self.config, keep=keep, dials=dials), [self._zone(), *recent, *kp]),
+            ("calls_backfill_batch", calls_sql(self.config, india_ids=True, keep=keep, dials=dials),
              [self._zone(), *batch, *sample, *kp]),
             ("lookup_leads", leads_sql(self.config, by_ids=True),
              [*self._lead_params(), Param("ids", "STRING", ["0"], array=True)]),
-            ("lookup_calls", lookup_calls_sql(self.config, keep=keep),
+            ("lookup_calls", lookup_calls_sql(self.config, keep=keep, dials=dials),
              [self._zone(), Param("ids", "STRING", ["0"], array=True), *kp]),
         ]  # fmt: skip
+        if dials:
+            # the first load (`--load-dials`): one query per chunk of DIALS_LOAD_SAMPLE_IDS leads
+            ids = [str(10**11 + i) for i in range(min(sample_ids, DIALS_LOAD_SAMPLE_IDS))]
+            out.append(("dials_load", dials_load_sql(self.config), self.dials_load_params(ids, start)))
         for m in self.config.activity:
             out.append(
                 (

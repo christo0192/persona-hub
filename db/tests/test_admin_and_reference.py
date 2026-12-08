@@ -149,6 +149,8 @@ PRIVATE_TABLES = [
     "quality_audit",
     # 20261207001300_not_enrolled: what the advisor said or did not do
     "advisor_factor",
+    # 20261212001900_lead_dials: the dials without a call row, packed one row a lead
+    "lead_dial",
 ]
 
 

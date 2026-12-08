@@ -136,9 +136,10 @@ once if no browser is installed).
 One long-running Python process (`python -m hub_worker`) that keeps Postgres up to date and
 reads each sales call once with one model, through the model's command line (`codex exec`).
 It logs in as `hub_worker`, a plain login role that reaches the data only through the views in
-schema `worker` and may execute six narrow functions in that schema:
+schema `worker` and may execute seven narrow functions in that schema:
 `worker.prune_retention(integer)` (the access-log days, 14 to 365, default 90),
 `worker.prune_seen(integer)` (the days final seen-transcript rows are kept, 30 to 500),
+`worker.prune_dials(integer)` (the dials' days, 30 to 730, default 183),
 `worker.access_check()`, `worker.lead_open_burst(integer)`, `worker.export_rows(text)` and
 `worker.export_access_log(bigint, integer)` (none of them executable by any web role). It also
 reads the database's size with the catalog function `pg_database_size` (no function of its own).
@@ -207,7 +208,7 @@ lists the failed steps and each step's counts:
 | `persona_stat` | each persona's row for today: `leads`, `enrolled` (enrolled and not a prior customer), `provisional`, and the method split of design 7.11 (`by_method`, `new_method_leads`); removed and erased leads are not counted. A rerun the same day replaces that day's nightly rows; earlier days, and a same-day row written by the importer, are never changed |
 | `access_check` | the nightly production access check (design 10.2): for every user who has signed in, the lead count the access rules give (written out again from the design) against what the API's own identity check and scope predicate give, through `worker.access_check()`, which logs nothing and returns only counts and opaque user keys of differences. The result goes to `sync_state` (`housekeeping` / `access_check`); a difference fails the step and `/healthz` warns `access_check_failed` until a later night passes |
 | `quality_audit` | the weekly quality audit (design 7.8), **off by default** because it spends model capacity (`HUB_QUALITY_AUDIT=true` switches it on): see "The quality gate and the weekly audit" below. Off, it says `{"skipped": "off"}` |
-| `prune_history` | deletes rate counters older than 2 days, access-log rows older than `HUB_ACCESS_LOG_KEEP_DAYS` (90 by default; `worker.prune_retention` refuses anything outside 14 to 365, so a typo cannot wipe the log), replaced lead cards older than 30 days and quality audit rows older than 90 days. With the nightly export off (it has never run), access-log rows older than the setting are gone for good. Then `worker.prune_seen` trims the seen-transcript record (`transcript_seen`): closed rows that can never matter again (`not_india_or_unknown`, `lead_not_loaded`, `call_not_loaded`, `transcript_status_*`) a day after closing, and every other final row (`closed`, `not_eligible`, `job_created`) once its source call time is older than `HUB_SWEEP_DAYS` + 15 days (never under 30), so the sweep cannot meet it again. It never deletes an open row, a row closed in the last day, or a row whose analysis job can still run or finished in the last 61 days; analysis jobs themselves are never deleted, so a call is never queued twice. Counts: `seen_useless`, `seen_old`, `seen_keep_days` |
+| `prune_history` | deletes rate counters older than 2 days, access-log rows older than `HUB_ACCESS_LOG_KEEP_DAYS` (90 by default; `worker.prune_retention` refuses anything outside 14 to 365, so a typo cannot wipe the log), replaced lead cards older than 30 days and quality audit rows older than 90 days. With the nightly export off (it has never run), access-log rows older than the setting are gone for good. Then `worker.prune_seen` trims the seen-transcript record (`transcript_seen`): closed rows that can never matter again (`not_india_or_unknown`, `lead_not_loaded`, `call_not_loaded`, `transcript_status_*`) a day after closing, and every other final row (`closed`, `not_eligible`, `job_created`) once its source call time is older than `HUB_SWEEP_DAYS` + 15 days (never under 30), so the sweep cannot meet it again. It never deletes an open row, a row closed in the last day, or a row whose analysis job can still run or finished in the last 61 days; analysis jobs themselves are never deleted, so a call is never queued twice. Counts: `seen_useless`, `seen_old`, `seen_keep_days`. Then, only while the dials are on (`HUB_FACTS_DIALS`, the facts run's own test), `worker.prune_dials` drops packed dials older than `HUB_FACTS_DIALS_KEEP_DAYS` (deleting rows left empty) and moves the dials' kept-from date forward. Counts: `lead_dial_deleted`, `lead_dial_trimmed`, `dials_keep_days`; with the dials off (or no facts source) it is not called and the step says `dials_prune: "off"`, so the documented rollback (off, then the down migration, which drops the function) never fails the night. Each of the three prunes commits on its own |
 | `export_app_tables` | **built, never run** (it needs write access to a BigQuery results dataset that no account of this project has yet): replaces six app-owned tables of design 5.4 in the results dataset and keeps a date-stamped copy (`<table>_YYYYMMDD`) of each for `HUB_EXPORT_KEEP_DAYS` days; the access log is append-only instead (BigQuery keeps it longer than the database's `HUB_ACCESS_LOG_KEEP_DAYS`, 90 by default): each night only the rows with an id above the last id sent (kept in `sync_state`, `housekeeping` / `export_access_log`), in batches in id order, appended and never truncated, copied or pruned. Delivery of the log is at least once: a crash between a load and the write of the last id sends that batch again, with the same ids, so duplicates can be removed by id. It writes only to the destinations named in the `exports` object of `sources.json` (all seven tables, none ending in `_` and eight digits; without it the step says "not configured" and does nothing). Its own module (`app_export.py`), separate from the read-only query guard, sends no query text, only load, copy, list and delete jobs |
 
 The exported rows carry personal data: emails (leadership allowlist, and `approved_by` or
@@ -371,7 +372,35 @@ It takes the single-instance lock, reads people and leads once, then loads calls
 each batch one ordinary facts run. Progress is kept in `sync_state` (`facts` /
 `facts_backfill`): run it again after a failure and it resumes after the last batch that
 committed; a finished backfill is not repeated unless `--restart` is given. It prints counts
-only.
+only. With `HUB_FACTS_DIALS=on` each batch also replaces the stored dials of its own slice of
+time; so does `analysis_import pull-leads` for the leads it pulls (both run ordinary facts runs).
+
+First load of the dials (every dial without a call row, for the lead page), once, with the worker
+stopped (in production on the worker machine, held, through `hub-run`):
+
+```powershell
+cd worker
+.venv\Scripts\python -m hub_worker --load-dials --dry-run                # bytes only, runs nothing
+.venv\Scripts\python -m hub_worker --load-dials [--chunk-leads 20000] [--restart]
+```
+
+It refuses unless `HUB_FACTS_DIALS=on`, takes the single-instance lock (exit 4 when the worker
+holds it) and counts its bytes against `HUB_BQ_TOTAL_MAX_BYTES`. From the start of the IST day
+`HUB_FACTS_DIALS_KEEP_DAYS` before today, it reads every lead that is not removed or erased in
+chunks of `--chunk-leads` (1,000 to 50,000): one query and one transaction a chunk, each lead's
+row written once, about 400 MB of memory a chunk at 20,000 (a smaller chunk uses less and costs
+more queries, each about one scan of the call view). Advisors are matched as the facts runs
+match them (a name two people share in HR is not one person). Progress is kept in `sync_state`
+(`facts` / `dials_load`), naming no lead: the number of leads done in the sorted list, and the
+count and a SHA-256 of that list. A rerun resumes, but only over the same leads: if a lead was
+added, removed or erased since the load started (a facts run let in between), it refuses with
+exit 1 and asks for `--load-dials --restart`, because a resume would skip leads yet mark every
+lead loaded. A finished load is repeated only with `--restart`, which first marks the dials not
+loaded. The last chunk marks them loaded (`facts` / `dials`), and only then
+does the lead page list them. One line a chunk, counts only: rows read, dials written, kept rows
+and `kept_not_stored` (talked calls with no call row), lead-days, dials a lead p50/p90/p99/max,
+the duration p50 and max, bytes billed, seconds. `--check` prints whether the dials are on, their
+limits and whether they are loaded (from when).
 
 #### Which calls are stored
 
@@ -388,12 +417,31 @@ judged on the one row chosen per call id), so unanswered dials never leave BigQu
 in-memory source the tests use applies the same rule (`sources.facts.CallKeep`; a test runs the
 SQL rule on the same invented rows). `all` keeps every dial, as before.
 
+With `HUB_FACTS_DIALS=on` (the default with `talked`) the two calls queries return every dial
+instead, with the same rule as a `kept` column (`KEPT_COLUMN`) judged on the same chosen row; the
+rule reads the same columns, so the bytes scanned do not change. The kept rows are the calls,
+handled exactly as above (and theirs is the calls watermark). The others are packed one row per
+lead into `lead_dial` (time, duration, the advisor who dialled; no call id, no name, no text):
+right after the calls, in the same transaction, the run replaces each lead's dials inside the
+window it read with the dials it read, and leaves the rest. A dial with a call row is never a
+dial too. Only leads the run's query could have returned are rebuilt; a guard makes the run only
+add, never remove, when the dials read for the window fall under `HUB_FACTS_DIALS_GUARD_RATIO`
+of the stored ones (or are none) with at least `HUB_FACTS_DIALS_GUARD_MIN` stored (a ratio of 0
+switches the guard off), and also when the window moved during the read (a run with no calls
+watermark that crossed 05:30 IST: `dials_window_moved`). Dials older
+than the window stay until a reload (`--load-dials --restart`) even when the source deletes or
+moves them. `off`: the SQL is exactly as before, nothing is written to `lead_dial`, and the dials
+are marked not loaded, so the page shows the stored calls only.
+
 What that means downstream:
 
 - `call_no` is the call's rank among the lead's **stored** calls by start time.
-- The lead page lists "Calls that connected" (the latest 20) and says that calls that did not
-  connect are not listed; "Lead facts" shows "Calls dialled" and the connected count from the lead
-  row. The Recent calls page and its empty state say the same. "N connected calls since the last
+- The lead page lists "Calls dialled": every stored call and every kept dial, newest first,
+  with a footnote setting the list against the CRM's counts, and the Activity tab one entry per
+  day dialled (`docs/api.md`, "Every dialled call"). Until the dials are loaded, or with them off,
+  it lists "Calls that connected" (the latest 20) and says that calls that did not connect are not
+  listed; "Lead facts" shows "Calls dialled" and the connected count from the lead row. The
+  Recent calls page and its empty state say the same. "N connected calls since the last
   analysis" counts stored calls after the analysis.
 - A transcript of a dial that was not stored waits as `call_not_loaded`, is counted
   (`waiting_for_call`), never becomes a job and closes after 48 hours; a job whose call row was
@@ -629,6 +677,10 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_FACTS_WORKING_MONTHS` | 6 | working set: leads whose latest cycle started, or that were dialled or sold, in this many months; also the first calls read |
 | `HUB_FACTS_ACTIVITY_BACKFILL_D` | 90 | days of CRM activity read when there is no watermark (and by the backfill) |
 | `HUB_FACTS_CALLS_KEEP` | `talked` | which calls get a row: `talked` (connected, connected for 3 minutes, or at least `HUB_FACTS_CALL_KEEP_MIN_MS` long; unanswered dials stay in BigQuery) or `all` (every dial). Changing it deletes nothing |
+| `HUB_FACTS_DIALS` | `on` | `on`: the calls queries return every dial with a `kept` column and the facts runs keep the dials without a call row in `lead_dial` ("Which calls are stored"); `off`: the calls SQL as before, nothing written there, the page shows the stored calls only. Unset with `HUB_FACTS_CALLS_KEEP=all`: off; `on` with `all` is refused |
+| `HUB_FACTS_DIALS_KEEP_DAYS` | 183 | 30 to 730: dials kept this many IST days back (the first load's cutoff, each run's drop, the nightly prune). Raising it needs `--load-dials --restart` |
+| `HUB_FACTS_DIALS_MAX_PER_LEAD` | 400 | 50 to 1000: the newest dials kept a lead |
+| `HUB_FACTS_DIALS_GUARD_RATIO` / `HUB_FACTS_DIALS_GUARD_MIN` | 0.5 / 200 | a run whose dials read for its window fall under this share of the stored ones, or are none (with at least this many stored), only adds; a ratio of 0 switches the guard off |
 | `HUB_FACTS_CALL_KEEP_MIN_MS` | 60000 | with `talked`, a call this long is kept even without a connected flag (0 to 300000, and never above `HUB_QUALIFY_MS`) |
 | `HUB_DB_SIZE_LIMIT_MB` | 500 | the hosted plan's database size limit (the free plan's); measured after every facts run; 0 switches the size watch off |
 | `HUB_DB_SIZE_WARN_PCT` / `HUB_DB_SIZE_CRIT_PCT` | 70 / 85 | `/healthz` warns (200, `db_size_high` / `db_size_critical`) at or over these shares of the limit |
@@ -750,6 +802,7 @@ measured on invented data, and an invented example volume:
 | Analysed leads (`lead_insight` about 6,500, plus items about 350 and exchanges about 570 each, and the per-call analyses) | 6,500 and more | 650 MB and more | the leads analysed that month |
 | Access log (`access_log`) | 210 | 21 MB | every read, until `HUB_ACCESS_LOG_KEEP_DAYS` holds it flat |
 | Activity events (`activity_event`) | 220 | 22 MB | status and owner changes, and any CRM activity source |
+| Dials without a call row (`lead_dial`, one packed row a lead) | about 180 a lead plus 18 a dial (estimate; `loadsize.py` measures it) | about 35 MB at 9 dials a lead | flat once `HUB_FACTS_DIALS_KEEP_DAYS` holds it |
 | Rate counters, run log, transcript bookkeeping (`transcript_seen`, about 490 a row), statistics | small | small | `transcript_seen` holds the rows of the last `HUB_SWEEP_DAYS` + 15 days plus open rows; the nightly `worker.prune_seen` deletes the rest |
 
 Analysed leads take far more space a lead than anything else, and the access log is the one
@@ -758,7 +811,9 @@ run and warns at 70% and 85% of `HUB_DB_SIZE_LIMIT_MB` (`db_size_high`, `db_size
 `/healthz`, alert lines from the cron, the "Database size" card on the Ops page). The levers, in
 order: keep the access log for fewer days (`HUB_ACCESS_LOG_KEEP_DAYS`), narrow the working set
 (`HUB_FACTS_WORKING_MONTHS`, slows growth only), remove unanswered dials if
-`HUB_FACTS_CALLS_KEEP=all` was ever used, move to a paid plan. The seen-transcript record needs no
+`HUB_FACTS_CALLS_KEEP=all` was ever used, keep the dials for fewer days
+(`HUB_FACTS_DIALS_KEEP_DAYS`: the nightly prune trims them) or fewer a lead (`HUB_FACTS_DIALS_MAX_PER_LEAD`), or switch them off (`HUB_FACTS_DIALS=off`
+and empty `lead_dial`), move to a paid plan. The seen-transcript record needs no
 lever: the nightly sweep records only rows that can matter and `worker.prune_seen` deletes the
 rest every night (if it grows anyway: `docs/runbooks/alerts.md`, "Database size"). Commands, and why a delete only
 shrinks the measured size after `vacuum full`: `docs/runbooks/alerts.md`, "Database size".

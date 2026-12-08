@@ -208,6 +208,7 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
         ("worker", "export_access_log"),
         ("worker", "export_rows"),
         ("worker", "lead_open_burst"),
+        ("worker", "prune_dials"),
         ("worker", "prune_retention"),
         ("worker", "prune_seen"),
     ]
