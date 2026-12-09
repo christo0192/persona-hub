@@ -904,10 +904,20 @@ export interface ChatStatus {
   typical_wait_s: number | null;
   /** the lead of the caller's open question (any lead, this one included), while in scope */
   pending_lead_id: string | null;
+  /** 20261214002100: answers read the lead's call transcripts (missing from an older database: false) */
+  transcripts?: boolean;
 }
 
 export type ChatState = "queued" | "running" | "done" | "failed" | "expired" | "refused";
-export type ChatProgress = "queued" | "reading" | "asking" | "checking" | "finished";
+/** fetching and transcripts: 20261214002100 (the first question on a lead fetches its transcripts) */
+export type ChatProgress =
+  | "queued"
+  | "reading"
+  | "fetching"
+  | "transcripts"
+  | "asking"
+  | "checking"
+  | "finished";
 
 /** Written by the worker with each progress step; every key may be missing. */
 export interface ChatProgressDetail {
@@ -915,6 +925,13 @@ export interface ChatProgressDetail {
   items?: number;
   promises?: number;
   group_leads?: number | null;
+  /** fetching: calls whose transcripts are being fetched */
+  tx_missing?: number;
+  /** fetching: another question is fetching this lead's transcripts; this one waits */
+  waiting?: boolean;
+  /** transcripts: calls with a stored transcript, of all calls */
+  tx_calls?: number;
+  tx_total?: number;
   [key: string]: Json | undefined;
 }
 
@@ -931,7 +948,9 @@ export type ChatCitationKind =
   | "not_enrolled"
   | "skill_gap"
   | "gap"
-  | "activity";
+  | "activity"
+  /** a passage of a call transcript (T<call>.<n>); 20261214002100 */
+  | "transcript";
 
 export interface ChatCitation {
   ref: string;
@@ -941,6 +960,34 @@ export interface ChatCitation {
   call_no: number | null;
   call_started_at: IsoTime | null;
   why: string | null;
+  /** transcript: the minute of the call where the passage starts */
+  minute?: number | null;
+}
+
+/** Why an answer did not read the call transcripts (`transcripts.reason`). */
+export type ChatTranscriptReason =
+  | "off"
+  | "budget"
+  | "source"
+  | "db_full"
+  | "user_cap"
+  | "busy"
+  | "none_stored";
+
+/** Calls left out of an answer, by why (counts only). */
+export type ChatTranscriptMissingKey = "not_loaded" | "not_found" | "masking" | "over_cap" | "no_transcript";
+
+/** Whether and how an answer used the lead's call transcripts (counts only, never text). */
+export interface ChatTranscriptUse {
+  used: boolean;
+  /** calls of the lead */
+  calls: number;
+  calls_stored: number;
+  /** calls with at least one passage in the prompt */
+  calls_used: number;
+  passages: number;
+  missing: Partial<Record<ChatTranscriptMissingKey, number>> & { [key: string]: number | undefined };
+  reason: ChatTranscriptReason | string | null;
 }
 
 export interface ChatGroupBasis {
@@ -971,6 +1018,8 @@ export interface ChatAnswer {
   model?: string;
   prompt_version?: string;
   written_at?: IsoTime;
+  /** 20261214002100: missing on older answers */
+  transcripts?: ChatTranscriptUse;
   [key: string]: unknown;
 }
 

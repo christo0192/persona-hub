@@ -7,8 +7,9 @@
  *   useChatClear(leadId)  delete the caller's finished turns on the lead (api.chat_clear)
  *
  * The polling schedule (pollDelayMs, pollPlan): first poll 2 s after the ask, then every 2 s
- * until 20 s have passed, every 3 s until 60 s, every 5 s until 180 s, then stop ("too slow";
- * one poll per "Check again"). Stop at once on a final state, on not_found (the lead left the
+ * until 20 s have passed, every 3 s until 60 s, every 5 s until 180 s (240 s once the turn has
+ * shown the "fetching" step: the first question on a lead fetches its call transcripts), then stop
+ * ("too slow"; one poll per "Check again"). Stop at once on a final state, on not_found (the lead left the
  * caller's scope) and on not_authorised. Wait 30 s after rate_limited. Nothing is polled while the
  * tab is hidden; it polls at once when the tab is visible again. A pending turn from chat_open
  * resumes the schedule from its asked_at.
@@ -28,9 +29,12 @@ import type {
   ChatReason,
   ChatState,
   ChatStatus,
+  ChatTranscriptMissingKey,
+  ChatTranscriptReason,
+  ChatTranscriptUse,
   ChatTurn,
 } from "./types";
-import { shortDayOf, TZ } from "../lib/format";
+import { fmt, pl, shortDayOf, TZ } from "../lib/format";
 
 export const chatKeys = {
   open: (leadId: string) => ["chat_open", leadId] as const,
@@ -40,6 +44,8 @@ export const chatKeys = {
 export const FINAL_STATES: readonly ChatState[] = ["done", "failed", "expired", "refused"];
 /** Polling stops this long after the ask ("too slow"). */
 export const POLL_GIVE_UP_MS = 180_000;
+/** ...or this long once the turn has shown the "fetching" step (its transcripts are being fetched). */
+export const POLL_GIVE_UP_SLOW_MS = 240_000;
 /** Wait after a rate-limited poll. */
 export const RATE_LIMIT_WAIT_MS = 30_000;
 /** Typed questions are 2 to 500 characters (the server counts after trimming). */
@@ -54,10 +60,13 @@ export function isChatHidden(status: ChatStatus | null | undefined): boolean {
   return status?.reason === "role" || status?.reason === "off";
 }
 
-/** The delay before the next poll, by the time since the ask; null when polling should stop. */
-export function pollDelayMs(elapsedMs: number): number | null {
+/**
+ * The delay before the next poll, by the time since the ask; null when polling should stop.
+ * `slow`: the turn has shown the "fetching" step, so polling gives up at 240 s instead of 180 s.
+ */
+export function pollDelayMs(elapsedMs: number, opts?: { slow?: boolean }): number | null {
   const t = Math.max(0, elapsedMs);
-  if (t >= POLL_GIVE_UP_MS) return null;
+  if (t >= (opts?.slow ? POLL_GIVE_UP_SLOW_MS : POLL_GIVE_UP_MS)) return null;
   if (t < 20_000) return 2_000;
   if (t < 60_000) return 3_000;
   return 5_000;
@@ -80,13 +89,15 @@ export function pollPlan(input: {
   errorKind: AppErrorKind | null;
   elapsedMs: number;
   hidden: boolean;
+  /** the turn has shown the "fetching" step (gives up at 240 s) */
+  slow?: boolean;
 }): PollPlan {
   if (isFinal(input.state)) return { action: "stop", why: "final" };
   if (input.errorKind === "not_found") return { action: "stop", why: "not_found" };
   if (input.errorKind === "not_authorised" || input.errorKind === "session_expired") {
     return { action: "stop", why: "not_authorised" };
   }
-  const delay = pollDelayMs(input.elapsedMs);
+  const delay = pollDelayMs(input.elapsedMs, { slow: input.slow });
   if (delay === null) return { action: "stop", why: "too_slow" };
   if (input.hidden) return { action: "pause" };
   if (input.errorKind === "rate_limited") return { action: "wait", ms: RATE_LIMIT_WAIT_MS };
@@ -162,6 +173,7 @@ export const FAIL_REASONS = [
   "invalid_output",
   "ungrounded",
   "ungrounded_fact",
+  "ungrounded_quote",
   "unsafe_output",
   "floor",
   "paused",
@@ -196,6 +208,8 @@ export function failWords(
     case "ungrounded_fact":
     case "unsafe_output":
       return "The answer did not pass our checks.";
+    case "ungrounded_quote":
+      return "Luna quoted something it could not find in the calls.";
     case "floor":
     case "paused":
     case "unread":
@@ -224,6 +238,7 @@ const KIND_LABELS: Record<string, string> = {
   gap: "Skill gap",
   activity: "Calls dialled and activity",
   promise: "Promise",
+  transcript: "Call transcript",
 };
 
 /** The chip for one citation: its words and, when it rests on a call, the link to that call. */
@@ -246,10 +261,85 @@ export function citationLabel(c: ChatCitation): { text: string; href: string | n
     case "exchange":
       text = `Objection on ${onCall}`;
       break;
+    case "transcript": {
+      // "Call 3, 2 Dec, at minute 14"; a call without a number by its date only
+      const minute =
+        typeof c.minute === "number" && Number.isFinite(c.minute) && c.minute >= 0 ? `, at minute ${fmt(Math.floor(c.minute))}` : "";
+      const head = c.call_no != null ? `Call ${c.call_no}${day ? `, ${day}` : ""}` : day ? `Call on ${day}` : (KIND_LABELS.transcript as string);
+      text = `${head}${minute}`;
+      break;
+    }
     default:
       text = KIND_LABELS[c.kind] ?? "From the record";
   }
   return { text, href };
+}
+
+/** Why an answer did not read the call transcripts, in words (after "Answered from the call notes only: "). */
+export const TRANSCRIPT_REASON_WORDS: Record<ChatTranscriptReason, string> = {
+  off: "transcripts are switched off",
+  budget: "today's allowance for fetching transcripts is used up; they are fetched again tomorrow",
+  source: "the transcripts could not be fetched just now",
+  db_full: "there is no room to keep more transcripts",
+  user_cap: "you have fetched transcripts for as many leads as you can today",
+  busy: "another question was still fetching them",
+  none_stored: "this lead has no call transcripts",
+};
+
+/** The calls an answer left out, in words, by why. */
+export const TRANSCRIPT_MISSING_WORDS: Record<ChatTranscriptMissingKey, (n: number) => string> = {
+  not_loaded: (n) => (n === 1 ? "1 call is not loaded yet." : `${fmt(n)} calls are not loaded yet.`),
+  not_found: (n) => (n === 1 ? "1 call's transcript was not found." : `${fmt(n)} calls' transcripts were not found.`),
+  masking: (n) =>
+    n === 1
+      ? "1 call could not be cleaned of personal details and was left out."
+      : `${fmt(n)} calls could not be cleaned of personal details and were left out.`,
+  over_cap: (n) => (n === 1 ? "1 call was not loaded (over a size limit)." : `${fmt(n)} calls were not loaded (over a size limit).`),
+  no_transcript: (n) => (n === 1 ? "1 call has no transcript." : `${fmt(n)} calls have no transcript.`),
+};
+const MISSING_ORDER: readonly ChatTranscriptMissingKey[] = ["not_loaded", "not_found", "masking", "over_cap", "no_transcript"];
+
+function countOf(n: unknown): number | null {
+  return typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
+
+/**
+ * The line under an answer about the call transcripts, or null for an answer written before they
+ * existed. `line`: "Used the call transcripts (3 of 6 calls)." or "Answered from the call notes
+ * only: <reason>."; `missing`: the calls left out, in one line, or null.
+ */
+export function transcriptUseWords(t: ChatTranscriptUse | null | undefined): { line: string; missing: string | null } | null {
+  if (!t || typeof t !== "object") return null;
+  let line: string;
+  if (t.used) {
+    const calls = countOf(t.calls);
+    const used = countOf(t.calls_used);
+    line =
+      calls != null && used != null && calls > 0
+        ? `Used the call transcripts (${fmt(Math.min(used, calls))} of ${fmt(calls)} ${pl(calls, "call")}).`
+        : "Used the call transcripts.";
+  } else {
+    const reason = typeof t.reason === "string" ? t.reason : null;
+    const words =
+      reason && reason in TRANSCRIPT_REASON_WORDS
+        ? TRANSCRIPT_REASON_WORDS[reason as ChatTranscriptReason]
+        : reason
+          ? "the call transcripts could not be used"
+          : "the call transcripts were not used";
+    line = `Answered from the call notes only: ${words}.`;
+  }
+  const parts: string[] = [];
+  let other = 0;
+  const missing = t.missing && typeof t.missing === "object" ? t.missing : {};
+  for (const key of MISSING_ORDER) {
+    const n = countOf(missing[key]);
+    if (n) parts.push(TRANSCRIPT_MISSING_WORDS[key](n));
+  }
+  for (const [key, value] of Object.entries(missing)) {
+    if (!(MISSING_ORDER as readonly string[]).includes(key)) other += countOf(value) ?? 0;
+  }
+  if (other) parts.push(other === 1 ? "1 other call was left out." : `${fmt(other)} other calls were left out.`);
+  return { line, missing: parts.length ? parts.join(" ") : null };
 }
 
 /** A fresh client key for one ask (a retry of the same ask must reuse it). */
@@ -401,6 +491,13 @@ export function useChatPoll(opts: {
   const qc = useQueryClient();
   const [hidden, setHidden] = useState(documentHidden);
   const invalidated = useRef<number | null>(null);
+  // whether this request has shown the "fetching" step (polling then gives up at 240 s)
+  const fetching = useRef<{ id: number | null; seen: boolean }>({ id: null, seen: false });
+  const sawFetching = (progress: string | null | undefined): boolean => {
+    if (fetching.current.id !== requestId) fetching.current = { id: requestId, seen: false };
+    if (progress === "fetching") fetching.current.seen = true;
+    return fetching.current.seen;
+  };
 
   const q = useQuery<ChatPollResult, AppError>({
     queryKey: chatKeys.poll(requestId ?? 0),
@@ -419,6 +516,7 @@ export function useChatPoll(opts: {
         errorKind: query.state.error ? toAppError(query.state.error).kind : null,
         elapsedMs: askedAt ? elapsedSince(askedAt, now()) : 0,
         hidden: documentHidden(),
+        slow: sawFetching(query.state.data?.progress),
       });
       return plan.action === "wait" ? plan.ms : false;
     },
@@ -451,6 +549,7 @@ export function useChatPoll(opts: {
     errorKind: q.error ? toAppError(q.error).kind : null,
     elapsedMs: askedAt ? elapsedSince(askedAt, now()) : 0,
     hidden,
+    slow: sawFetching(q.data?.progress),
   });
   const tooSlow = plan.action === "stop" && plan.why === "too_slow";
   const checkAgain = useCallback(() => void latest.current.refetch(), []);
