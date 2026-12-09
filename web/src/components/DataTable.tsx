@@ -13,6 +13,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useNavigate } from "react-router-dom";
 import { fmt } from "../lib/format";
 import { Icon } from "./Icon";
+import { measureCss, observeCssRect } from "./virtualCss";
 
 export interface Column<T> {
   id: string;
@@ -93,6 +94,9 @@ export function DataTable<T>({
     getScrollElement: () => scroller.current,
     estimateSize: () => virtual?.estimateRowHeight ?? 56,
     overscan: 8,
+    // measured in CSS px, so the scaled desktop UI sizes rows and the scroll box right (virtualCss.ts)
+    measureElement: measureCss,
+    observeElementRect: observeCssRect,
   });
   const items = virtual ? virtualizer.getVirtualItems() : [];
   const padTop = virtual && items.length ? (items[0]?.start ?? 0) : 0;

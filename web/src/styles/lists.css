@@ -24,7 +24,7 @@ mark.hl{background:var(--sel);color:var(--sel-on);border-radius:2px;padding:0 2p
 .cp-items li{padding:8px 0;border-bottom:1px solid var(--line)}
 .cp-items li:first-child{padding-top:0}
 .cp-items li:last-child{border-bottom:0;padding-bottom:0}
-.cp-k{display:block;font-size:12px;line-height:16px;color:var(--mut)}
+.cp-k{display:block;font-size:var(--fs-xs);line-height:16px;color:var(--mut)}
 
 /* ---------- personas ---------- */
 .pt .ib-t{width:80px}
@@ -35,7 +35,7 @@ mark.hl{background:var(--sel);color:var(--sel-on);border-radius:2px;padding:0 2p
 .appr-h b{font-weight:500}
 .ex{margin-top:8px;padding-left:12px;border-left:2px solid var(--line2)}
 .ex+.ex{margin-top:8px}
-.ex-l{display:block;font-size:12px;line-height:16px;color:var(--mut)}
+.ex-l{display:block;font-size:var(--fs-xs);line-height:16px;color:var(--mut)}
 .ex p{color:var(--tx2);max-width:72ch}
 .snips>li{padding:12px 0;border-top:1px solid var(--line)}
 .snips>li:first-child{border-top:0;padding-top:0}
