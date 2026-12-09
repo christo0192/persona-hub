@@ -11,10 +11,14 @@ import os
 import re
 import shlex
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import time
 from itertools import pairwise
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from hub_worker.chat.settings import ChatSettings
 
 WORKER_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PRIVATE_DIR = WORKER_ROOT / "private"
@@ -113,6 +117,9 @@ class Settings:
     model_floor_pct: float = 0.0
     model_limit_check_s: float = 300.0
     model_limit_check_runs: int = 8
+    # the lead chat (HUB_CHAT and HUB_CHAT_*, hub_worker.chat.settings); None (settings built in
+    # code): chat off with its defaults
+    chat: ChatSettings | None = None
 
     @property
     def codex_command(self) -> tuple[str, ...]:
@@ -320,7 +327,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             f"{refused}"
         )
 
-    return Settings(
+    settings = Settings(
         private_dir=private_dir,
         codex_bin=_get(env, "HUB_CODEX_BIN", default_codex_bin()) or default_codex_bin(),
         codex_bin_args=bin_args,
@@ -376,3 +383,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         model_limit_check_s=_float(env, "HUB_MODEL_LIMIT_CHECK_S", 300.0, 30.0, 3600.0),
         model_limit_check_runs=_int(env, "HUB_MODEL_LIMIT_CHECK_RUNS", 8, 1, 1000),
     )
+    # imported here: the chat settings read their values with this module's helpers
+    from hub_worker.chat.settings import load_chat_settings
+
+    return replace(settings, chat=load_chat_settings(env, settings))

@@ -7,14 +7,15 @@ import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../../api/functions";
 import { useKeysetList } from "../../api/keyset";
-import type { AccessAction, AccessLogRow, Json } from "../../api/types";
+import type { AccessLogAction, AccessLogRow, Json } from "../../api/types";
 import { Card } from "../../components/Card";
 import type { Column } from "../../components/DataTable";
 import { fmt } from "../../lib/format";
 import { KeysetTable } from "./AccessSections";
 import { Field, when } from "./common";
 
-export const ACTION_LABEL: Record<AccessAction, string> = {
+/** Every action the log can hold, the lead-chat ones included; also the action filter's options. */
+export const ACTION_LABEL: Record<AccessLogAction, string> = {
   list: "Listed leads",
   search: "Searched",
   open_lead: "Opened a lead",
@@ -24,13 +25,17 @@ export const ACTION_LABEL: Record<AccessAction, string> = {
   export: "Exported",
   signin: "Signed in",
   admin: "Admin",
+  chat_ask: "Chat question",
+  chat_answer: "Chat answer",
+  chat_read: "Chat history read",
+  chat_clear: "Chat cleared",
 };
 
 interface Filters {
   email: string | null;
   from: string | null;
   to: string | null;
-  action: AccessAction | null;
+  action: AccessLogAction | null;
 }
 
 function detailText(f: Record<string, Json> | null): string {
@@ -60,7 +65,7 @@ export function AccessLogSection() {
       return;
     }
     setFormErr(null);
-    setApplied({ email: email.trim().toLowerCase() || null, from: from || null, to: to || null, action: (action || null) as AccessAction | null });
+    setApplied({ email: email.trim().toLowerCase() || null, from: from || null, to: to || null, action: (action || null) as AccessLogAction | null });
   };
   const onClear = () => {
     setEmail("");
@@ -83,7 +88,7 @@ export function AccessLogSection() {
         </>
       ),
     },
-    { id: "act", header: "Action", cell: (r) => ACTION_LABEL[r.action] ?? r.action },
+    { id: "act", header: "Action", cell: (r) => ACTION_LABEL[r.action as AccessLogAction] ?? r.action },
     {
       id: "lead",
       header: "Lead",
@@ -117,7 +122,7 @@ export function AccessLogSection() {
             <Field id="log-action" label="Action">
               <select id="log-action" value={action} onChange={(e) => setAction(e.target.value)}>
                 <option value="">All actions</option>
-                {(Object.keys(ACTION_LABEL) as AccessAction[]).map((a) => (
+                {(Object.keys(ACTION_LABEL) as AccessLogAction[]).map((a) => (
                   <option key={a} value={a}>
                     {ACTION_LABEL[a]}
                   </option>

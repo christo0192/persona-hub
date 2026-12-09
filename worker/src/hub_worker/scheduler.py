@@ -39,7 +39,8 @@ log = get_logger(__name__)
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,39}")
 
 # design 7.12 loop table
-LOOP_NAMES = ("poller", "job_runner", "facts_sync", "codex_health", "lease_reclaimer", "monitor")
+LOOP_NAMES = ("poller", "job_runner", "facts_sync", "codex_health", "lease_reclaimer", "monitor", "chat")
+CHAT_EVERY_S = 2.0  # the lead chat's loop when idle (HUB_CHAT_EVERY_S)
 POLLER_EVERY_S = 300.0  # 7.3: every 5 minutes
 JOB_RUNNER_EVERY_S = 5.0  # "continuous": the real body works its queue with 2 slots per tick
 CODEX_HEALTH_EVERY_S = 900.0  # 7.9: every 15 minutes
@@ -376,6 +377,7 @@ def default_loops(
         Loop("codex_health", body["codex_health"], every_s=CODEX_HEALTH_EVERY_S),
         Loop("lease_reclaimer", body["lease_reclaimer"], every_s=LEASE_RECLAIMER_EVERY_S, in_window=False),
         Loop("monitor", body["monitor"], every_s=MONITOR_EVERY_S, in_window=False),
+        Loop("chat", body["chat"], every_s=settings.chat.every_s if settings.chat else CHAT_EVERY_S),
     ]
 
 

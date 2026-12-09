@@ -151,6 +151,8 @@ PRIVATE_TABLES = [
     "advisor_factor",
     # 20261212001900_lead_dials: the dials without a call row, packed one row a lead
     "lead_dial",
+    # 20261213002000_lead_chat: questions and answers, the daily ledger, per-user day counts
+    "chat_request", "chat_usage", "chat_user_day",
 ]
 
 

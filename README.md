@@ -136,12 +136,14 @@ once if no browser is installed).
 One long-running Python process (`python -m hub_worker`) that keeps Postgres up to date and
 reads each sales call once with one model, through the model's command line (`codex exec`).
 It logs in as `hub_worker`, a plain login role that reaches the data only through the views in
-schema `worker` and may execute seven narrow functions in that schema:
+schema `worker` and may execute fifteen narrow functions in that schema:
 `worker.prune_retention(integer)` (the access-log days, 14 to 365, default 90),
 `worker.prune_seen(integer)` (the days final seen-transcript rows are kept, 30 to 500),
 `worker.prune_dials(integer)` (the dials' days, 30 to 730, default 183),
 `worker.access_check()`, `worker.lead_open_burst(integer)`, `worker.export_rows(text)` and
-`worker.export_access_log(bigint, integer)` (none of them executable by any web role). It also
+`worker.export_access_log(bigint, integer)`, and the eight lead-chat functions ("Lead chat"
+below: `worker.chat_claim`, `chat_set_question`, `chat_context`, `chat_group`, `chat_heartbeat`,
+`chat_finish`, `chat_reclaim`, `prune_chat`) (none of them executable by any web role). It also
 reads the database's size with the catalog function `pg_database_size` (no function of its own).
 
 What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
@@ -743,6 +745,67 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_GATE_MARK_*` | the design's marks | pass marks of the gate report (`quality/settings.py` lists them) |
 | `HUB_PROMISE_DEFAULT_WORKDAYS` / `HUB_GOING_QUIET_DAYS` | 2 / 3 | read and checked; the to-do rules currently run in the database functions |
 
+### Lead chat
+
+A person asks a question about one lead they may open, on the lead page; the worker answers from
+that lead's own record (migration `20261213002000_lead_chat`, `docs/api.md` "Lead chat"). The
+browser writes the question through `api.chat_ask` and polls `api.chat_poll`; the worker's chat
+loop claims it (`worker.chat_claim`), masks it, reads the context through `worker.chat_context`
+and, optionally, the group figures through `worker.chat_group`, runs the model once, checks the
+answer and stores it (`worker.chat_finish`). Isolation lives in the database:
+
+- the worker never receives the lead id or the user id; `worker.chat_context` re-checks, at that
+  moment, that the asker may still open the lead (disabled, left HR, lead reassigned or removed,
+  role taken out of `chat_roles`: the request is refused, nothing is built) and reads that one
+  lead's rows only;
+- other leads appear only in `worker.chat_group`, as counts of leads over a group of at least 30
+  enrolled peers, each figure resting on at least 10 leads, never an id, a date or a quote; and,
+  while the flag `chat_peer_replies` is true (the default), as at most six advisor reply summaries
+  of such peers for objection themes this lead raised itself;
+- a thread (person, lead) is readable by the person who asked only; the access log records
+  `chat_ask`, `chat_answer`, `chat_read` and `chat_clear` (who, which lead, when; never text);
+- questions are masked before they are stored (structured personal data in SQL,
+  `private.chat_mask_basic`; names by the worker's masker before the model); a question that ends
+  before the worker masked it is replaced by `[withheld]`. The SQL port and the worker's patterns
+  are tested against the same vectors (`worker/tests/fixtures/mask_vectors.json`).
+
+Caps (every run that may have called the model counts, including a lost one that had reached
+`asking`; asks are serialised so the caps cannot be overshot): one open question a person, 10
+asks an hour, the daily caps the worker publishes (by default
+100 answers a day for everyone and 20 a person, at most 20 waiting; the database never lets the
+status row widen them past 2,000, 100 and 100). Conversations are kept 30 days unless the person
+clears them (`HUB_CHAT_KEEP_DAYS`, 3 to 90), at most 100 turns per person and lead. Kill switches:
+`update private.app_flag set value = '[]' where name = 'chat_roles';` (at once, no deploy) and
+`HUB_CHAT=off`. Chat stops at the same weekly floor as the analysis; there is no separate
+allowance.
+
+Settings (the worker's environment; `HUB_CHAT=off` by default):
+
+| Variable | Default | Range | What |
+|---|---|---|---|
+| `HUB_CHAT` | `off` | on, off | the chat loop; off publishes `{"on": false}` and the panel stays hidden |
+| `HUB_CHAT_SLOTS` | 1 | 1 to 2 | parallel chat runs; with `HUB_JOB_SLOTS` at most 5 |
+| `HUB_CHAT_EVERY_S` | 2 | 1 to 30 | the loop's interval when idle |
+| `HUB_CHAT_TIMEOUT_S` | 120 | 30 to 240 | one model run |
+| `HUB_CHAT_MAX_ATTEMPTS` | 1 | 1 to 2 | CLI attempts (not re-asks) |
+| `HUB_CHAT_LEASE_S` | 180 | 60 to 600 | must exceed the timeout plus 20 s |
+| `HUB_CHAT_HEARTBEAT_S` | 30 | 5 to 60 | lease extension and loop beat |
+| `HUB_CHAT_QUEUE_MAX_S` | 180 | 30 to 900 | a queued question expires after this |
+| `HUB_CHAT_LAST_CLAIM_MIN` | 3 | 1 to 30 | no claim this many minutes before `HUB_WORK_STOP` |
+| `HUB_CHAT_DAY_MAX` | 100 | 0 to 2000 | answers an IST day, everyone |
+| `HUB_CHAT_USER_DAY_MAX` | 20 | 0 to 100 | answers a person an IST day |
+| `HUB_CHAT_QUEUE_MAX` | 20 | 1 to 100 | questions waiting at once |
+| `HUB_CHAT_CONTEXT_MAX_CHARS` | 24000 | 8000 to 40000 | the rendered context |
+| `HUB_CHAT_TURNS` | 3 | 0 to 6 | earlier turns of the same thread replayed |
+| `HUB_CHAT_KEEP_DAYS` | 30 | 3 to 90 | how long turns are kept |
+| `HUB_CHAT_COHORT_MIN` | 30 | 20 to 500 | enrolled peers needed for a group block |
+| `HUB_CHAT_CELL_MIN` | 10 | 5 to 100 | leads needed for one group figure |
+| `HUB_CHAT_GROUP_TIMEOUT_S` | 2 | 1 to 10 | the group query; on a timeout the answer goes ahead without it |
+| `HUB_CHAT_TOOL_ITEMS` | `refuse` | refuse, count | a model run that used a tool: refused, or stored and counted |
+
+The worker's own code is the reference for these settings (`worker/.env.example`); this table
+follows the agreed contract.
+
 ### Operator steps
 
 The deploy kit does the setup: follow `docs/runbooks/first-deployment.md`. Its database part
@@ -762,8 +825,9 @@ part says.
 
 Writes invented people (12 managers, 60 advisors, 3 leadership accounts on the allowlist,
 1 admin), about 2,000 leads with lead ids starting `SYN-`, calls, analyses, items, promises,
-activity and objection exchanges. Every name says "Synthetic" and every quote is an invented
-sentence. It refuses to run on a database that holds any lead not starting with `SYN-`, and
+activity and objection exchanges, and a few finished lead-chat turns on the first five advisors'
+leads (asked by their dev-stack accounts) with a week of the chat ledger. Every name says
+"Synthetic" and every quote is an invented sentence. It refuses to run on a database that holds any lead not starting with `SYN-`, and
 a re-run replaces the previous synthetic rows. Run it with the migration role (a member of
 `hub_api`).
 
@@ -922,7 +986,9 @@ and role resolution of section 6; the api functions listed above; the worker rol
 views; the worker (facts sync, transcript poller, job queue, analysis pipeline, job runner,
 scheduler, health endpoint, housekeeping with the nightly statistics, the access check and the
 retention prune with its access-log days setting, the quote-pass, lead-open and access-check
-warnings, the database-size watch, and storing only the calls that connected); the quality tooling
+warnings, the database-size watch, and storing only the calls that connected); lead chat's database
+side (the question queue, `api.chat_open`, `chat_ask`, `chat_poll`, `chat_clear`, the worker's chat
+functions) and the web data layer (`web/src/api/chat.ts`; the panel itself is not built yet); the quality tooling
 (the pre-launch gate's sample, shadow run, report, hand-check sheets and masking sample, and the
 weekly audit step, off by default); the tests, the seed, CI.
 

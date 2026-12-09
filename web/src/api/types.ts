@@ -1,6 +1,6 @@
 /**
  * Types of every api function's arguments and result, written from the SQL in
- * supabase/migrations (20261202000400, 20261202000500, 20261203000700) and docs/api.md.
+ * supabase/migrations (20261202000400, 20261202000500, 20261203000700, 20261213002000) and docs/api.md.
  * When the SQL changes, change the matching type here and in functions.ts.
  *
  * Conventions: dates are "YYYY-MM-DD" strings (IsoDate), timestamps ISO strings with offset
@@ -745,6 +745,13 @@ export type AccessAction =
   | "signin"
   | "admin";
 
+/** The lead chat's access-log actions (20261213002000). Kept apart from AccessAction because the
+ * admin page's label map is keyed by AccessAction; until it labels these, it shows the code. */
+export type ChatAccessAction = "chat_ask" | "chat_answer" | "chat_read" | "chat_clear";
+
+/** Every action api.admin_access_log accepts as p_action and may return. */
+export type AccessLogAction = AccessAction | ChatAccessAction;
+
 export interface AccessLogRow {
   id: number;
   at: IsoTime;
@@ -752,6 +759,7 @@ export interface AccessLogRow {
   email: string | null;
   name: string | null;
   app_role: string | null;
+  /** also one of ChatAccessAction for lead-chat rows */
   action: AccessAction;
   lead_id: string | null;
   filters: Record<string, Json> | null;
@@ -861,4 +869,152 @@ export interface OpsStatus {
     p90_minutes: number | null;
     quote_pass_rate: number | null;
   }[];
+}
+
+// ---------------------------------------------------------------------------
+// Lead chat (20261213002000): chat_open, chat_ask, chat_poll, chat_clear
+// ---------------------------------------------------------------------------
+
+/** Why chat is not available right now (`status.reason`). `role` and `off`: show nothing of chat. */
+export type ChatReason =
+  | "role"
+  | "off"
+  | "hours"
+  | "closing"
+  | "worker_down"
+  | "floor"
+  | "paused"
+  | "unread"
+  | "day_cap"
+  | "user_day_cap"
+  | "one_at_a_time"
+  | "busy";
+
+/** private.chat_status: carried by every chat result. Unavailability is a normal answer, never an error. */
+export interface ChatStatus {
+  available: boolean;
+  reason: ChatReason | null;
+  /** floor, paused, unread: when chat is back. */
+  until: IsoTime | null;
+  /** hours, closing, day_cap: when chat opens again. */
+  opens_at: IsoTime | null;
+  user_left_today: number;
+  user_day_max: number;
+  /** median wait of today's answers, once there are at least 5 */
+  typical_wait_s: number | null;
+  /** the lead of the caller's open question (any lead, this one included), while in scope */
+  pending_lead_id: string | null;
+}
+
+export type ChatState = "queued" | "running" | "done" | "failed" | "expired" | "refused";
+export type ChatProgress = "queued" | "reading" | "asking" | "checking" | "finished";
+
+/** Written by the worker with each progress step; every key may be missing. */
+export interface ChatProgressDetail {
+  calls?: number;
+  items?: number;
+  promises?: number;
+  group_leads?: number | null;
+  [key: string]: Json | undefined;
+}
+
+/** The kind of a citation as the worker resolved its ref (F, S, C, E, I, P, X, N, G, A). The worker
+ * writes `skill_gap` for a skill gap; `gap` is accepted too. */
+export type ChatCitationKind =
+  | "facts"
+  | "story"
+  | "call"
+  | "earlier_call"
+  | "item"
+  | "promise"
+  | "exchange"
+  | "not_enrolled"
+  | "skill_gap"
+  | "gap"
+  | "activity";
+
+export interface ChatCitation {
+  ref: string;
+  kind: ChatCitationKind | string;
+  label: string | null;
+  call_id: string | null;
+  call_no: number | null;
+  call_started_at: IsoTime | null;
+  why: string | null;
+}
+
+export interface ChatGroupBasis {
+  kind: "persona_experience_role" | "persona_experience" | "persona_role" | "persona" | "experience_role";
+  persona_code: PersonaCode | null;
+  best_fit?: boolean;
+  experience_band: string | null;
+  role_domain: string | null;
+  leads: number;
+}
+
+export interface ChatWhatWorked {
+  text: string;
+  basis: ChatGroupBasis | null;
+  refs: string[];
+  playbook_snippet_ids: number[];
+}
+
+/** A checked answer, as the worker stored it. Unknown keys must be ignored. */
+export interface ChatAnswer {
+  text: string;
+  not_in_record: boolean;
+  citations: ChatCitation[];
+  what_worked: ChatWhatWorked | null;
+  next_steps: string[];
+  coverage: "full" | "partial" | "none";
+  confidence: "high" | "medium" | "low";
+  model?: string;
+  prompt_version?: string;
+  written_at?: IsoTime;
+  [key: string]: unknown;
+}
+
+/** One question and its answer, the caller's own. */
+export interface ChatTurn {
+  request_id: number;
+  asked_at: IsoTime;
+  /** masked; "[withheld]" when it never got through the full masker */
+  question: string;
+  state: ChatState;
+  progress: ChatProgress;
+  progress_at: IsoTime;
+  progress_detail: ChatProgressDetail;
+  answer: ChatAnswer | null;
+  fail_reason: string | null;
+  finished_at: IsoTime | null;
+  waited_s: number;
+}
+
+export interface ChatOpen {
+  status: ChatStatus;
+  keep_days: number;
+  /** newest first, 10 a page */
+  turns: ChatTurn[];
+  more: boolean;
+  /** the caller's open question on this lead */
+  pending: ChatTurn | null;
+}
+
+export interface ChatAskResult {
+  /** null when refused */
+  request_id: number | null;
+  state: ChatState;
+  /** questions queued ahead (while queued) */
+  position: number | null;
+  status: ChatStatus;
+}
+
+export interface ChatPollResult extends ChatTurn {
+  position: number | null;
+  status: ChatStatus;
+}
+
+export interface ChatClearResult {
+  ok: true;
+  deleted: number;
 }

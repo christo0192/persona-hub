@@ -205,13 +205,41 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
     ).fetchall()
     assert rows == [
         ("worker", "access_check"),
+        ("worker", "chat_claim"),
+        ("worker", "chat_context"),
+        ("worker", "chat_finish"),
+        ("worker", "chat_group"),
+        ("worker", "chat_heartbeat"),
+        ("worker", "chat_reclaim"),
+        ("worker", "chat_set_question"),
         ("worker", "export_access_log"),
         ("worker", "export_rows"),
         ("worker", "lead_open_burst"),
+        ("worker", "prune_chat"),
         ("worker", "prune_dials"),
         ("worker", "prune_retention"),
         ("worker", "prune_seen"),
     ]
+
+
+def test_the_chat_ledger_is_read_only_and_the_chat_table_unreachable(wconn, su):
+    """The worker reads chat's daily ledger and nothing else of chat directly: no view of the
+    questions, and the ledger only for select."""
+    assert su.execute("select to_regclass('worker.chat_request')").fetchone()[0] is None
+    privileges = su.execute(
+        "select privilege_type from information_schema.role_table_grants"
+        " where grantee = 'hub_worker' and table_schema = 'worker' and table_name = 'chat_usage'"
+    ).fetchall()
+    assert [p[0] for p in privileges] == ["SELECT"]
+    with transaction(wconn):
+        wconn.execute("select day, ran, failed from worker.chat_usage limit 1").fetchall()
+    for statement in (
+        "insert into worker.chat_usage (day) values (current_date)",
+        "delete from worker.chat_usage",
+        "select * from private.chat_request",
+    ):
+        with pytest.raises(errors.InsufficientPrivilege), transaction(wconn):
+            wconn.execute(statement)
 
 
 def test_transient_classification():

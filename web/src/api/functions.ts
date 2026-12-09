@@ -6,7 +6,7 @@
  */
 import { apiClient, type CallOptions } from "./client";
 import type {
-  AccessAction,
+  AccessLogAction,
   AccessLogRow,
   AppUserRow,
   CallCard,
@@ -25,6 +25,10 @@ import type {
   OpsStatus,
   Paged,
   ActivityRow,
+  ChatAskResult,
+  ChatClearResult,
+  ChatOpen,
+  ChatPollResult,
   PersonaPage,
   PersonasResult,
   PersonRow,
@@ -61,6 +65,14 @@ export const api = {
     write<MarkPromiseResult>("mark_promise", a, o),
   personas: (o?: CallOptions) => call<PersonasResult>("personas", {}, o),
   persona_page: (a: { p_pid: string }, o?: CallOptions) => call<PersonaPage>("persona_page", a, o),
+
+  // ---- lead chat (20261213002000); the caller's own thread only ----
+  chat_open: (a: { p_lead_id: string; p_before?: number | null }, o?: CallOptions) =>
+    call<ChatOpen>("chat_open", a, o),
+  chat_ask: (a: { p_lead_id: string; p_question: string; p_client_key: string }, o?: CallOptions) =>
+    write<ChatAskResult>("chat_ask", a, o),
+  chat_poll: (a: { p_request_id: number }, o?: CallOptions) => call<ChatPollResult>("chat_poll", a, o),
+  chat_clear: (a: { p_lead_id: string }, o?: CallOptions) => write<ChatClearResult>("chat_clear", a, o),
 
   // ---- admin and leadership (20261202000500, 20261203000700) ----
   admin_list_leadership: (o?: CallOptions) => call<LeadershipEntry[]>("admin_list_leadership", {}, o),
@@ -116,7 +128,7 @@ export const api = {
       p_email?: string | null;
       p_from?: IsoDate | null;
       p_to?: IsoDate | null;
-      p_action?: AccessAction | null;
+      p_action?: AccessLogAction | null;
       p_cursor?: string | null;
       p_size?: number;
     } = {},

@@ -26,7 +26,9 @@ ACTION = {
     **{fn: "admin" for fn in NEW_ADMIN},
 }
 LIMITS = {"list": 600, "search": 300, "home": 600, "open": 300, "calls": 600, "mark": 300, "fresh": 600,
-          "admin": 300, "me": 600, "options": 600, "persona": 600}
+          "admin": 300, "me": 600, "options": 600, "persona": 600,
+          # 20261213002000_lead_chat
+          "chat": 10, "chat_poll": 1200, "chat_read": 300}
 LOGGED = {
     "list_leads": "list", "search_leads": "search", "open_lead": "open_lead", "lead_activity": "lead_activity",
     "call_card": "call_card", "mark_promise": "mark_promise",

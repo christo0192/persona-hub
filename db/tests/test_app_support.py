@@ -852,9 +852,12 @@ def test_this_migration_down_and_up(server):
     url = pgtest.create_database(server, name)
     try:
         pgtest.bootstrap(url)
-        pgtest.migrate_up(url)
+        # up to and including this migration only: a later migration's rate actions or flags
+        # would not fit the checks this down file restores
+        ups = pgtest.migration_files()
+        pgtest.apply_files(url, ups[: [p.name for p in ups].index(MIGRATION) + 1])
         down = next(p for p in pgtest.down_files() if p.name == MIGRATION)
-        up = next(p for p in pgtest.migration_files() if p.name == MIGRATION)
+        up = next(p for p in ups if p.name == MIGRATION)
 
         def state(conn: psycopg.Connection) -> dict:
             return {

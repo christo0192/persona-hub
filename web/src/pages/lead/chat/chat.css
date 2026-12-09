@@ -1,0 +1,203 @@
+/* Ask Luna on the lead page: the launcher, the popover (a sheet on phones) and Luna herself.
+   Tokens only (tokens.css); Dark and Bold differ only in the tokens. Loaded with the lead page.
+   Reduced motion: the global rule in hub.css stops every animation and transition, so each of
+   Luna's states is one still frame. */
+
+/* ---------- Luna ---------- */
+.luna{display:block;flex:none;overflow:visible;background:var(--sb);border-radius:50%}
+.lu-face{fill:var(--sb-txh);transition:fill var(--d3) var(--ease)}
+.lu-crater{fill:color-mix(in srgb,var(--sb-txh) 80%,var(--sb-tx))}
+.lu-eye{fill:var(--sb);transform-box:fill-box;transform-origin:center;transition:transform var(--d2) var(--ease)}
+.lu-line{fill:none;stroke:var(--sb);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.lu-mouth{stroke-width:1.8}
+.lu-brow{stroke-width:1.6}
+.luna-sm .lu-line{stroke-width:2.8}
+.luna-sm .lu-brow{stroke-width:2.2}
+.luna-sm .lu-c3{display:none}
+.lu-shut,.lu-joy,.lu-brow,.lu-mouth-joy,.lu-mouth-sorry,.lu-dots,.lu-z{display:none}
+.lu-dots{fill:var(--ac)}
+.lu-dots circle{transform-box:fill-box;transform-origin:center}
+.lu-z{fill:none;stroke:var(--sb-mut);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.lu-body{transform-box:view-box;transform-origin:32px 56px;transition:transform var(--d3) var(--ease)}
+.lu-look{transform:translate(var(--lx,0px),var(--ly,0px));transition:transform 260ms var(--ease)}
+
+/* idle: a blink now and then; the eyes follow the pointer (Luna.tsx sets --lx and --ly) */
+.luna-idle .lu-eye,.luna-listening .lu-eye{animation:lu-blink 7s infinite}
+.luna-idle .lu-eye:nth-child(2),.luna-listening .lu-eye:nth-child(2){animation-delay:30ms}
+@keyframes lu-blink{0%,43%,47%,90%,94%,100%{transform:scaleY(1)}45%,92%{transform:scaleY(.12)}}
+
+/* asleep: eyes shut, slow breathing, a small z */
+.luna-asleep .lu-eyes{display:none}
+.luna-asleep .lu-shut,.luna-asleep .lu-z{display:inline}
+.luna-asleep .lu-face{fill:color-mix(in srgb,var(--sb-txh) 76%,var(--sb))}
+.luna-asleep .lu-body{animation:lu-breathe 5.2s ease-in-out infinite}
+.luna-asleep .lu-z path{animation:lu-z 4.2s ease-in-out infinite}
+.luna-asleep .lu-z .lu-z2{animation-delay:1.4s}
+@keyframes lu-breathe{50%{transform:scale(1.035)}}
+@keyframes lu-z{0%,100%{opacity:.3;transform:translateY(1px)}50%{opacity:1;transform:none}}
+
+/* listening: leans in, eyes toward the composer below */
+.luna-listening{--lx:-1.5px;--ly:2.5px}
+.luna-listening .lu-body{transform:rotate(-6deg) translateY(.5px)}
+
+/* thinking: the step comes from the worker */
+.luna-thinking .lu-eye{animation:none}
+.luna-thinking[data-step=queued]{--lx:2px;--ly:-1.5px}
+.luna-thinking[data-step=queued] .lu-look{animation:lu-wait 3.6s var(--ease) infinite}
+@keyframes lu-wait{0%,40%{transform:translate(2px,-1.5px)}50%,90%{transform:translate(-2px,-1.5px)}100%{transform:translate(2px,-1.5px)}}
+.luna-thinking[data-step=reading]{--lx:-3px;--ly:2px}
+.luna-thinking[data-step=reading] .lu-look{animation:lu-read 2s cubic-bezier(.45,0,.55,1) infinite}
+@keyframes lu-read{0%{transform:translate(-3px,1.5px)}70%{transform:translate(3px,1.5px)}80%{transform:translate(3px,2.5px)}100%{transform:translate(-3px,2.5px)}}
+.luna-thinking[data-step=asking]{--lx:0px;--ly:-3.5px}
+.luna-thinking[data-step=asking] .lu-dots{display:inline}
+.luna-thinking[data-step=asking] .lu-dots circle{animation:lu-dot 1.2s ease-in-out infinite}
+.luna-thinking[data-step=asking] .lu-dots circle:nth-child(2){animation-delay:.16s}
+.luna-thinking[data-step=asking] .lu-dots circle:nth-child(3){animation-delay:.32s}
+@keyframes lu-dot{0%,60%,100%{transform:none;opacity:.55}30%{transform:translateY(-2px);opacity:1}}
+.luna-thinking[data-step=checking]{--lx:0px;--ly:2.5px}
+.luna-thinking[data-step=checking] .lu-body{animation:lu-nod 1.1s ease-in-out infinite}
+@keyframes lu-nod{0%,100%{transform:none}45%{transform:translateY(2px) rotate(-1deg)}}
+
+/* done: smiling eyes and one small hop */
+.luna-done .lu-eyes,.luna-done .lu-mouth{display:none}
+.luna-done .lu-joy,.luna-done .lu-mouth-joy{display:inline}
+.luna-done .lu-body{animation:lu-hop 720ms var(--ease) 1 both}
+@keyframes lu-hop{0%{transform:none}35%{transform:translateY(-5px)}68%{transform:translateY(0) scale(1.02,.97)}100%{transform:none}}
+
+/* error: a calm sorry look, no shaking */
+.luna-error{--lx:0px;--ly:2px}
+.luna-error .lu-mouth{display:none}
+.luna-error .lu-mouth-sorry,.luna-error .lu-brow{display:inline}
+.luna-error .lu-eye{transform:scaleY(.8)}
+.luna-error .lu-body{transform:rotate(4deg) translateY(1px)}
+
+/* ---------- launcher ---------- */
+.lc-space{height:48px}
+.lc-launch{position:fixed;right:calc(24px + env(safe-area-inset-right,0px));bottom:calc(24px + env(safe-area-inset-bottom,0px));z-index:40;width:56px;height:56px;padding:0;border-radius:50%;border:1px solid var(--line2);background:var(--sb);color:var(--sb-txh);display:grid;place-items:center;cursor:pointer;box-shadow:0 8px 24px rgba(0,0,0,.28);transition:transform var(--d2) var(--ease),box-shadow var(--d2) var(--ease)}
+.lc-launch:hover{transform:translateY(-1px);box-shadow:0 10px 28px rgba(0,0,0,.32)}
+.lc-launch:active{transform:scale(.96)}
+.lc-launch:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
+.lc-dot{position:absolute;top:1px;right:1px;width:14px;height:14px;border-radius:50%;background:var(--ac);border:2px solid var(--bg);animation:lc-in var(--d3) var(--ease) both}
+@keyframes lc-in{from{transform:scale(.4);opacity:0}}
+
+/* ---------- popover ---------- */
+.lc-pop{position:fixed;right:calc(24px + env(safe-area-inset-right,0px));bottom:calc(92px + env(safe-area-inset-bottom,0px));z-index:41;width:min(420px,calc(100vw - 32px));height:min(640px,calc(100vh - 128px));height:min(640px,calc(100dvh - 128px));display:flex;flex-direction:column;background:var(--s1);border:1px solid var(--line2);border-radius:var(--r-panel);box-shadow:0 16px 48px rgba(0,0,0,.32);transform-origin:calc(100% - 28px) calc(100% + 40px);animation:lc-pop var(--d2) var(--ease) both;overflow:hidden}
+.lc-pop:focus{outline:none}
+.lc-pop:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+@keyframes lc-pop{from{opacity:0;transform:translateY(8px) scale(.98)}}
+.lc-hd{flex:none;display:flex;align-items:center;gap:12px;padding:12px 12px 12px 16px;border-bottom:1px solid var(--line)}
+.lc-hd-t{flex:1 1 auto;min-width:0}
+.lc-hd-t h2{font-size:15px;line-height:20px;font-weight:500;color:var(--tx)}
+.lc-hd-t p{font-size:12px;line-height:16px;color:var(--mut)}
+.lc-clear{flex:none;color:var(--tx2)}
+.lc-x{flex:none;width:32px;height:32px;padding:0;display:grid;place-items:center;border:0;border-radius:var(--r-ctl);background:none;color:var(--tx2);cursor:pointer;transition:background-color var(--d1) var(--ease),color var(--d1) var(--ease)}
+.lc-x:hover{background:var(--s2);color:var(--tx)}
+.lc-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:16px}
+.lc-earlier{display:flex;justify-content:center;margin-bottom:16px}
+.lc-center{text-align:center;margin-bottom:12px}
+.lc-fine{font-size:12px;line-height:16px;color:var(--mut)}
+
+/* empty thread */
+.lc-empty{display:flex;flex-direction:column;gap:4px}
+.lc-empty>p:first-child{color:var(--tx2)}
+.lc-sugg{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.lc-sq{width:100%;min-height:40px;padding:8px 12px;border:1px solid var(--line2);border-radius:var(--r-ctl);background:var(--s1);color:var(--tx);text-align:left;font-size:13px;line-height:20px;cursor:pointer;transition:background-color var(--d1) var(--ease),transform var(--d1) var(--ease)}
+.lc-sq:hover{background:var(--s2)}
+.lc-sq:active{transform:scale(.99)}
+.lc-sq[disabled]{opacity:.55;cursor:not-allowed;transform:none}
+
+/* the thread */
+.lc-thread{display:flex;flex-direction:column;gap:20px}
+.lc-thread>li{display:flex;flex-direction:column;gap:12px;min-width:0}
+.lc-q{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.lc-qb{max-width:88%;padding:8px 12px;border:1px solid var(--line2);border-radius:12px 12px 4px 12px;background:var(--s2);color:var(--tx);white-space:pre-wrap;overflow-wrap:anywhere}
+.lc-qm{font-size:12px;line-height:16px;color:var(--mut)}
+.lc-text{display:flex;flex-direction:column;gap:8px;overflow-wrap:anywhere}
+.lc-ul{display:flex;flex-direction:column;gap:4px}
+.lc-ul li{position:relative;padding-left:14px}
+.lc-ul li::before{content:"";position:absolute;left:2px;top:8px;width:4px;height:4px;border-radius:1px;background:var(--mut)}
+.lc-a{display:flex;flex-direction:column;gap:12px;min-width:0}
+.lc-who{display:flex;align-items:center;gap:8px;margin-bottom:-4px;font-size:12px;line-height:16px;font-weight:500;color:var(--tx2)}
+.lu-quiet,.lu-quiet *{animation:none!important}
+.lc-nir{display:flex;align-items:flex-start;gap:8px;padding:8px 12px;border-radius:var(--r-ctl);background:var(--s2);color:var(--tx)}
+.lc-nir .ic{margin-top:2px;color:var(--tx2)}
+.lc-next h4,.lc-ww h4{font-size:13px;line-height:20px;font-weight:500;color:var(--tx2);margin-bottom:4px}
+.lc-ww{padding:12px;border:1px solid var(--line);border-radius:var(--r-ctl);display:flex;flex-direction:column;gap:6px}
+.lc-ww h4{margin-bottom:0}
+.lc-basis{font-size:12px;line-height:16px;color:var(--tx2);font-weight:500}
+.lc-chips{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.lc-used{font-size:12px;line-height:16px;color:var(--mut);margin-right:2px}
+.lc-chip{display:inline-flex;align-items:center;min-height:28px;padding:2px 8px;border:1px solid var(--line2);border-radius:var(--r-tag);background:none;color:var(--tx);font-size:12px;line-height:16px;font-weight:500;text-align:left;cursor:pointer;overflow-wrap:anywhere;transition:background-color var(--d1) var(--ease),border-color var(--d1) var(--ease),color var(--d1) var(--ease)}
+.lc-chip:hover{background:var(--s2)}
+.lc-chip[aria-expanded=true]{background:var(--sel);border-color:var(--sel);color:var(--sel-on)}
+.lc-cite{margin-top:8px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--r-ctl);background:var(--s2);display:flex;flex-direction:column;gap:2px;animation:rise var(--d2) var(--ease) both}
+.lc-cite b{font-weight:500;font-size:13px;line-height:20px}
+.lc-cite p{font-size:13px;line-height:20px;color:var(--tx2)}
+.lc-af{display:flex;align-items:center;gap:8px;margin:-4px 0 -8px -12px}
+.lc-copy{color:var(--tx2)}
+.lc-fail{display:flex;align-items:flex-start;gap:12px}
+.lc-fail-l{margin-top:2px}
+.lc-fail-b{display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-width:0}
+.lc-fail-b p{color:var(--tx2)}
+
+/* thinking */
+.lc-think{padding:12px 16px 16px;border:1px solid var(--line);border-radius:var(--r-panel);display:flex;flex-direction:column;gap:12px}
+.lc-th{display:flex;align-items:center;gap:16px}
+.lc-tt{min-width:0}
+.lc-tt-h{display:flex;align-items:baseline;gap:8px}
+.lc-tt-h b{font-weight:500}
+.lc-timer{color:var(--tx2)}
+.lc-tt-s{margin-top:2px;font-size:12px;line-height:16px;color:var(--mut)}
+.lc-steps{display:flex;flex-direction:column;gap:8px}
+.lc-steps li{display:flex;align-items:flex-start;gap:10px;color:var(--tx2);font-size:13px;line-height:20px}
+.lc-steps li.cur{color:var(--tx)}
+.lc-sd{flex:none;width:16px;height:16px;margin-top:2px;border-radius:50%;display:grid;place-items:center;background:var(--s3);color:var(--tx2)}
+.lc-steps li.cur .lc-sd{background:none;border:2px solid var(--ac);position:relative}
+.lc-steps li.cur .lc-sd::after{content:"";width:6px;height:6px;border-radius:50%;background:var(--ac);animation:lc-beat 1.4s ease-in-out infinite}
+@keyframes lc-beat{50%{transform:scale(.6);opacity:.6}}
+.lc-slow{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;color:var(--tx2);font-size:13px;line-height:20px}
+
+/* footer: unavailable line and composer, or the clear confirm */
+.lc-foot{flex:none;padding:12px 16px 16px;border-top:1px solid var(--line)}
+.lc-off{display:flex;align-items:flex-start;gap:8px;margin-bottom:10px;color:var(--tx2);font-size:13px;line-height:20px}
+.lc-off .ic{margin-top:2px;color:var(--mut)}
+.lc-off p{min-width:0;overflow-wrap:anywhere}
+.lc-comp{border:1px solid var(--ctl);border-radius:var(--r-ctl);background:var(--bg);transition:border-color var(--d1) var(--ease)}
+.lc-comp:focus-within{outline:2px solid var(--focus);outline-offset:0;border-color:transparent}
+.lc-comp textarea{display:block;width:100%;min-height:48px;max-height:160px;field-sizing:content;resize:none;border:0;background:none;padding:10px 12px 4px;color:var(--tx);font:inherit;line-height:20px}
+.lc-comp textarea:focus{outline:none}
+.lc-comp textarea::placeholder{color:var(--mut);opacity:1}
+.lc-comp textarea[disabled]{cursor:not-allowed}
+.lc-comp.off{background:var(--s1)}
+.lc-cb{display:flex;align-items:flex-end;justify-content:space-between;gap:8px;padding:0 8px 8px 12px}
+.lc-quiet{font-size:12px;line-height:16px;color:var(--mut);min-width:0}
+.lc-count{color:var(--tx2)}
+.lc-send{flex:none;width:32px;height:32px;padding:0;display:grid;place-items:center;border:0;border-radius:var(--r-ctl);background:var(--bp);color:var(--bp-tx);cursor:pointer;transition:background-color var(--d1) var(--ease),transform var(--d1) var(--ease),opacity var(--d1) var(--ease)}
+.lc-send:hover{background:var(--bp-h)}
+.lc-send:active{transform:scale(.94)}
+.lc-send[disabled]{opacity:.4;cursor:not-allowed;transform:none}
+.lc-confirm{flex:none;padding:16px;border-top:1px solid var(--line);background:var(--s2);display:flex;flex-direction:column;gap:12px}
+.lc-confirm b{font-weight:500;display:block;margin-bottom:2px}
+.lc-confirm p{color:var(--tx2)}
+.lc-confirm p b{color:var(--tx)}
+.lc-err{color:var(--bad-t)}
+.lc-del{background:var(--bad-s);border-color:var(--bad-s);color:var(--bad-t)}
+.lc-del:hover{background:var(--bad-s);border-color:var(--bad)}
+
+/* phones: a full-screen sheet; the launcher waits underneath */
+@media (max-width:639px){
+  .lc-launch{right:calc(16px + env(safe-area-inset-right,0px));bottom:calc(16px + env(safe-area-inset-bottom,0px))}
+  .lc-launch.on{display:none}
+  .lc-pop{inset:0;width:100%;height:100%;max-height:none;border:0;border-radius:0;box-shadow:none;animation-name:lc-sheet}
+  .lc-hd{padding-top:max(12px,env(safe-area-inset-top,0px));padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(12px,env(safe-area-inset-right,0px))}
+  .lc-foot,.lc-confirm{padding-bottom:max(16px,env(safe-area-inset-bottom,0px))}
+  .lc-x{width:40px;height:40px}
+  .lc-sq,.lc-chip{min-height:44px}
+  .lc-send{width:40px;height:40px}
+}
+@keyframes lc-sheet{from{opacity:0;transform:translateY(16px)}}
+
+@media (forced-colors:active){
+  .lc-launch,.lc-pop,.lc-chip,.lc-comp{border:1px solid CanvasText}
+  .luna{forced-color-adjust:none}
+}

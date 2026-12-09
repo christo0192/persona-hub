@@ -21,6 +21,8 @@ EXPECTED_API = {
     "admin_list_playbook_snippets", "admin_save_playbook_snippet", "admin_set_playbook_snippet_state",
     "admin_access_log", "admin_list_users", "admin_list_people", "admin_list_work_days", "admin_ops_status",
     "admin_resume_queue",
+    # 20261213002000_lead_chat
+    "chat_open", "chat_ask", "chat_poll", "chat_clear",
 }
 
 API_ROLES = ("anon", "authenticated", "service_role")
@@ -76,17 +78,18 @@ def test_api_function_rules(su, name):
     decl = match.group("decl")
     assert "private." not in decl.replace("private.access_ctx", "").replace("private.lead%rowtype", "").replace(
         "private.call%rowtype", ""
-    ), f"{signature}: the declare section must not read anything"
+    ).replace("private.chat_request%rowtype", ""), f"{signature}: the declare section must not read anything"
     assert ":=" not in decl, f"{signature}: no initialisers in the declare section"
     assert re.match(
-        r"\s*v\s*:=\s*private\.current_access\(\)\s*;\s*perform\s+private\.rate_check\(v,\s*'[a-z]+'\)\s*;",
+        r"\s*v\s*:=\s*private\.current_access\(\)\s*;\s*perform\s+private\.rate_check\(v,\s*'[a-z_]+'\)\s*;",
         match.group("rest"),
     ), f"{signature}: must start with current_access() then rate_check()"
 
 
 LEAD_FUNCTIONS = {"list_leads", "search_leads", "home_counts", "open_lead", "lead_activity", "recent_calls",
                   "call_card", "mark_promise",
-                  "me", "lead_filter_options", "home_breakdown", "personas", "persona_page"}
+                  "me", "lead_filter_options", "home_breakdown", "personas", "persona_page",
+                  "chat_open", "chat_ask", "chat_poll", "chat_clear"}
 
 
 @pytest.mark.parametrize("name", sorted(LEAD_FUNCTIONS))
@@ -185,6 +188,15 @@ WORKER_FUNCTIONS = {
     "worker.prune_seen(integer)": 1,
     # 20261212001900: the nightly retention of the packed dials (keep days, 30 to 730)
     "worker.prune_dials(integer)": 1,
+    # 20261213002000: lead chat (claim, mask, context, group figures, heartbeat, finish, reclaim, retention)
+    "worker.chat_claim(text,integer,integer)": 3,
+    "worker.chat_set_question(bigint,text,text)": 3,
+    "worker.chat_context(bigint,text,jsonb)": 3,
+    "worker.chat_group(bigint,text,jsonb)": 3,
+    "worker.chat_heartbeat(bigint,text,integer,text,jsonb)": 5,
+    "worker.chat_finish(bigint,text,text,jsonb,text,jsonb)": 6,
+    "worker.chat_reclaim()": 0,
+    "worker.prune_chat(integer)": 1,
 }
 
 

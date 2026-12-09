@@ -8,7 +8,8 @@ Modes:
                    sources are configured (never their names), when the facts sync runs, and the
                    BigQuery day account (both allowances and today's bytes, read from
                    sync_state) and the model's weekly limit floor with the saved reading (one
-                   line, read from sync_state), then exit; runs nothing, writes nothing, takes no
+                   line, read from sync_state), and the lead chat (on or off, its caps, the
+                   prompt version), then exit; runs nothing, writes nothing, takes no
                    lock, calls no model and no BigQuery
   --poll-dry-run   print what one transcript detect poll and the nightly sweep would scan, from
                    BigQuery dry runs only (no data read, nothing billed or counted), and the
@@ -29,7 +30,9 @@ setting stops the process with exit code 2 and a message naming it. Required bey
 defaults: HUB_LOG_SALT (16 characters or more, so log references stay stable across restarts),
 every private file in HUB_PRIVATE_DIR, the name model when HUB_MASK_REQUIRE_NER is on,
 HUB_DATABASE_URL (and HUB_DATABASE_SESSION_URL behind a transaction pooler), and the transcript
-source settings (HUB_BQ_PROJECT, HUB_BQ_TRANSCRIPT_TABLE). The facts source is used when the
+source settings (HUB_BQ_PROJECT, HUB_BQ_TRANSCRIPT_TABLE), and with HUB_CHAT=on the weekly limit
+floor (hub_worker.chat.settings). With HUB_CHAT=on and no usable chat prompt the worker starts with
+chat disabled and /healthz warns; `--check` reports it and exits 2. The facts source is used when the
 private directory also holds `sources.json`; without it the facts loop says "not configured".
 A database that cannot be reached gives exit code 3. When another worker process already holds
 the lock, this one exits with 0 (a backfill or a dials load exits with 4: it did not run). A
@@ -331,6 +334,31 @@ def describe_model_limit(settings: Settings, db: DbSettings) -> str:
     return describe(settings.model_floor_pct, stored)
 
 
+def describe_chat(settings: Settings) -> str:
+    """`--check`: whether the lead chat is on, its caps and its prompt version (no lead data)."""
+    c = settings.chat
+    if c is None or not c.on:
+        return "chat: off (HUB_CHAT)"
+    if c.prompt_problem is not None:
+        return f"chat: on but DISABLED, the prompt is not usable ({c.prompt_problem})"
+    from hub_worker.chat.prompt import ChatPrompt
+
+    try:
+        prompt = f"prompt {ChatPrompt.load(settings.private_dir).version} found"
+    except PrivateContentError as e:
+        prompt = f"prompt not usable ({e})"
+    return (
+        f"chat: on, slots {c.slots}, day {c.day_max}, user {c.user_day_max}, queue {c.queue_max}, "
+        f"keep {c.keep_days} days, tool items {c.tool_items}, {prompt}"
+    )
+
+
+def chat_check_failed(settings: Settings) -> bool:
+    """`--check` fails when HUB_CHAT is on and its prompt cannot be used (the worker itself would
+    start with chat disabled; a pre-deploy check must catch it)."""
+    return settings.chat is not None and settings.chat.on and settings.chat.prompt_problem is not None
+
+
 def poll_dry_run(
     env: Mapping[str, str] | None,
     now: datetime | None = None,
@@ -603,7 +631,12 @@ def main(
         line, readable = describe_bq_day(sources)
         print(line)
         print(describe_model_limit(settings, db))
-        return 0 if readable else _refuse("the BigQuery day account cannot be read", EXIT_UNREACHABLE)
+        print(describe_chat(settings))
+        if not readable:
+            return _refuse("the BigQuery day account cannot be read", EXIT_UNREACHABLE)
+        if chat_check_failed(settings):
+            return _refuse("HUB_CHAT is on but the chat prompt cannot be used", EXIT_CONFIG)
+        return 0
 
     if args.backfill_facts:
         return backfill_facts(args, settings, db, sources, env)
@@ -642,7 +675,7 @@ def main(
             WorkWindow(settings.work_start, settings.work_stop),
             clock=clock,
             drain_s=settings.drain_timeout_s,
-            on_drain_timeout=service.runner.abort,
+            on_drain_timeout=service.abort,
         )
         service.lock_alive = lock.is_held
         service.on_lock_lost = scheduler.request_stop

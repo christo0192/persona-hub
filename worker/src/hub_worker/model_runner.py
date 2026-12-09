@@ -95,6 +95,9 @@ class RunResult:
     attempts: int = 0
     seconds: float = 0.0
     reason: str = ""  # a short code, never model or transcript text
+    # how many items of each type the run's event stream held (agent_message, reasoning, and any
+    # tool use such as command_execution); the type names come from the CLI, never from the model
+    items: Mapping[str, int] = field(default_factory=dict)
 
     @property
     def should_pause(self) -> bool:
@@ -107,6 +110,7 @@ class _Attempt:
     text: str | None
     usage: Mapping[str, int]
     reason: str
+    items: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -119,12 +123,28 @@ class HealthResult:
     version: str | None = None
 
 
-def parse_events(stdout: str) -> tuple[str | None, dict[str, int], list[str], list[str]]:
-    """(last agent message, usage, error messages, non-JSON lines) from the JSONL stream."""
+_ITEM_TYPE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+
+
+def _item_type(item: Mapping[str, object]) -> str:
+    """An item's type as a short code; anything that is not one counts as `unknown`."""
+    t = item.get("type")
+    return t if isinstance(t, str) and _ITEM_TYPE.fullmatch(t) else "unknown"
+
+
+def parse_events(
+    stdout: str, items: dict[str, int] | None = None
+) -> tuple[str | None, dict[str, int], list[str], list[str]]:
+    """(last agent message, usage, error messages, non-JSON lines) from the JSONL stream. When
+    `items` is given it receives how many items of each type the stream held: an item with an id
+    counts once whatever events it had (started, updated, completed), one without an id counts
+    per completed event."""
     text: str | None = None
     usage: dict[str, int] = {}
     errors: list[str] = []
     other: list[str] = []
+    by_id: dict[str, str] = {}
+    anonymous: dict[str, int] = {}
     for raw in stdout.splitlines():
         line = raw.strip()
         if not line:
@@ -137,6 +157,14 @@ def parse_events(stdout: str) -> tuple[str | None, dict[str, int], list[str], li
         if not isinstance(ev, dict):
             continue
         kind = ev.get("type")
+        if isinstance(kind, str) and kind.startswith("item.") and isinstance(ev.get("item"), dict):
+            it = ev["item"]
+            item_id = it.get("id")
+            if isinstance(item_id, str) and item_id:
+                by_id[item_id] = _item_type(it)
+            elif kind == "item.completed":
+                t = _item_type(it)
+                anonymous[t] = anonymous.get(t, 0) + 1
         if kind == "item.completed":
             item = ev.get("item") or {}
             if item.get("type") == "agent_message" and item.get("text"):
@@ -157,6 +185,11 @@ def parse_events(stdout: str) -> tuple[str | None, dict[str, int], list[str], li
             err = ev.get("error") or {}
             if err.get("message"):
                 errors.append(str(err["message"]))
+    if items is not None:
+        for t in by_id.values():
+            items[t] = items.get(t, 0) + 1
+        for t, n in anonymous.items():
+            items[t] = items.get(t, 0) + n
     return text, usage, errors, other
 
 
@@ -324,9 +357,10 @@ class CodexRunner:
                 self._procs.discard(proc)
         if self._aborted:
             return _Attempt(RunStatus.FAILED, None, {}, "stopping")
-        text, usage, errors, other = parse_events(stdout or "")
+        items: dict[str, int] = {}
+        text, usage, errors, other = parse_events(stdout or "", items)
         if text:
-            return _Attempt(RunStatus.OK, text, usage, "ok")
+            return _Attempt(RunStatus.OK, text, usage, "ok", items)
         status = classify_failure("\n".join([*errors, stderr or "", *other]))
         if status is RunStatus.AUTH:
             return _Attempt(status, None, usage, "not_logged_in")
@@ -366,7 +400,7 @@ class CodexRunner:
             last.usage.get("input_tokens", 0),
             last.usage.get("output_tokens", 0),
         )
-        return RunResult(status, last.text, last.usage, n, seconds, reason)
+        return RunResult(status, last.text, last.usage, n, seconds, reason, last.items)
 
     def read_limits(self) -> LimitReading:
         """One limit reading through the model gate (`<codex> limits -m <model>`): the gate runs a

@@ -1,0 +1,212 @@
+{
+  "about": "Shared test vectors for structured masking of typed text. Each input is invented. 'vectors': 'expected' is the input after the worker's pattern pass (hub_worker.masking.PATTERNS, in order) and after private.chat_mask_basic in SQL; the two must agree. 'chat_vectors': typed chat questions only; 'expected' is the input after private.chat_mask_basic, which also masks phone numbers typed in groups (10 to 13 digits in groups joined by single spaces, hyphens or dots, optional leading plus); the worker's chat masking must agree.",
+  "vectors": [
+    {
+      "name": "plain",
+      "input": "What did we promise this lead, and is anything overdue?",
+      "expected": "What did we promise this lead, and is anything overdue?"
+    },
+    {
+      "name": "email",
+      "input": "Send it to someone@example.com today",
+      "expected": "Send it to [EMAIL] today"
+    },
+    {
+      "name": "email_dotted",
+      "input": "Write to first.last+tag@example.org please",
+      "expected": "Write to [EMAIL] please"
+    },
+    {
+      "name": "email_subdomain",
+      "input": "It is someone@mail.example.com",
+      "expected": "It is [EMAIL].com"
+    },
+    {
+      "name": "spoken_email",
+      "input": "his mail is some dot one at example dot com",
+      "expected": "his mail is [EMAIL]"
+    },
+    {
+      "name": "spoken_email_at_the_rate",
+      "input": "write to someone at the rate example dot in",
+      "expected": "write to [EMAIL]"
+    },
+    {
+      "name": "upi_known",
+      "input": "pay to someone.k@okaxis now",
+      "expected": "pay to [UPI] now"
+    },
+    {
+      "name": "upi_known_upper",
+      "input": "pay to SOMEONE@YBL now",
+      "expected": "pay to [UPI] now"
+    },
+    {
+      "name": "upi_any",
+      "input": "the handle is someone@bank today",
+      "expected": "the handle is [UPI] today"
+    },
+    {
+      "name": "card_spaced",
+      "input": "card 4111 1111 1111 1111 expired",
+      "expected": "card [CARD] expired"
+    },
+    {
+      "name": "card_dashed",
+      "input": "card 4111-1111-1111-1111 expired",
+      "expected": "card [CARD] expired"
+    },
+    {
+      "name": "card_plain",
+      "input": "card 4111111111111111 expired",
+      "expected": "card [CARD] expired"
+    },
+    {
+      "name": "aadhaar_spaced",
+      "input": "aadhaar 1234 5678 9012 given",
+      "expected": "aadhaar [AADHAAR] given"
+    },
+    {
+      "name": "aadhaar_plain",
+      "input": "aadhaar 123456789012 given",
+      "expected": "aadhaar [AADHAAR] given"
+    },
+    {
+      "name": "pan_upper",
+      "input": "PAN is ABCDE1234F",
+      "expected": "PAN is [PAN]"
+    },
+    {
+      "name": "pan_lower",
+      "input": "pan is abcde1234f",
+      "expected": "pan is [PAN]"
+    },
+    {
+      "name": "phone_plain",
+      "input": "call him on 9000000000 tomorrow",
+      "expected": "call him on [PHONE] tomorrow"
+    },
+    {
+      "name": "phone_country",
+      "input": "call him on +91 9000000000 tomorrow",
+      "expected": "call him on [PHONE] tomorrow"
+    },
+    {
+      "name": "phone_country_dash",
+      "input": "call him on 91-9000000000 tomorrow",
+      "expected": "call him on [PHONE] tomorrow"
+    },
+    {
+      "name": "phone_low_first_digit",
+      "input": "the code is 5000000000 here",
+      "expected": "the code is [DIGITS] here"
+    },
+    {
+      "name": "digits_long",
+      "input": "ref 12345678 and 9876543210123",
+      "expected": "ref [DIGITS] and [DIGITS]"
+    },
+    {
+      "name": "digits_short",
+      "input": "it costs 1500 and takes 12 weeks",
+      "expected": "it costs 1500 and takes 12 weeks"
+    },
+    {
+      "name": "rupees_kept",
+      "input": "fee is Rs 2,50,000 or 250000 INR",
+      "expected": "fee is Rs 2,50,000 or 250000 INR"
+    },
+    {
+      "name": "two_kinds",
+      "input": "mail someone@example.com or call 9000000000",
+      "expected": "mail [EMAIL] or call [PHONE]"
+    },
+    {
+      "name": "newline",
+      "input": "first line\nsecond line 9000000000",
+      "expected": "first line\nsecond line [PHONE]"
+    },
+    {
+      "name": "placeholder_stays",
+      "input": "already [PHONE] and [EMAIL]",
+      "expected": "already [PHONE] and [EMAIL]"
+    },
+    {
+      "name": "non_ascii_text",
+      "input": "कोई नंबर नहीं, just text",
+      "expected": "कोई नंबर नहीं, just text"
+    },
+    {
+      "name": "time_and_date",
+      "input": "call at 10:30 on 12/12/2026",
+      "expected": "call at 10:30 on 12/12/2026"
+    }
+  ],
+  "chat_vectors": [
+    {
+      "name": "grouped_space",
+      "input": "He gave another number 98765 43210, what did we promise?",
+      "expected": "He gave another number [PHONE], what did we promise?"
+    },
+    {
+      "name": "grouped_plus_country_hyphen",
+      "input": "call him on +91 98765-43210 after lunch",
+      "expected": "call him on [PHONE] after lunch"
+    },
+    {
+      "name": "grouped_three",
+      "input": "his number is 9876 543 210 now",
+      "expected": "his number is [PHONE] now"
+    },
+    {
+      "name": "grouped_dot",
+      "input": "reach her at 98765.43210 today",
+      "expected": "reach her at [PHONE] today"
+    },
+    {
+      "name": "grouped_trunk_zero",
+      "input": "the office line 091-98765 43210 rings",
+      "expected": "the office line [PHONE] rings"
+    },
+    {
+      "name": "grouped_hyphen",
+      "input": "try 98765-43210 in the evening",
+      "expected": "try [PHONE] in the evening"
+    },
+    {
+      "name": "unchanged_date_time",
+      "input": "on 2026-12-09 14:30 they said",
+      "expected": "on 2026-12-09 14:30 they said"
+    },
+    {
+      "name": "unchanged_amounts",
+      "input": "paid 15,000 then 20,000",
+      "expected": "paid 15,000 then 20,000"
+    },
+    {
+      "name": "unchanged_call_and_day",
+      "input": "call 3 on 12 Nov",
+      "expected": "call 3 on 12 Nov"
+    },
+    {
+      "name": "unchanged_short_groups",
+      "input": "batch 12 34",
+      "expected": "batch 12 34"
+    },
+    {
+      "name": "unchanged_range",
+      "input": "in 2 to 3 weeks",
+      "expected": "in 2 to 3 weeks"
+    },
+    {
+      "name": "unchanged_dates",
+      "input": "between 2026-12-09 and 2026-12-10",
+      "expected": "between 2026-12-09 and 2026-12-10"
+    },
+    {
+      "name": "unchanged_version",
+      "input": "version 1.2.3 of the plan",
+      "expected": "version 1.2.3 of the plan"
+    }
+  ]
+}

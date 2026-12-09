@@ -20,7 +20,12 @@ Loops (the table of design 7.12):
   measured; see health and db_size). Its first tick (at start-up) and any later tick that finds
   the stored copy different also record the facts schedule in sync_state (lane facts, source
   schedule: the facts_stale limit /healthz uses and the facts times), which api.data_freshness
-  reads for the app's data-age line (`facts_schedule`).
+  reads for the app's data-age line (`facts_schedule`). With chat on it also reads today's chat
+  runs and failures (`chat_failing`) and why chat is closed (`chat_closed`);
+- chat, every HUB_CHAT_EVERY_S seconds in working hours (chat.runner): answers lead-chat
+  questions with its own slot and model runner, under the same weekly limit floor. With HUB_CHAT
+  off (the default) it only publishes {"on": false} to sync_state once; the reclaimer then does
+  nothing for chat.
 
 Housekeeping (`--housekeeping`), in order, each step on its own (a failure is logged and the next
 step runs): the late transcript sweep (60 days; it records only the rows that can matter,
@@ -54,14 +59,23 @@ from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
+from psycopg import errors as pg_errors
 
 from hub_worker.access_check import run_access_check
 from hub_worker.analysis.pipeline import Deps
 from hub_worker.app_export import AppTableExport
+from hub_worker.chat.prompt import ChatPrompt
+from hub_worker.chat.runner import ChatRunner
+from hub_worker.chat.settings import ChatSettings
+from hub_worker.chat.status import OFF as CHAT_OFF
+from hub_worker.chat.status import PROMPT_INVALID as CHAT_PROMPT_INVALID
+from hub_worker.chat.status import ChatStatus
+from hub_worker.chat.store import DbChatStore
 from hub_worker.config import Settings, _backoff, facts_times
 from hub_worker.db import bookkeeping, queue
 from hub_worker.db.connection import Timeouts, connect_from, is_transient, transaction
 from hub_worker.db.settings import DbSettings
+from hub_worker.extraction.taxonomy import SummaryTerms
 from hub_worker.health import MonitorLimits, MonitorReading
 from hub_worker.job_runner import JobRunner, load_runner_settings
 from hub_worker.logs import get_logger
@@ -149,6 +163,14 @@ select count(*) filter (where q.checked > 0), coalesce(sum(q.checked), 0), coale
 """
 
 
+# Today's (IST) chat runs and failures, from the ledger the chat functions keep (counts only).
+_CHAT_TODAY_SQL = """
+select coalesce(sum(u.ran), 0), coalesce(sum(u.failed), 0)
+  from worker.chat_usage u
+ where u.day = (pg_catalog.now() at time zone 'Asia/Kolkata')::date
+"""
+
+
 @dataclass(frozen=True)
 class Sources:
     transcripts: TranscriptSource
@@ -211,6 +233,7 @@ class Service:
         wait: Callable[[float], None] | None = None,
         clock: Callable[[], float] = time.time,
         audit_runner: Callable[[Settings], Any] | None = None,
+        chat_model: Any | None = None,
     ) -> None:
         env = os.environ if env is None else env
         self.settings = settings
@@ -247,6 +270,21 @@ class Service:
             model=self.model,
             guard=self.limit_guard,
         )
+        # the lead chat (chat.runner): built only with HUB_CHAT=on; off, its loop publishes
+        # {"on": false} once and nothing else runs
+        self.chat_settings = settings.chat or ChatSettings()
+        self.chat_store = DbChatStore()
+        window = WorkWindow(settings.work_start, settings.work_stop)
+        self.chat_status = ChatStatus(self.chat_settings, window, self.chat_store, clock=clock)
+        self.chat_runner: ChatRunner | None = None
+        self._chat_off_published = False
+        self._clock = clock
+        if self.chat_settings.usable:
+            self.chat_runner = self._build_chat(env, chat_model)
+        elif self.chat_settings.on:
+            # HUB_CHAT=on without a usable prompt: run everything else, chat stays disabled
+            log.error("chat: HUB_CHAT is on but its prompt cannot be used; chat stays off (%s)",
+                      self.chat_settings.prompt_problem)  # fmt: skip
         self.facts_backoff_s = facts_backoff_s or _backoff(env, "HUB_FACTS_RETRY_S", "30,120,480")
         # the weekly quality audit (design 7.8): its own model runner at its own effort
         self.audit_settings = load_audit_settings(env)
@@ -273,6 +311,38 @@ class Service:
     # ------------------------------------------------------------ plumbing
     def connect(self) -> psycopg.Connection:
         return connect_from(self.db)
+
+    def _build_chat(self, env: Mapping[str, str], chat_model: Any | None) -> ChatRunner:
+        """The chat runner: its own model runner (the chat's timeout and attempts; same model,
+        effort, gate, isolation and weekly limit floor as every other model call)."""
+        c = self.chat_settings
+        model = chat_model or CodexRunner(
+            replace(self.settings, codex_timeout_s=c.timeout_s, codex_max_attempts=c.max_attempts),
+            guard=self.limit_guard,
+        )
+        _use_guard(model, self.limit_guard)
+        return ChatRunner(
+            self.connect,
+            self.chat_store,
+            model,
+            self.maskers.get,
+            ChatPrompt.load(self.settings.private_dir),
+            c,
+            self.chat_status,
+            model_name=self.settings.model,
+            require_ner=self.settings.mask_require_ner,
+            program_names=SummaryTerms.load(self.settings.private_dir).program_names,
+            guard=self.limit_guard,
+            pause_s=self.runner.settings.pause_base_s,
+            clock=self._clock,
+        )
+
+    def abort(self) -> None:
+        """The drain time is over: end every model process (analysis and chat); their work comes
+        back through lease expiry."""
+        self.runner.abort()
+        if self.chat_runner is not None:
+            self.chat_runner.abort()
 
     def deps(self) -> Deps:
         return Deps.from_settings(self.settings, masker=self.maskers.get(), runner=self.model)
@@ -342,6 +412,28 @@ class Service:
 
     def run_jobs(self, ctx: LoopContext) -> None:
         self.runner.tick(ctx.stopping, ctx.beat)
+
+    def run_chat(self, ctx: LoopContext) -> None:
+        """The chat loop. Off (or on without a usable prompt): once, publish the status row as
+        off (so a row left by an earlier process with chat on reads as off, not as a worker that
+        stopped answering; with the prompt problem it carries `reason: prompt_invalid`), then
+        close chat requests an earlier process left open (worker.chat_reclaim, guarded: before
+        the chat migration it does not exist)."""
+        if self.chat_runner is not None:
+            self.chat_runner.tick(ctx.stopping, ctx.beat)
+            return
+        if self._chat_off_published:
+            return
+        detail = dict(CHAT_OFF)
+        if self.chat_settings.on:
+            detail["reason"] = CHAT_PROMPT_INVALID
+        with self.connect() as conn:
+            self.chat_status.publish(conn, detail, force=True)
+        self._chat_off_published = True
+        counts, outcome = self._chat_step("chat reclaim at start", self.chat_store.reclaim)
+        if outcome == "ok" and (counts.get("failed") or counts.get("expired")):
+            log.info("chat reclaim at start: %d failed, %d expired", int(counts.get("failed") or 0),
+                     int(counts.get("expired") or 0))  # fmt: skip
 
     def sync_facts(self, ctx: LoopContext) -> None:
         source = self.sources.facts
@@ -458,6 +550,7 @@ class Service:
             quality_recall_low=bool(quality_recall_low),
             db_size_bytes=int(size_bytes) if size_bytes is not None else None,
             db_size_age_s=age(size_at, from_start=False),
+            **self._chat_reading(in_window),
         )
         self.monitor = reading
         if stored is None or stored[0] != self.facts_schedule():
@@ -465,6 +558,26 @@ class Service:
         if self.limit_guard is not None:
             self.limit_guard.flush()  # a stop whose save failed is saved again
         return reading
+
+    def _chat_reading(self, in_window: bool) -> dict[str, Any]:
+        """With chat on: today's (IST) chat runs and failures from worker.chat_usage, and why chat
+        is closed while in working hours (None when open). Counts and codes only. Off: nothing;
+        on without a usable prompt: only that (/healthz warns chat_prompt_invalid)."""
+        if self.chat_runner is None:
+            return {"chat_prompt_invalid": True} if self.chat_settings.on else {}
+        ran = failed = 0
+        try:
+            with self.connect() as conn, transaction(conn):
+                row = conn.execute(_CHAT_TODAY_SQL).fetchone()
+            if row is not None:
+                ran, failed = int(row[0] or 0), int(row[1] or 0)
+        except psycopg.Error:
+            log.warning("monitor: today's chat figures could not be read")
+        reason = None
+        current = self.chat_status.current
+        if in_window and current is not None and not current.get("open"):
+            reason = current.get("reason") or "closing"  # in the window, not open: past the last claim
+        return {"chat_on": True, "chat_ran_today": ran, "chat_failed_today": failed, "chat_reason": reason}
 
     def facts_schedule(self) -> dict[str, Any]:
         """The facts schedule as api.data_freshness reads it: `facts_max_age_s`, the facts_stale
@@ -499,6 +612,14 @@ class Service:
             return
         with self.connect() as conn:
             queue.reclaim_expired(conn, max_attempts=self.settings.analysis_max_attempts)
+        if self.chat_runner is not None:
+            # chat requests whose lease passed fail as worker_lost (never re-queued); queued ones
+            # left by a worker that is down expire
+            with self.connect() as conn:
+                counts = self.chat_store.reclaim(conn)
+            if counts.get("failed") or counts.get("expired"):
+                log.info("chat reclaim: %d failed (lease passed), %d expired", int(counts.get("failed") or 0),
+                         int(counts.get("expired") or 0))  # fmt: skip
 
     def loops(self) -> list[Loop]:
         return default_loops(
@@ -510,6 +631,7 @@ class Service:
                 "codex_health": self.check_model,
                 "lease_reclaimer": self.reclaim,
                 "monitor": self.read_monitor,
+                "chat": self.run_chat,
             },
             facts_stale=self.facts_stale,
         )
@@ -585,6 +707,11 @@ class Service:
         )
 
     def prune(self) -> dict[str, Any]:
+        """The retention prunes, then, last and each on its own, the chat's two steps (which never
+        fail or skip the prunes before them)."""
+        return {**self._prune_retention(), **self.prune_chat()}
+
+    def _prune_retention(self) -> dict[str, Any]:
         days = self.settings.access_log_keep_days
         keep_seen = self.poller_settings.seen_keep_days
         with self.connect() as conn, transaction(conn):
@@ -637,6 +764,42 @@ class Service:
             "lead_dial_trimmed": dials.get("lead_dial_trimmed", 0),
             "dials_keep_days": keep,
         }
+
+    def prune_chat(self) -> dict[str, Any]:
+        """Two steps, each on its own, after every other prune: chat requests left open by a
+        stopped worker are closed (worker.chat_reclaim), then the chat's retention
+        (worker.prune_chat, HUB_CHAT_KEEP_DAYS). They run with chat off too, so turns never outlive
+        their retention after chat is switched off. Each records `ok`, `absent` (the chat
+        functions are not installed) or `failed` (logged) and never raises: a chat problem cannot
+        fail the night's prune step. Counts only."""
+        keep = self.chat_settings.keep_days
+        out: dict[str, Any] = {"chat_keep_days": keep}
+        reclaimed, out["chat_reclaim"] = self._chat_step("chat reclaim", self.chat_store.reclaim)
+        pruned, out["chat_prune"] = self._chat_step(
+            "chat prune", lambda conn: self.chat_store.prune(conn, keep)
+        )
+        for k in ("chat_request", "chat_user_day", "chat_usage"):
+            out[k] = int(pruned.get(k, 0) or 0)
+        out["chat_failed"] = int(reclaimed.get("failed", 0) or 0)
+        out["chat_expired"] = int(reclaimed.get("expired", 0) or 0)
+        if out["chat_prune"] == "ok":
+            log.info("chat prune: %d requests, %d user days, %d usage days deleted (kept %d days)",
+                     out["chat_request"], out["chat_user_day"], out["chat_usage"], keep)  # fmt: skip
+        return out
+
+    def _chat_step(
+        self, name: str, call: Callable[[Any], dict[str, Any]]
+    ) -> tuple[dict[str, Any], str]:
+        """One guarded chat database call on its own connection: (its counts, ok/absent/failed)."""
+        try:
+            with self.connect() as conn:
+                return call(conn), "ok"
+        except (pg_errors.UndefinedFunction, pg_errors.InsufficientPrivilege):
+            log.info("%s: skipped, the chat functions are not installed", name)
+            return {}, "absent"
+        except Exception:
+            log.error("%s: failed; the other steps are not affected", name, exc_info=True)
+            return {}, "failed"
 
     def export_app_tables(self) -> dict[str, Any]:
         export = self.sources.exports

@@ -5,7 +5,7 @@ What the app may call, what it sends and what comes back. The source of truth is
 disagree, the SQL wins and this file is wrong: fix it in the same change.
 
 Migrations covered: `20261202000300` (helpers and hooks), `20261202000400` (lead functions),
-`20261202000500` (first admin functions), `20261203000700` (app support).
+`20261202000500` (first admin functions), `20261203000700` (app support), `20261213002000` (lead chat).
 
 ## How to call
 
@@ -57,6 +57,9 @@ A refused call writes nothing: no rate count, no log row, no change.
 | `options` | 600 | `lead_filter_options` |
 | `persona` | 600 | `personas`, `persona_page` |
 | `admin` | 300 | every `admin_*` function (shared) |
+| `chat` | 10 | `chat_ask` (a refused ask counts too, and so does a retry of the same ask: the limit is checked before the client key) |
+| `chat_poll` | 1200 | `chat_poll` |
+| `chat_read` | 300 | `chat_open`, `chat_clear` (shared) |
 
 ## Scope
 
@@ -574,6 +577,133 @@ One persona. Not logged. `p_pid` must look like `P01` (`invalid_argument`) and e
 - `snippets`: active approved snippets for this persona and those for any persona (`pid` null).
 - `facts`: the current approved program facts those snippets cite.
 
+## Lead chat: ask the AI about one lead
+
+A person asks a question about one lead they may open; the worker answers it from that lead's
+own record and writes the checked answer back; the app polls for it. A thread is (person, lead)
+and is readable only by the person who asked: a manager, leadership or an admin never sees
+another person's questions or answers (the access log shows who asked about which lead and when,
+never the text). Conversations are kept 30 days unless the person clears them (`keep_days`; the
+worker's `HUB_CHAT_KEEP_DAYS`, 3 to 90), at most 100 turns per thread (the oldest finished turns
+go first). Every function checks the lead's scope on every call, so a turn on a
+lead the caller can no longer open is gone from their view at once.
+
+### Status: is chat available now
+
+Every chat result carries `status` = `{available, reason, until, opens_at, user_left_today,
+user_day_max, typical_wait_s, pending_lead_id}`. Not being available is a normal answer, never
+an error. `reason`, first match wins:
+
+| reason | when | extra |
+|---|---|---|
+| `role` | the flag `chat_roles` does not hold the caller's role (`[]` switches chat off for everyone) | show nothing of chat |
+| `off` | the worker has no chat status row, or says chat is off | show nothing of chat |
+| `hours` | outside the worker's working hours (IST) | `opens_at` |
+| `closing` | the last minutes before the day's stop | `opens_at` (tomorrow) |
+| `worker_down` | the worker's status is more than 120 seconds old | |
+| `floor`, `paused`, `unread` | the weekly AI allowance is at its floor, the model asked us to slow down, or the allowance cannot be read | `until` |
+| `paused` | the model pause flag is set | `until` (null: no end) |
+| `day_cap` | today's answers for everyone plus open questions reached the daily cap | `opens_at` |
+| `user_day_cap` | the caller's answers today plus their open question reached `user_day_max` | |
+| `one_at_a_time` | the caller has an open question (on any lead, this one included) | `pending_lead_id` (null if no longer in scope) |
+| `busy` | too many questions are waiting | |
+
+`user_left_today` = `user_day_max` minus the caller's answers today and open question.
+`typical_wait_s` = the median wait of today's answers once there are at least five, else null.
+The caps come from the worker's status row but are never widened by it (at most 2,000 a day for
+everyone, 100 a person, 100 waiting).
+
+### `chat_open(p_lead_id text, p_before bigint default null)`
+
+Rate `chat_read`. `not_found` for a lead out of scope or removed. Returns `{status, keep_days,
+turns, more, pending}`: `turns` are the caller's own turns on this lead, newest first, 10 a page
+(`p_before` = a `request_id` gives the page before it, `more` says whether one exists);
+`pending` is the caller's open turn on this lead (queued or running) or null. Logged as
+`chat_read` only when at least one turn is returned.
+
+A turn: `{request_id, asked_at, question, state, progress, progress_at, progress_detail, answer,
+fail_reason, finished_at, waited_s}`.
+
+- `question` is stored masked: emails, UPI handles, card, Aadhaar and PAN numbers, phone numbers
+  (also when typed in groups: 10 to 13 digits in groups joined by single spaces, hyphens or dots,
+  with an optional leading plus, such as `98765 43210` or `+91 98765-43210`; a date and time such
+  as `2026-12-09 14:30` stays) and runs of 8 or more digits become `[EMAIL]`, `[UPI]`, `[CARD]`,
+  `[AADHAAR]`, `[PAN]`, `[PHONE]`, `[DIGITS]` before it is stored; names are masked by the worker
+  before any model sees the question. A question that ended before the worker masked it reads
+  `[withheld]`. Masking is pattern-based: other ways of writing a number can still get through,
+  so the panel asks people not to type names, numbers or emails.
+- `state`: `queued`, `running`, `done`, `failed`, `expired`, `refused`.
+- `progress`: `queued`, `reading` (the record is being read), `asking` (the answer is being
+  written), `checking` (the answer is being checked), `finished`; `progress_detail` may carry
+  `calls`, `items`, `promises`, `group_leads`.
+- `answer` (only when `done`): `{text, not_in_record, citations: [{ref, kind, label, call_id,
+  call_no, call_started_at, why}], what_worked: null | {text, basis, refs, playbook_snippet_ids},
+  next_steps, coverage (full, partial, none), confidence (high, medium, low), model,
+  prompt_version, written_at}`. Render every text as plain text. A citation that carries a
+  `call_id` links to that call.
+- `fail_reason` (failed, expired or refused): `timeout`, `invalid_output`, `ungrounded`,
+  `ungrounded_fact`, `unsafe_output`, `floor`, `paused`, `unread`, `model_unavailable`,
+  `model_failed`, `masking_refused`, `scope_lost`, `role`, `worker_lost`, `expired`; treat any
+  other code as "something went wrong".
+
+### `chat_ask(p_lead_id text, p_question text, p_client_key uuid)`
+
+Rate `chat`; refused under maintenance. The question loses control characters (newlines stay),
+runs of spaces become one, more than two blank lines become one; it must then be 2 to 500
+characters (`invalid_argument`, `question`). `p_client_key` is a fresh uuid per ask
+(`invalid_argument`, `client_key` when missing). Asks are serialised across all users until each
+commits, so the day's cap and the queue limit cannot be overshot by people asking at the same
+moment. Sending the same key again returns the same
+request (nothing new is asked, counted or logged), so a retried request never asks twice; the
+same key on another lead is `invalid_argument` (`client_key`). Returns `{request_id, state,
+position, status}`:
+
+- queued: `request_id`, `state` `queued`, `position` = questions queued ahead of it. Logged
+  `chat_ask` with `filters` `{request_id}`.
+- not available: `{request_id: null, state: "refused", position: null, status}` with the reason in
+  `status`. Nothing is stored but the log row (`filters` `{refused: reason}`) and the count.
+
+### `chat_poll(p_request_id bigint)`
+
+Rate `chat_poll`. The caller's own question only, while its lead is still in the caller's scope;
+`not_found` otherwise (another person's request and a missing one look the same). Returns the turn
+plus `position` (while queued, else null) and `status`. Not logged.
+
+Earlier turns: `useChatOpen` in `web/src/api/chat.ts` pages back with `p_before` (`loadEarlier`,
+`allTurns`, `hasEarlier`).
+
+Polling: first poll 2 s after the ask, then every 2 s until 20 s, every 3 s until 60 s, every 5 s
+until 180 s; then stop and offer "Check again" (one poll per press). Stop at once on a final state
+(`done`, `failed`, `expired`, `refused`), on `not_found` and on `not_authorised`; wait 30 s after
+`rate_limited`; do not poll while the tab is hidden. `web/src/api/chat.ts` implements this.
+
+### `chat_clear(p_lead_id text)`
+
+Rate `chat_read`; refused under maintenance. `not_found` for a lead out of scope or removed.
+Deletes the caller's own finished turns on this lead (never an open one, never another
+person's). The daily counts and the usage ledger are not touched. Logged `chat_clear` with
+`rows_returned` = the turns deleted. Returns `{ok, deleted}`.
+
+### For the worker (not callable by the app)
+
+Schema `worker`, executable by `hub_worker` only. Every write is fenced on the request being
+`running` under the caller's worker id; a lost fence returns false (or null) and writes nothing.
+
+| function | does |
+|---|---|
+| `chat_claim(p_worker_id, p_lease_s 30-600, p_queue_max_s 30-900)` | expires questions queued longer than `p_queue_max_s`, then takes the oldest queued one: `{request_id, question, question_masked}` or null (never the lead or the user) |
+| `chat_set_question(p_request_id, p_worker_id, p_question)` | stores the question as the worker's masker left it (1 to 600 characters) |
+| `chat_context(p_request_id, p_worker_id, p_opts {turns 0-6, default 3})` | re-checks that the asker may still open the lead and builds the context from that lead only: `{today, lead, persona, story, calls, items, promises, exchanges, not_enrolled, skill_gaps, dials, activity, playbook, turns}`; on a failed check refuses the request and returns `{refused: "scope_lost" or "role"}`; null when the fence is lost |
+| `chat_group(p_request_id, p_worker_id, p_opts {min 20-500, default 30; cell 5-100, default 10})` | the figures of enrolled leads like this one, counts of leads only (null when no group of `min` peers, or nothing of at least `cell` leads); while the flag `chat_peer_replies` is true (the default), also `peer_replies`: at most six advisor reply summaries (300 characters) from enrolled peers in the same group, only for objection themes this lead raised itself and that at least `cell` peers raised, never an id, date, call number, count, lead quote or advisor turn. Switch them off at once, no deploy: `update private.app_flag set value = 'false' where name = 'chat_peer_replies';` |
+| `chat_heartbeat(p_request_id, p_worker_id, p_lease_s, p_progress default null, p_detail default null)` | extends the lease, records the step: `{held, cancel_requested}` (`cancel_requested` is always false) |
+| `chat_finish(p_request_id, p_worker_id, p_state done or failed, p_answer, p_fail_reason, p_run)` | ends the request, adds its tokens to the ledger, logs `chat_answer`. Limits, checked on the stored jsonb with `pg_column_size` (bytes, not characters of the JSON text, which is smaller): `p_answer` at most 16,384 bytes, `p_run` at most 1,024 bytes; over either, or a missing answer or reason, raises `invalid_argument` (22023) with `details` `p_answer`, `p_run` or `p_fail_reason`, and nothing is written. `ran` (and the asker's day count) is added when `run.ran_model` is true; the worker sets it whenever the model may have run (a timeout, a failed or refused CLI call), the cautious side |
+| `chat_reclaim()` | running requests whose lease passed become failed (`worker_lost`); questions queued over 15 minutes expire. A lost request whose progress had reached `asking` or `checking` may have called the model, so it is also counted as `ran` in `chat_usage` and in the asker's day count, on the IST day it was asked: a run that never reported cannot slip past the caps. Returns `{failed, expired, ran}` |
+| `prune_chat(p_keep_days 3-90)` | deletes finished turns asked before that many IST days ago, per-person day counts older than 35 days and ledger rows older than 400 days |
+
+The worker reads chat's ledger through the view `worker.chat_usage` (one row per IST day: asked,
+ran, failed, expired, refused, tokens, seconds) and publishes chat's status in `sync_state`
+(`analysis` / `chat`), which `admin_ops_status` already lists.
+
 ## Reference tables (schema `app`, select only)
 
 Readable by any signed-in user with a role (a user without one sees no rows):
@@ -642,7 +772,8 @@ while every fact it cites is current.
 `admin_access_log(p_email default null, p_from date default null, p_to date default null,
 p_action default null, p_cursor default null, p_size int default 50)` → `{rows, next_cursor}`,
 newest first. Dates are IST days, inclusive. `p_action` is one of `list, search, open_lead,
-lead_activity, call_card, mark_promise, export, signin, admin`. Each row `id, at, user_id, email,
+lead_activity, call_card, mark_promise, export, signin, admin, chat_ask, chat_answer, chat_read,
+chat_clear`. Each row `id, at, user_id, email,
 name, app_role, action, lead_id, filters, rows_returned`. Reading the log is itself logged.
 
 ### Users and people (admin)
