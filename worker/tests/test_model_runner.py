@@ -181,6 +181,34 @@ class TestParsing:
         text, _, errors, other = parse_events(stdout)
         assert text == "usage limit 401" and errors == [] and other == []
 
+    def test_parse_events_counts_item_types(self) -> None:
+        stdout = "\n".join(
+            json.dumps(e)
+            for e in [
+                {"type": "item.started", "item": {"id": "i1", "type": "command_execution"}},
+                {"type": "item.completed", "item": {"id": "i1", "type": "command_execution"}},
+                {"type": "item.started", "item": {"id": "i2", "type": "web_search"}},  # never completed
+                {"type": "item.completed", "item": {"type": "reasoning", "text": "x"}},
+                {"type": "item.completed", "item": {"type": "reasoning", "text": "y"}},
+                {"type": "item.completed", "item": {"type": "Bad Type!", "text": "z"}},
+                {"type": "item.completed", "item": {"id": "i3", "type": "agent_message", "text": "{}"}},
+            ]
+        )
+        items: dict[str, int] = {}
+        text, _, _, _ = parse_events(stdout, items)
+        assert text == "{}"
+        assert items == {
+            "command_execution": 1, "web_search": 1, "reasoning": 2, "unknown": 1, "agent_message": 1
+        }
+        assert parse_events(stdout)[0] == "{}"  # without `items` nothing changes for analysis
+
+    def test_a_run_reports_its_item_types(
+        self, fake_settings: Callable[..., Settings], fake_env: Callable[..., Path]
+    ) -> None:
+        fake_env("ok", reply='{"ok": true}')
+        r = runner(fake_settings()).run("prompt")
+        assert r.status is RunStatus.OK and r.items == {"reasoning": 1, "agent_message": 1}
+
     def test_error_events_and_stray_lines(self) -> None:
         stdout = "warning: something\n" + json.dumps({"type": "turn.failed", "error": {"message": "boom"}})
         text, usage, errors, other = parse_events(stdout)

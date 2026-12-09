@@ -32,6 +32,11 @@ first); no measurement, or a limit of 0, warns nothing (`hub_worker.db_size`). A
   is on and no valid limit reading has been taken for 30 minutes in working hours), both read
   from the guard itself at request time (`model_limit_conditions`), also never a 503. A health
   record `held` (the probe was not run because the floor holds) is not `model_health_failing`.
+  With the lead chat on (HUB_CHAT=on): `chat_failing` when today at least 5 chat requests failed
+  and at least half as many as the model ran, and the information `chat_closed` (with
+  `chat_reason`) while chat is not open in working hours; the `chat` loop's heartbeat is checked
+  like every loop's; `chat_prompt_invalid` when HUB_CHAT is on but the chat prompt cannot be
+  used (chat then stays disabled; never a 503). With chat off the body is unchanged.
 
 The body holds names of loops and conditions, ages in seconds, counts, rates and the pause time
 only, never lead data and never who. Any other path is 404. Requests are not logged.
@@ -60,9 +65,9 @@ WARNINGS = (
     "facts_stale", "queue_waiting", "model_health_failing", "monitor_stale", "quote_pass_low",
     "lead_open_burst", "access_check_failed", "quality_persona_low", "quality_objection_recall_low",
     "db_size_high", "db_size_critical", "bq_day_high", "bq_day_spent", "bq_day_unsaved",
-    "model_floor_reached", "model_limit_unread",
+    "model_floor_reached", "model_limit_unread", "chat_failing", "chat_prompt_invalid",
 )  # fmt: skip
-INFO = ("model_paused",)
+INFO = ("model_paused", "chat_closed")
 
 
 def bq_day_conditions(snap: DaySnapshot) -> tuple[list[str], dict[str, Any]]:
@@ -147,6 +152,38 @@ class MonitorReading:
     # never measured
     db_size_bytes: int | None = None
     db_size_age_s: float | None = None
+    # the lead chat, read only while HUB_CHAT is on: today's (IST) model runs and failed requests,
+    # and why chat is closed in working hours (None when open)
+    chat_on: bool = False
+    chat_ran_today: int = 0
+    chat_failed_today: int = 0
+    chat_reason: str | None = None
+    # HUB_CHAT=on but the chat prompt cannot be used: the worker runs with chat disabled
+    chat_prompt_invalid: bool = False
+
+
+# chat_failing: at least this many failed chat requests today, and at least half of the runs
+CHAT_FAILING_MIN = 5
+
+
+def chat_conditions(reading: MonitorReading) -> tuple[list[str], list[str], dict[str, Any]]:
+    """The lead chat's warning, information and figures; nothing at all while chat is off, so
+    the body is then exactly as without chat. HUB_CHAT=on without a usable prompt warns
+    `chat_prompt_invalid` (chat runs disabled; a restart cannot cure it)."""
+    if reading.chat_prompt_invalid:
+        return ["chat_prompt_invalid"], [], {}
+    if not reading.chat_on:
+        return [], [], {}
+    warnings: list[str] = []
+    info: list[str] = []
+    failed, ran = reading.chat_failed_today, reading.chat_ran_today
+    if failed >= CHAT_FAILING_MIN and failed >= ran / 2:
+        warnings.append("chat_failing")
+    if reading.in_window and reading.chat_reason:
+        info.append("chat_closed")
+    body = {"chat_ran_today": ran, "chat_failed_today": failed,
+            "chat_reason": reading.chat_reason if reading.in_window else None}  # fmt: skip
+    return warnings, info, body
 
 
 @dataclass(frozen=True)
@@ -207,7 +244,11 @@ def conditions(reading: MonitorReading | None, now: float, limits: MonitorLimits
     pct = size_pct(size_bytes, limits.db_size)
     if reading.model_paused:
         info.append("model_paused")
+    chat_warnings, chat_info, chat_body = chat_conditions(reading)
+    warnings.extend(chat_warnings)
+    info.extend(chat_info)
     return {
+        **chat_body,
         "warnings": warnings,
         "info": info,
         "facts_age_s": facts_age if reading.facts_configured else None,

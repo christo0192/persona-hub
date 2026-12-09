@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from hub_worker.chat.prompt import PLACEHOLDERS, ChatPrompt
 from hub_worker.config import DEFAULT_PRIVATE_DIR
 from hub_worker.extraction.prompt import PromptBuilder
 from hub_worker.extraction.schema import (
@@ -30,7 +31,7 @@ from hub_worker.extraction.schema import (
 from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
 from hub_worker.masking import MaskWords
 from hub_worker.persona import PersonaRules
-from hub_worker.private_content import PROMPT_V6, PrivateDir
+from hub_worker.private_content import CHAT_PROMPT, PROMPT_V6, PrivateDir
 from hub_worker.status_map import StatusMap
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "private.example"
@@ -92,6 +93,23 @@ def test_prompt_explains_advisor_factors_and_why_not_enrolled(private_dir: Path)
     values = [*QUOTE_SPEAKERS, *SIDES, *NOTE_CONFIDENCES]
     assert [v for v in fields + values if f'"{v}"' not in text] == []
     assert Taxonomy.load(private_dir).codes("advisor_factors")
+
+
+CHAT_DIRS = [pytest.param(EXAMPLE, id="example")]
+if (DEFAULT_PRIVATE_DIR / CHAT_PROMPT).is_file():
+    CHAT_DIRS.append(pytest.param(DEFAULT_PRIVATE_DIR, id="real"))
+
+
+@pytest.mark.parametrize("private_dir", CHAT_DIRS)
+def test_chat_prompt_loads_and_fits(private_dir: Path) -> None:
+    """The lead chat's prompt (only where it exists: an install with chat off needs none) has its
+    header, every placeholder once, and fits the instructions budget; the example is always
+    checked."""
+    prompt = ChatPrompt.load(private_dir)
+    assert prompt.version
+    filled = prompt.fill({p: "" for p in PLACEHOLDERS if p != "SCHEMA"})
+    for key in ('"not_in_record"', '"citations"', '"what_worked"', '"coverage"', '"confidence"'):
+        assert key in filled
 
 
 def test_real_prompt_names_every_output_field() -> None:

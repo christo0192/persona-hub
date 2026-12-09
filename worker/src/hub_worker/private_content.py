@@ -25,6 +25,10 @@ SUMMARY_TERMS = "summary_terms.json"
 
 ALL_FILES = (STATUS_MAP, PERSONA_RULES, TAXONOMY, PROMPT_V6, MASK_WORDS, SUMMARY_TERMS)
 
+# The lead chat's prompt (hub_worker.chat.prompt). Not in ALL_FILES: an install with HUB_CHAT off
+# needs no such file; with HUB_CHAT on, load_settings refuses to start without a valid one.
+CHAT_PROMPT = "chat_prompt_v1.txt"
+
 FORMATS = {
     STATUS_MAP: "status_map/1",
     PERSONA_RULES: "persona_rules/1",

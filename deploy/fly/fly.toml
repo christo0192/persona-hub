@@ -55,6 +55,40 @@ kill_timeout = 90
   HUB_HEALTH_HOST = "0.0.0.0"
   HUB_HEALTH_PORT = "8080"
   HUB_PRIVATE_DIR = "/data/private"
+  # The lead chat (hub_worker.chat): off until the owner switches it on. On needs the chat prompt
+  # chat_prompt_v1.txt in /data/private and the weekly limit floor above (the worker refuses to
+  # start otherwise); chat runs under the same floor as every model call. The roles that may
+  # use it are a database flag (chat_roles), which also switches it off at once without a deploy.
+  HUB_CHAT = "off"
+  # One chat answer at a time, in its own slot beside the job slots (together at most 5). One
+  # model run of at most 120 s, one attempt; the lease must outlast it by 20 s and is extended
+  # (with the loop's heartbeat) every 30 s. No claim in the last 3 minutes before HUB_WORK_STOP;
+  # a question waiting longer than 180 s expires.
+  HUB_CHAT_SLOTS = "1"
+  HUB_CHAT_TIMEOUT_S = "120"
+  HUB_CHAT_MAX_ATTEMPTS = "1"
+  HUB_CHAT_LEASE_S = "180"
+  HUB_CHAT_HEARTBEAT_S = "30"
+  HUB_CHAT_LAST_CLAIM_MIN = "3"
+  HUB_CHAT_QUEUE_MAX_S = "180"
+  # Caps the database enforces from the published status: answers per IST day for everyone and
+  # per person, and questions waiting at once. Conversation turns are kept this many days.
+  HUB_CHAT_DAY_MAX = "100"
+  HUB_CHAT_USER_DAY_MAX = "20"
+  HUB_CHAT_QUEUE_MAX = "20"
+  HUB_CHAT_KEEP_DAYS = "30"
+  # The prompt: the record part at most this many characters (older lines are dropped first),
+  # the last 3 turns of the thread, and the figures of enrolled leads like this one only when at
+  # least 30 leads (10 per figure) stand behind them, fetched within 2 s or left out.
+  HUB_CHAT_CONTEXT_MAX_CHARS = "24000"
+  HUB_CHAT_TURNS = "3"
+  HUB_CHAT_COHORT_MIN = "30"
+  HUB_CHAT_CELL_MIN = "10"
+  HUB_CHAT_GROUP_TIMEOUT_S = "2"
+  # refuse: an answer from a run that used any tool (a command, a file read, a search) is not
+  # stored. count: stored, with the tool item types recorded (only if the CLI turns out to emit a
+  # harmless item on every run).
+  HUB_CHAT_TOOL_ITEMS = "refuse"
 
 # Secrets (names only; set with `fly secrets import` from a local file, see
 # docs/runbooks/first-deployment.md). Never put their values in this file.

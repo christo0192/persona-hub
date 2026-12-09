@@ -298,6 +298,7 @@ def test_default_loop_set() -> None:
     assert by["poller"].every_s == 300 and by["codex_health"].every_s == 900
     assert by["lease_reclaimer"].every_s == 60 and by["lease_reclaimer"].in_window is False
     assert by["monitor"].every_s == 60 and by["monitor"].in_window is False  # /healthz warnings
+    assert by["chat"].every_s == 2 and by["chat"].in_window is True  # the lead chat (HUB_CHAT_EVERY_S)
     assert by["facts_sync"].at == tuple(dtime(h, 0) for h in range(8, 22))
     assert facts_sync_times(WorkWindow(dtime(9, 30), dtime(12, 0))) == (dtime(10, 0), dtime(11, 0))
     with pytest.raises(ValueError, match="unknown loop"):
