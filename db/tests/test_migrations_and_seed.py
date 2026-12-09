@@ -142,6 +142,25 @@ def test_seed_fills_a_fresh_database(server):
             dials = Api(conn, leader).call("open_lead", p_lead_id=lead_id)["dials"]
             assert dials["complete"] is True and any(r["kind"] == "attempt" for r in dials["rows"])
             assert dials["listed"] == len(dials["rows"])
+
+            # 20261213002000: synthetic chat turns on synthetic leads, asked by dev-stack accounts,
+            # a week of the ledger, and a status row that says chat is on
+            assert counts["chat_turns"] > 0 and counts["chat_usage_days"] == 7
+            assert conn.execute("select count(*) from private.chat_request").fetchone()[0] == counts["chat_turns"]
+            assert conn.execute(
+                "select count(*) from private.chat_request where lead_id not like 'SYN-%'").fetchone()[0] == 0
+            assert conn.execute("select count(*) from private.chat_usage").fetchone()[0] == 7
+            assert conn.execute("select detail -> 'on' from private.sync_state "
+                                "where lane = 'analysis' and source = 'chat'").fetchone()[0] is True
+            asker_id, lead_id = conn.execute(
+                "select user_id, lead_id from private.chat_request order by request_id limit 1").fetchone()
+            email = next(f"synthetic.advisor{n:03d}@example.test" for n in range(1, 6)
+                         if seed.devstack_user_id(f"synthetic.advisor{n:03d}@example.test") == asker_id)
+            conn.execute("delete from private.app_user where email = %s", [email])  # rebind to the dev-stack id
+            conn.execute("insert into private.app_user (user_id, email) values (%s, %s)", [asker_id, email])
+            thread = Api(conn, User("asker", email, asker_id, "pa")).call("chat_open", p_lead_id=lead_id)
+            assert thread["turns"] and thread["keep_days"] == 30
+            assert Api(conn, leader).call("chat_open", p_lead_id=lead_id)["turns"] == []  # asker only
     finally:
         pgtest.drop_database(server, name)
 

@@ -15,6 +15,11 @@ Besides the stored calls, many leads get synthetic dials that have no call row (
 the dials that did not connect), drawn from a generator of their own so the rest of the data does
 not change, and the dials are marked loaded (sync_state facts / dials), so the lead page lists
 every dial and the Activity tab has one entry per day dialled.
+
+Lead chat (when the database has it): a status row that says chat is on (the dev stack has no worker,
+so it reads "not answering" two minutes later), a few finished synthetic turns on the leads of the
+first five advisors, asked by those advisors' dev-stack accounts, and a week of the chat ledger.
+Drawn from a generator of their own, so the rest of the data does not change.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ import argparse
 import os
 import random
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import psycopg
@@ -48,6 +54,18 @@ DOMAINS = ["Synthetic domain: software", "Synthetic domain: data", "Synthetic do
 BANDS = ["0-2 years", "3-5 years", "6-9 years", "10+ years"]
 CITIES = ["Sample City North", "Sample City South", "Sample City East", "Sample City West", "Sample Town"]
 CHANNELS = ["Sample channel A", "Sample channel B", "Sample channel C"]
+CHAT_QUESTIONS = [
+    "What has this lead told us about their situation and goals?",
+    "What did we promise this lead, and is anything overdue?",
+    "What is holding this lead back from enrolling?",
+    "How should I open the next call?",
+]
+CHAT_ANSWERS = [
+    "Synthetic answer: on the first call the lead said the work feels repetitive and they want more depth.",
+    "Synthetic answer: nothing is overdue in this synthetic record; the last call ended with a follow-up.",
+    "Synthetic answer: the fee came up on the first call and has not been answered in full.",
+    "Synthetic answer: start from the question they asked last time about the weekly schedule.",
+]
 COURSES = ["Sample course 1", "Sample course 2", "Sample course 3"]
 PERSONAS = [f"P{i:02d}" for i in range(1, 11)]
 GROUPS = ["PROV", "NCP", "LOG", "NMP"]
@@ -136,6 +154,11 @@ def clear(conn: psycopg.Connection, domain: str) -> None:
     conn.execute("delete from private.analysis_job where call_id like 'C-SYN-%'")
     conn.execute("delete from private.transcript_seen where call_id like 'C-SYN-%'")
     conn.execute("delete from private.sync_state where detail ->> 'synthetic' = 'true'")
+    if conn.execute("select to_regclass('private.chat_request') is not null").fetchone()[0]:
+        # chat turns go with their synthetic leads; the ledgers hold no lead id, and the guard has
+        # already refused a database with any real lead, so they are cleared whole
+        conn.execute("delete from private.chat_usage")
+        conn.execute("delete from private.chat_user_day")
 
 
 def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str) -> dict[str, int]:
@@ -381,10 +404,80 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
             [Jsonb({"loaded": True, "kept_from": kept_from.isoformat(), "keep_days": 183, "synthetic": "true"})],
         )
     reference = seed_reference(conn, rnd, today, leads, personas, exchanges, calls)
+    reference.update(seed_chat(conn, n_leads, today, leads, insights, calls, ids, domain))
     return {"people": len(people), "leads": len(leads), "calls": len(calls), "dials": sum(len(d[3]) for d in dials),
             "items": len(items),
             "promises": len(promises), "events": len(events), "insights": len(insights),
             "stories": stories["fresh"], "stale_stories": stories["stale"], **reference}
+
+
+def devstack_user_id(email: str) -> uuid.UUID:
+    """The user id the dev stack's sign-in gives an email (tools/devstack/gateway.py)."""
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"persona-hub-devstack/{email}")
+
+
+def seed_chat(conn, n_leads, today, leads, insights, calls, ids, domain) -> dict[str, int]:
+    """Synthetic lead-chat rows: the status row, finished turns and a week of the ledger."""
+    if not conn.execute("select to_regclass('private.chat_request') is not null").fetchone()[0]:
+        return {"chat_turns": 0, "chat_usage_days": 0}
+    crnd = random.Random(f"chat-{n_leads}")
+    conn.execute(
+        """insert into private.sync_state (lane, source, detail) values ('analysis', 'chat', %s)
+           on conflict (lane, source) do update set detail = excluded.detail, updated_at = now()""",
+        [Jsonb({"on": True, "open": True, "reason": None, "until": None, "work_start": "08:00", "work_stop": "22:00",
+                "last_claim_at": "21:57", "day_max": 100, "user_day_max": 20, "queue_max": 20, "keep_days": 30,
+                "beat_at": datetime.now(IST).isoformat(), "synthetic": "true"})],
+    )
+    analysed = {row[0] for row in insights}
+    calls_of: dict[str, list[tuple]] = {}
+    for call in calls:
+        calls_of.setdefault(call[1], []).append(call)
+    turns = 0
+    for n in range(1, 6):
+        email = f"synthetic.advisor{n:03d}@{domain}"
+        owner_id = ids.get(email)
+        user_id = devstack_user_id(email)
+        own = [row[0] for row in leads if row[3] == owner_id and row[0] in analysed and calls_of.get(row[0])][:2]
+        for lead_id in own:
+            for _ in range(crnd.randint(1, 3)):
+                asked = datetime.combine(today - timedelta(days=crnd.randint(0, 10)), datetime.min.time(), IST) \
+                    + timedelta(hours=crnd.randint(9, 20), minutes=crnd.randint(0, 59))
+                call_id, _lead, _owner, started, *_rest = calls_of[lead_id][0]
+                q = crnd.randrange(len(CHAT_QUESTIONS))
+                failed = crnd.random() < 0.15
+                answer = None if failed else {
+                    "text": CHAT_ANSWERS[q], "not_in_record": False,
+                    "citations": [{"ref": "C1", "kind": "call", "label": f"Call 1, {started:%d %b}",
+                                   "call_id": call_id, "call_no": 1, "call_started_at": started.isoformat(),
+                                   "why": "Synthetic: where it was said"}],
+                    "what_worked": None, "next_steps": ["Synthetic next step: confirm the weekly schedule."],
+                    "coverage": "partial", "confidence": "medium", "model": "synthetic-model",
+                    "prompt_version": "synthetic-chat-1", "written_at": (asked + timedelta(seconds=30)).isoformat()}
+                conn.execute(
+                    """insert into private.chat_request (user_id, lead_id, client_key, asked_at, question,
+                           question_masked, state, progress, progress_at, started_at, finished_at, attempts, answer,
+                           fail_reason, run)
+                       values (%s, %s, %s, %s, %s, true, %s, 'finished', %s, %s, %s, 1, %s, %s, %s)""",
+                    [user_id, lead_id, uuid.UUID(int=crnd.getrandbits(128)), asked, CHAT_QUESTIONS[q],
+                     "failed" if failed else "done", asked + timedelta(seconds=30), asked + timedelta(seconds=2),
+                     asked + timedelta(seconds=30), None if failed else Jsonb(answer),
+                     "timeout" if failed else None,
+                     Jsonb({"model": "synthetic-model", "prompt_version": "synthetic-chat-1", "seconds": 28.0,
+                            "ran_model": True})],
+                )
+                turns += 1
+        conn.execute(
+            """insert into private.chat_user_day (user_id, day, asked, ran) values (%s, %s, %s, %s)
+               on conflict (user_id, day) do nothing""", [user_id, today, len(own), len(own)])
+    for d in range(7):
+        ran = crnd.randint(5, 40)
+        conn.execute(
+            """insert into private.chat_usage (day, asked, ran, failed, expired, refused, input_tokens,
+                   cached_input_tokens, output_tokens, reasoning_tokens, seconds)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            [today - timedelta(days=d), ran + crnd.randint(0, 5), ran, crnd.randint(0, 3), crnd.randint(0, 2),
+             crnd.randint(0, 4), ran * 7000, ran * 1500, ran * 500, ran * 800, ran * 30.0])
+    return {"chat_turns": turns, "chat_usage_days": 7}
 
 
 def wilson(enrolled: int, n: int, z: float = 1.96) -> tuple[float, float]:

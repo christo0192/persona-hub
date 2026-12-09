@@ -59,6 +59,54 @@ Use this if the migration applied but breaks the app.
    [database-restore.md](database-restore.md), "From your own dump".
 5. Revert the migration's commit on `main` so the next deploy does not apply it again.
 
+## Lead chat (migration 20261213002000_lead_chat)
+
+Chat answers questions about one lead from that lead's own record. It reaches no one until the
+worker publishes its chat status, so the order is free of risk. In this order:
+
+1. **Prompt file.** Copy the approved `chat_prompt_v1.txt` into `/data/private` on the worker's
+   volume (private content, never in the repository).
+2. **Migration up** (this runbook, "Apply"). The flag `chat_roles` starts as all four roles and
+   `chat_peer_replies` as true. The API answers `status.reason = "off"` (no worker status row
+   yet), so the lead page shows nothing of chat. Its number sorts after
+   `20261212001900_lead_dials`.
+3. **Deploy the web app.** The panel stays hidden while the reason is `off` or `role`.
+4. **Pilot roles** (owner decision), in the SQL editor, for example PAs and managers only:
+   `update private.app_flag set value = '["pa", "manager"]' where name = 'chat_roles';`
+5. **Check the prompt before the switch.** On the worker machine, with chat on for this one
+   command only: `hub-run env HUB_CHAT=on python -m hub_worker --check`. It must print a line
+   `chat: on, slots 1, day 100, user 20, queue 20, keep 30 days, tool items refuse, prompt chat-v1
+   found` and exit 0. A missing or malformed prompt prints `chat: on but DISABLED, the prompt is
+   not usable (...)` and the check ends with `hub-worker: refusing to start: HUB_CHAT is on but the
+   chat prompt cannot be used` (exit 2). Then fix the file in `/data/private` (step 1) and check
+   again; do not deploy with chat on until it passes. (A worker started that way keeps analysis and
+   the facts sync running with chat disabled, and `/healthz` warns; it does not take the worker
+   down.)
+6. **Deploy the worker with `HUB_CHAT=on`**, in a gap between facts runs (a deploy restarts the
+   worker). Its status row (`sync_state` `analysis` / `chat`) appears within 30 seconds and chat
+   opens in working hours.
+7. **Watch** the first answers: `select * from private.chat_usage order by day desc limit 7;`
+   (tokens, failures; no text, no lead, no user) and `chat_failing` in `/healthz`; `db_size`
+   after a week.
+
+Conversations are kept 30 days unless the person clears them (`HUB_CHAT_KEEP_DAYS`, 3 to 90; the
+nightly prune calls `worker.prune_chat`), and at most 100 turns per person and lead.
+Advisor reply summaries of enrolled peers (the group block) are on by default; to leave them
+out at once, with no deploy: `update private.app_flag set value = 'false' where name =
+'chat_peer_replies';`, and `'true'` to put them back.
+
+**Roll back**, in this order:
+
+1. `update private.app_flag set value = '[]' where name = 'chat_roles';` (chat disappears for
+   everyone at once, no deploy). This alone is enough to stop chat.
+2. Deploy the worker with `HUB_CHAT=off` (in a gap between facts runs), and check that `--check`
+   prints `chat: off (HUB_CHAT)`. Do this before step 3: with chat on and the functions gone, the
+   chat loop would log an error every 2 seconds.
+3. Only if the database objects must go: the down migration (this runbook, "Roll back"). It drops
+   the chat tables (and every stored question and answer), functions and view, the three
+   rate-limit actions, the two flags and the worker's chat status row, and restores the earlier
+   access-log check as NOT VALID so the chat rows already in the audit log stay.
+
 ## Every dialled call (migration 20261212001900_lead_dials)
 
 This change has a data step after the migration: the first load of the dials. In this order:
