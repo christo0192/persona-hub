@@ -103,24 +103,34 @@ test("virtual rows fill their box after a scroll on the scaled desktop", async (
   await settle(page);
   const canScroll = await scroller.evaluate((el) => el.scrollHeight > el.clientHeight + 200);
   test.skip(!canScroll, "too few rows to scroll");
-  for (const top of [600, 1800, 3000]) {
+  // 1e6: the end of the list
+  for (const top of [600, 1800, 3000, 1e6]) {
     await scroller.evaluate((el, t) => (el.scrollTop = t), top);
     await page.waitForTimeout(250);
-    const gap = await scroller.evaluate((el) => {
+    // The band a person sees: from the bottom of the sticky header cells (only the th cells are
+    // sticky; the <thead> box itself scrolls away with the rows) to the bottom of the scroll box.
+    // Rows rendered above or below the band (overscan) are expected; a spacer row inside it is a gap.
+    const band = await scroller.evaluate((el: HTMLElement) => {
       const box = el.getBoundingClientRect();
-      const head = el.querySelector("thead")!.getBoundingClientRect();
-      const rows = Array.from(el.querySelectorAll("tbody tr:not(.vpad)")).map((r) => r.getBoundingClientRect());
-      const visible = rows.filter((r) => r.bottom > head.bottom && r.top < box.bottom);
-      if (!visible.length) return { none: true, above: 0, below: 0 };
-      const first = visible[0]!;
-      const last = visible[visible.length - 1]!;
-      const atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
-      return { none: false, above: first.top - head.bottom, below: atEnd ? 0 : box.bottom - last.bottom };
+      const top = Math.max(el.querySelector("thead th")!.getBoundingClientRect().bottom, box.top);
+      const bottom = box.top + el.clientHeight * (box.height / el.offsetHeight);
+      const shown = (r: DOMRect) => Math.max(0, Math.min(r.bottom, bottom) - Math.max(r.top, top));
+      const rows = Array.from(el.querySelectorAll("tbody tr:not(.vpad)"))
+        .map((r) => r.getBoundingClientRect())
+        .filter((r) => shown(r) > 0);
+      const spacer = Array.from(el.querySelectorAll("tbody tr.vpad")).reduce((a, p) => a + shown(p.getBoundingClientRect()), 0);
+      return {
+        rows: rows.length,
+        spacer,
+        above: rows.length ? rows[0]!.top - top : 0,
+        below: rows.length ? bottom - rows[rows.length - 1]!.bottom : 0,
+      };
     });
-    expect(gap.none, `rows shown at scrollTop ${top}`).toBe(false);
-    // no empty band between the header and the first row, or under the last row
-    expect(gap.above).toBeLessThanOrEqual(1);
-    expect(gap.below).toBeLessThanOrEqual(1);
+    expect(band.rows, `rows shown at scrollTop ${top}`).toBeGreaterThan(0);
+    // no empty band: no spacer showing, rows from the header down to the bottom of the box
+    expect(band.spacer, `spacer shown at scrollTop ${top}`).toBeLessThanOrEqual(1);
+    expect(band.above).toBeLessThanOrEqual(1);
+    expect(band.below).toBeLessThanOrEqual(1);
   }
 });
 
