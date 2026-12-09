@@ -25,7 +25,10 @@ Loops (the table of design 7.12):
 - chat, every HUB_CHAT_EVERY_S seconds in working hours (chat.runner): answers lead-chat
   questions with its own slot and model runner, under the same weekly limit floor. With HUB_CHAT
   off (the default) it only publishes {"on": false} to sync_state once; the reclaimer then does
-  nothing for chat.
+  nothing for chat. With HUB_CHAT_TX=on too, answers read the lead's stored call transcripts
+  (chat.passages), a first question may fill missing calls from BigQuery on chat's own allowance
+  (chat.tx_fill, `Sources.chat_transcripts`), and the job runner hands the masked text of every
+  analysed batch to the store (chat.handoff); the database flag `chat_transcripts` switches each.
 
 Housekeeping (`--housekeeping`), in order, each step on its own (a failure is logged and the next
 step runs): the late transcript sweep (60 days; it records only the rows that can matter,
@@ -37,7 +40,8 @@ rows kept HUB_ACCESS_LOG_KEEP_DAYS; then worker.prune_seen, the seen-transcript 
 matter again, final rows kept HUB_SWEEP_DAYS + 15 days, at least 30; then worker.prune_dials, the
 packed dials kept HUB_FACTS_DIALS_KEEP_DAYS, only while the dials are on), and the
 export of the app-owned tables (app_export; off unless `sources.json` names the destinations, and
-never run yet). The night's `sync_run` row carries each step's counts.
+never run yet). The night's `sync_run` row carries each step's counts. Whatever the chat switches say,
+the chat steps of the prune end with the transcript store's retention (worker.prune_chat_tx).
 
 The weekly limit floor (model_limit, HUB_MODEL_WEEKLY_MIN_LEFT_PCT): one `LimitGuard` per process,
 shared by every model call: the job runner's model runner, its health probe and the quality
@@ -64,6 +68,7 @@ from psycopg import errors as pg_errors
 from hub_worker.access_check import run_access_check
 from hub_worker.analysis.pipeline import Deps
 from hub_worker.app_export import AppTableExport
+from hub_worker.chat.handoff import TxHandoff
 from hub_worker.chat.prompt import ChatPrompt
 from hub_worker.chat.runner import ChatRunner
 from hub_worker.chat.settings import ChatSettings
@@ -71,6 +76,9 @@ from hub_worker.chat.status import OFF as CHAT_OFF
 from hub_worker.chat.status import PROMPT_INVALID as CHAT_PROMPT_INVALID
 from hub_worker.chat.status import ChatStatus
 from hub_worker.chat.store import DbChatStore
+from hub_worker.chat.transcripts import MASK_VERSION
+from hub_worker.chat.tx_fill import TxFiller
+from hub_worker.chat.tx_store import DbTxStore
 from hub_worker.config import Settings, _backoff, facts_times
 from hub_worker.db import bookkeeping, queue
 from hub_worker.db.connection import Timeouts, connect_from, is_transient, transaction
@@ -181,6 +189,9 @@ class Sources:
     # the BigQuery day account both real sources count against (sources.bq_day); None with
     # sources that read no BigQuery (tests, the in-memory sources)
     bq_day: DayAccount | None = None
+    # the lead chat's transcript fills: a transcript source on the day account's `chat`
+    # allowance (built only with HUB_CHAT and HUB_CHAT_TX on); None: no fill from BigQuery
+    chat_transcripts: Any | None = None
 
 
 class MaskerCache:
@@ -260,6 +271,18 @@ class Service:
             nlp_loader(settings.spacy_model) if settings.mask_require_ner else (None, "name model off")
         )
         self.maskers = MaskerCache(settings, self.connect, nlp, note)
+        # the lead chat's call transcripts (HUB_CHAT and HUB_CHAT_TX on): the store's functions and
+        # the analysis hand-off; off, the job runner runs exactly as before (no hand-off)
+        chat_settings = settings.chat or ChatSettings()
+        tx_on = chat_settings.on and chat_settings.tx_on
+        self.tx_store: DbTxStore | None = DbTxStore() if tx_on else None
+        handoff = None
+        if self.tx_store is not None:
+            handoff = TxHandoff(
+                self.tx_store,
+                require_ner=settings.mask_require_ner,
+                passage_chars=chat_settings.tx_passage_chars,
+            )
         self.runner = JobRunner(
             self.connect,
             sources.transcripts,
@@ -269,6 +292,7 @@ class Service:
             ),
             model=self.model,
             guard=self.limit_guard,
+            handoff=handoff,
         )
         # the lead chat (chat.runner): built only with HUB_CHAT=on; off, its loop publishes
         # {"on": false} once and nothing else runs
@@ -321,6 +345,23 @@ class Service:
             guard=self.limit_guard,
         )
         _use_guard(model, self.limit_guard)
+        prompt_v2 = filler = None
+        if c.tx_on and c.tx_problem is not None:
+            log.error("chat transcripts: prompt v2 cannot be used; chat answers with v1 and no "
+                      "transcripts (%s)", c.tx_problem)  # fmt: skip
+        elif c.tx_usable:
+            prompt_v2 = ChatPrompt.load_v2(self.settings.private_dir)
+            if self.sources.chat_transcripts is not None:
+                filler = TxFiller(
+                    self.sources.chat_transcripts,
+                    self.maskers.get,
+                    require_ner=self.settings.mask_require_ner,
+                    query_max_bytes=c.tx_query_max_bytes,
+                    fill_max_chars=c.tx_fill_max_chars,
+                    passage_chars=c.tx_passage_chars,
+                    fill_timeout_s=c.tx_fill_timeout_s,
+                    texts=self.runner.texts,
+                )
         return ChatRunner(
             self.connect,
             self.chat_store,
@@ -335,6 +376,9 @@ class Service:
             guard=self.limit_guard,
             pause_s=self.runner.settings.pause_base_s,
             clock=self._clock,
+            tx_store=self.tx_store,
+            prompt_v2=prompt_v2,
+            filler=filler,
         )
 
     def abort(self) -> None:
@@ -565,6 +609,7 @@ class Service:
         on without a usable prompt: only that (/healthz warns chat_prompt_invalid)."""
         if self.chat_runner is None:
             return {"chat_prompt_invalid": True} if self.chat_settings.on else {}
+        tx_invalid = self.chat_settings.tx_on and self.chat_settings.tx_problem is not None
         ran = failed = 0
         try:
             with self.connect() as conn, transaction(conn):
@@ -577,7 +622,11 @@ class Service:
         current = self.chat_status.current
         if in_window and current is not None and not current.get("open"):
             reason = current.get("reason") or "closing"  # in the window, not open: past the last claim
-        return {"chat_on": True, "chat_ran_today": ran, "chat_failed_today": failed, "chat_reason": reason}
+        out: dict[str, Any] = {"chat_on": True, "chat_ran_today": ran, "chat_failed_today": failed,
+                               "chat_reason": reason}  # fmt: skip
+        if tx_invalid:  # HUB_CHAT_TX=on and prompt v2 cannot be used: chat runs on v1
+            out["chat_prompt_invalid"] = True
+        return out
 
     def facts_schedule(self) -> dict[str, Any]:
         """The facts schedule as api.data_freshness reads it: `facts_max_age_s`, the facts_stale
@@ -782,6 +831,15 @@ class Service:
             out[k] = int(pruned.get(k, 0) or 0)
         out["chat_failed"] = int(reclaimed.get("failed", 0) or 0)
         out["chat_expired"] = int(reclaimed.get("expired", 0) or 0)
+        # the transcript store's retention and trim (worker.prune_chat_tx), last and on its own; like
+        # the chat steps it runs whatever HUB_CHAT and HUB_CHAT_TX say, so stored transcripts never
+        # outlive their retention after a switch-off (absent: the function is not installed)
+        tx, out["chat_tx_prune"] = self._chat_step(
+            "chat transcript prune", lambda conn: DbTxStore().prune(conn, MASK_VERSION)
+        )
+        out["chat_tx_pruned"] = {
+            k: int(v) for k, v in tx.items() if isinstance(v, int) and not isinstance(v, bool)
+        }
         if out["chat_prune"] == "ok":
             log.info("chat prune: %d requests, %d user days, %d usage days deleted (kept %d days)",
                      out["chat_request"], out["chat_user_day"], out["chat_usage"], keep)  # fmt: skip

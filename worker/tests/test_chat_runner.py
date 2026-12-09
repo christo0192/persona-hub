@@ -100,7 +100,7 @@ def test_a_good_answer_is_checked_and_stored(caplog: pytest.LogCaptureFixture) -
     assert [p for p, _ in store.heartbeats if p] == ["reading", "asking", "checking"]
     detail = next(d for p, d in store.heartbeats if p == "asking")
     assert detail == {"calls": 2, "items": 2, "promises": 1, "group_leads": 46}
-    assert ("context", {"turns": 3}) in store.calls and ("group", {"min": 30, "cell": 10}, 2.0) in store.calls
+    assert ("context", {"turns": 3}) in store.calls and ("group", {"min": 30, "cell": 10}, 8.0) in store.calls
     assert store.statuses[0]["open"] is True and store.statuses[0]["keep_days"] == 30
     # the log line holds the request ref, codes and counts, never the question or the answer
     assert "state=done" in caplog.text and "chat#" in caplog.text

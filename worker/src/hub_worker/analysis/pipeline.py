@@ -839,6 +839,7 @@ def _analyse(calls: Sequence[CallToAnalyse], lead: LeadState, deps: Deps) -> Pip
     started = deps.clock()
     outcomes: dict[str, CallOutcome] = {}
     prepared: list[_Prepared] = []
+    passed: dict[str, MaskedTranscript] = {}  # handed to the chat's transcript store by the caller
 
     # ---- 1 and 2: gate, mask, context
     for call in calls:
@@ -847,6 +848,7 @@ def _analyse(calls: Sequence[CallToAnalyse], lead: LeadState, deps: Deps) -> Pip
             outcomes[call.call_id] = outcome
             continue
         assert masked is not None
+        passed[call.call_id] = masked
         ctx, keymap, dropped = _context(call, lead, deps)
         minutes = None if call.duration_ms is None else call.duration_ms / 60000
         inp = CallInput(call.call_id, call.started_at, minutes, masked, ctx)
@@ -923,7 +925,7 @@ def _analyse(calls: Sequence[CallToAnalyse], lead: LeadState, deps: Deps) -> Pip
     if not accepted:
         _log(lead, ordered, summary)
         return PipelineResult(
-            lead.lead_id, ordered, WriteSet(lead.lead_id, call_states=states), pause, summary, False
+            lead.lead_id, ordered, WriteSet(lead.lead_id, call_states=states), pause, summary, False, passed
         )
 
     prepared_by_id = {p.call.call_id: p for p in prepared}
@@ -931,7 +933,7 @@ def _analyse(calls: Sequence[CallToAnalyse], lead: LeadState, deps: Deps) -> Pip
         accepted, prepared_by_id, lead, deps, prompt_version, started, finished, run, unexpected, states
     )
     _log(lead, ordered, summary)
-    return PipelineResult(lead.lead_id, ordered, ws, pause, summary, changed)
+    return PipelineResult(lead.lead_id, ordered, ws, pause, summary, changed, passed)
 
 
 def _rows(

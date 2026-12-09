@@ -20,6 +20,11 @@ Lead chat (when the database has it): a status row that says chat is on (the dev
 so it reads "not answering" two minutes later), a few finished synthetic turns on the leads of the
 first five advisors, asked by those advisors' dev-stack accounts, and a week of the chat ledger.
 Drawn from a generator of their own, so the rest of the data does not change.
+
+Chat transcripts (when the database has the store): the analysed calls of those chat leads get a
+synthetic transcript id and a stored compact transcript of invented lines (private.chat_tx_call,
+through the store's own write helper), and the leads count as asked at their last turn. The flag
+chat_transcripts is left as the migration set it (every part off). A generator of its own again.
 """
 
 from __future__ import annotations
@@ -65,6 +70,15 @@ CHAT_ANSWERS = [
     "Synthetic answer: nothing is overdue in this synthetic record; the last call ended with a follow-up.",
     "Synthetic answer: the fee came up on the first call and has not been answered in full.",
     "Synthetic answer: start from the question they asked last time about the weekly schedule.",
+]
+# one compact transcript line per speaker turn: L the lead, A the advisor
+TX_LINES = [
+    "L Synthetic line: the work feels repetitive and I want more depth.",
+    "A Synthetic line: what is stopping you from applying right now?",
+    "L Synthetic line: mostly the weekday schedule and the fee.",
+    "A Synthetic line: the weekend batch and the payment plan may help with both.",
+    "L Synthetic line: I will check with my family and come back next week.",
+    "A Synthetic line: I will send the brochure and call you after the weekend.",
 ]
 COURSES = ["Sample course 1", "Sample course 2", "Sample course 3"]
 PERSONAS = [f"P{i:02d}" for i in range(1, 11)]
@@ -433,6 +447,7 @@ def seed_chat(conn, n_leads, today, leads, insights, calls, ids, domain) -> dict
     for call in calls:
         calls_of.setdefault(call[1], []).append(call)
     turns = 0
+    last_asked: dict[str, datetime] = {}
     for n in range(1, 6):
         email = f"synthetic.advisor{n:03d}@{domain}"
         owner_id = ids.get(email)
@@ -442,6 +457,7 @@ def seed_chat(conn, n_leads, today, leads, insights, calls, ids, domain) -> dict
             for _ in range(crnd.randint(1, 3)):
                 asked = datetime.combine(today - timedelta(days=crnd.randint(0, 10)), datetime.min.time(), IST) \
                     + timedelta(hours=crnd.randint(9, 20), minutes=crnd.randint(0, 59))
+                last_asked[lead_id] = max(last_asked.get(lead_id, asked), asked)
                 call_id, _lead, _owner, started, *_rest = calls_of[lead_id][0]
                 q = crnd.randrange(len(CHAT_QUESTIONS))
                 failed = crnd.random() < 0.15
@@ -477,7 +493,40 @@ def seed_chat(conn, n_leads, today, leads, insights, calls, ids, domain) -> dict
                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
             [today - timedelta(days=d), ran + crnd.randint(0, 5), ran, crnd.randint(0, 3), crnd.randint(0, 2),
              crnd.randint(0, 4), ran * 7000, ran * 1500, ran * 500, ran * 800, ran * 30.0])
-    return {"chat_turns": turns, "chat_usage_days": 7}
+    return {"chat_turns": turns, "chat_usage_days": 7,
+            "chat_tx_calls": seed_chat_transcripts(conn, n_leads, calls_of, last_asked)}
+
+
+def seed_chat_transcripts(conn, n_leads, calls_of, last_asked) -> int:
+    """Stored compact transcripts of invented lines for the analysed calls of the chat leads."""
+    if not conn.execute("select to_regclass('private.chat_tx_call') is not null").fetchone()[0]:
+        return 0
+    trnd = random.Random(f"chat-tx-{n_leads}")
+    stored = 0
+    for lead_id in sorted(last_asked):
+        for call_id, _lead, _owner, _started, _ms, _connected, _c3, state, _k in calls_of[lead_id]:
+            if state != "ready":
+                continue
+            conn.execute("update private.call set transcript_id = %s where call_id = %s and transcript_id is null",
+                         [f"T-{call_id}", call_id])
+            transcript_id = conn.execute("select transcript_id from private.call where call_id = %s",
+                                         [call_id]).fetchone()[0]
+            first = trnd.randrange(len(TX_LINES))
+            lines = [TX_LINES[(first + i) % len(TX_LINES)] for i in range(trnd.randint(4, len(TX_LINES)))]
+            starts, pos = [], 0
+            for i, line in enumerate(lines):
+                if i % 2 == 0:
+                    starts.append(pos)
+                pos += len(line) + 1
+            out = conn.execute(
+                "select private.chat_tx_store_call(%s, %s, 'analysis')",
+                [lead_id, Jsonb({"call_id": call_id, "transcript_id": transcript_id, "body": "\n".join(lines),
+                                 "starts": starts, "at_s": [i * 90 for i in range(len(starts))], "turns": len(lines),
+                                 "masker": "m1"})]).fetchone()[0]
+            stored += out["result"] == "stored"
+        conn.execute("update private.chat_tx_lead set last_used_at = %s where lead_id = %s",
+                     [last_asked[lead_id], lead_id])
+    return stored
 
 
 def wilson(enrolled: int, n: int, z: float = 1.96) -> tuple[float, float]:

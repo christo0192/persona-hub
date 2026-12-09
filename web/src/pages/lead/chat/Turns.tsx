@@ -5,7 +5,7 @@
  */
 import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { chatWhen, citationLabel } from "../../../api/chat";
+import { chatWhen, citationLabel, transcriptUseWords } from "../../../api/chat";
 import type { ChatAnswer, ChatCitation, ChatProgressDetail, ChatTurn } from "../../../api/types";
 import { Icon } from "../../../components/Icon";
 import { Luna, type LunaStep } from "./Luna";
@@ -145,6 +145,7 @@ export function Answer({ turn, answer }: { turn: ChatTurn; answer: ChatAnswer })
   useEffect(() => () => window.clearTimeout(timer.current), []);
   const steps = (answer.next_steps ?? []).filter((s) => s && s.trim()).slice(0, 3);
   const caveat = caveatWords(answer);
+  const tx = transcriptUseWords(answer.transcripts);
   const written = answer.written_at ?? turn.finished_at;
 
   const onCopy = () => {
@@ -189,6 +190,12 @@ export function Answer({ turn, answer }: { turn: ChatTurn; answer: ChatAnswer })
           {copied === "yes" ? "Answer copied" : ""}
         </span>
       </div>
+      {tx ? (
+        <p className="lc-fine" data-testid="chat-transcripts">
+          {tx.line}
+          {tx.missing ? ` ${tx.missing}` : ""}
+        </p>
+      ) : null}
       <p className="lc-fine">
         AI answer{written ? `, written ${chatWhen(written)}` : ""}. Check it against the calls.
         {caveat ? ` ${caveat}` : ""}

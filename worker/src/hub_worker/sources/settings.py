@@ -153,6 +153,18 @@ def load_day_limits(env: Mapping[str, str] | None = None) -> dict[str, int]:
     }
 
 
+# The lead chat's transcript fills (hub_worker.chat.tx_fill): their own allowance of the day
+# account, separate from the transcripts allowance above, so chat can never take bytes the
+# analysis or the polls need. 0 allows no fill. Production sets its own value.
+CHAT_DAY_MAX_BYTES_DEFAULT = 1_500_000_000
+
+
+def chat_day_max_bytes(env: Mapping[str, str] | None = None) -> int:
+    """HUB_BQ_CHAT_DAY_MAX_BYTES: the `chat` allowance of the day account (0 to 20 GB)."""
+    env = os.environ if env is None else env
+    return _int(env, "HUB_BQ_CHAT_DAY_MAX_BYTES", CHAT_DAY_MAX_BYTES_DEFAULT, 0, 20_000_000_000)
+
+
 @dataclass(frozen=True)
 class FactsQuerySettings:
     # design 4.7: every facts query is capped (5 GB)

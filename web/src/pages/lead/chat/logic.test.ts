@@ -10,6 +10,7 @@ import {
   composerBlock,
   copyText,
   elapsedWords,
+  emptyThreadWords,
   hasPersona,
   isAsleepReason,
   lunaStateFor,
@@ -22,6 +23,7 @@ import {
   SUGGESTED,
   suggestedQuestions,
   textBlocks,
+  transcriptStepWords,
 } from "./logic";
 
 const STATUS: ChatStatus = {
@@ -122,6 +124,37 @@ describe("thinking steps", () => {
     expect(stepOf("checking")).toBe("checking");
   });
 
+  it("shows fetching and reading the call transcripts as Luna's reading step", () => {
+    expect(stepOf("fetching")).toBe("reading");
+    expect(stepOf("transcripts")).toBe("reading");
+    expect(stepOf("reading")).toBe("reading");
+    expect(stepOf("queued")).toBe("queued");
+    expect(stepOf(null)).toBe("queued");
+    // a step a newer worker sends that this app does not know
+    expect(stepOf("thinking_harder" as ChatTurn["progress"])).toBe("reading");
+  });
+
+  it("has words for fetching, waiting for another fetch, and reading the transcripts", () => {
+    expect(stepWords("reading", { tx_missing: 3 })).toBe(
+      "Fetching the call transcripts: 3 calls. The first question on a lead takes about a minute longer",
+    );
+    expect(stepWords("reading", { tx_missing: 1 })).toMatch(/^Fetching the call transcripts: 1 call\./);
+    expect(stepWords("reading", { tx_missing: 3, waiting: true })).toBe("Another question is fetching this lead's transcripts");
+    expect(stepWords("reading", { tx_calls: 5, tx_total: 6 })).toBe("Reading the call transcripts: 5 of 6 calls");
+    expect(stepWords("reading", { tx_calls: 1 })).toBe("Reading the call transcripts: 1 call");
+    expect(transcriptStepWords({ tx_calls: 2, tx_total: 1 })).toBe("Reading the call transcripts: 2 calls");
+    // the details of earlier polls are merged: the latest step's words win
+    const merged = mergeDetail(mergeDetail({ calls: 6, items: 14 }, { tx_missing: 3, waiting: true }), { tx_calls: 5, tx_total: 6 });
+    expect(stepWords("reading", merged)).toBe("Reading the call transcripts: 5 of 6 calls");
+    // without transcript details the record's words stay
+    expect(stepWords("reading", { calls: 6 })).toBe("Reading this lead's record: 6 calls");
+    expect(transcriptStepWords({ tx_missing: -1 })).toBeNull();
+    expect(transcriptStepWords(null)).toBeNull();
+    const steps = stepsSoFar(stepOf("fetching"), { tx_missing: 2 }, null);
+    expect(steps.map((x) => [x.step, x.current])).toEqual([["queued", false], ["reading", true]]);
+    expect(steps[1]?.words).toMatch(/^Fetching the call transcripts: 2 calls/);
+  });
+
   it("keeps counts a later step left out", () => {
     expect(mergeDetail({ calls: 6, items: 2 }, { items: 3, group_leads: null })).toEqual({ calls: 6, items: 3 });
     expect(mergeDetail({ calls: 6 }, null)).toEqual({ calls: 6 });
@@ -206,6 +239,17 @@ describe("the thread", () => {
     const server = [turn(9, { state: "done" })];
     expect(mergeThread(server, [], turn(9, { state: "running" }))[0]?.state).toBe("done");
     expect(mergeThread([turn(9, { state: "running" })], [], turn(9, { state: "failed" }))[0]?.state).toBe("failed");
+  });
+});
+
+describe("the empty thread", () => {
+  it("says the answers use the calls too when transcripts are on", () => {
+    expect(emptyThreadWords({ transcripts: true })).toBe(
+      "Luna only knows this lead. Answers use this lead's calls, call notes and record.",
+    );
+    expect(emptyThreadWords({ transcripts: false })).toBe("Luna only knows this lead. Answers use only this lead's calls and record.");
+    expect(emptyThreadWords(STATUS)).toBe("Luna only knows this lead. Answers use only this lead's calls and record.");
+    expect(emptyThreadWords(null)).toBe("Luna only knows this lead. Answers use only this lead's calls and record.");
   });
 });
 

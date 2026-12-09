@@ -18,6 +18,20 @@ Processing one request:
 4. the answer checks (chat.validate): pass, the request is done with the answer; fail, it fails
    with the check's code. A failed check is never retried (it would cost again).
 
+The call transcripts (HUB_CHAT_TX=on, prompt v2 loads, the database flag's `use` on): between the
+group and the render, `worker.chat_tx_plan` says which of the lead's calls are stored and whether
+this request may fetch the missing ones. `claimed`: progress `fetching`, then the fill
+(chat.tx_fill: the job runner's cache, one BigQuery query on chat's own allowance, masking, the
+puts); `busy`: progress `fetching` with `waiting`, and the plan is asked again every 3 seconds
+for at most HUB_CHAT_TX_WAIT_S. Then progress `transcripts`, `worker.chat_transcript` returns the
+index and the passages, chat.passages picks them (the whole story when it is small) and the
+prompt is rendered with v2; the record gives up HUB_CHAT_TX_RECORD_GIVE characters for it. A
+transcript problem never fails a question: transcripts off, v2 missing, the functions absent (an
+old database: off until restart, one log line) or any error in the plan or the read: the answer
+goes ahead with v1 and no transcripts; a refused or failed fill: with what is stored. The stored
+answer says which (`transcripts`, counts and a reason code); the run record holds `tx_calls`,
+`tx_chars` and `tx_fill_s`.
+
 Heartbeats: a thread on its own connection extends the lease every HUB_CHAT_HEARTBEAT_S seconds
 AND beats the loop's heartbeat each time (a model run can outlast the /healthz stale limit), and
 re-publishes the status row when it is due. A lost lease (the reclaimer failed it, or another
@@ -41,12 +55,16 @@ from typing import Any, Protocol
 import psycopg
 from psycopg import errors as pg_errors
 
+from hub_worker.chat import passages
 from hub_worker.chat.context import Rendered, render
 from hub_worker.chat.phone import grouped_phones, mask_grouped_phones
 from hub_worker.chat.prompt import ChatPrompt
 from hub_worker.chat.settings import ChatSettings
 from hub_worker.chat.status import ChatStatus
 from hub_worker.chat.store import ChatStore
+from hub_worker.chat.transcripts import MASK_VERSION
+from hub_worker.chat.tx_fill import FillReport, TxFiller
+from hub_worker.chat.tx_store import TxStore
 from hub_worker.chat.validate import fact_like, validate
 from hub_worker.db import queue
 from hub_worker.logs import get_logger, ref
@@ -58,7 +76,10 @@ log = get_logger(__name__)
 
 WITHHELD = "[withheld]"
 QUESTION_MAX = 600
-RUN_MAX_BYTES = 800  # bound of the stored run record (jsonb), under the database's 1024-byte limit
+# bound of the stored run record (jsonb, by a pessimistic estimate), under the database's 1024-byte limit
+RUN_MAX_BYTES = 900
+TX_WAIT_STEP_S = 3.0  # how often a request waiting for another request's fill asks again
+_DB_ERRORS = (psycopg.Error, OSError, ValueError, TypeError, KeyError, AttributeError)
 
 
 class ChatModel(Protocol):
@@ -161,6 +182,23 @@ class _Outcome:
     reason: str | None = None
 
 
+@dataclass
+class _Tx:
+    """What the transcript step gives the render: the transcript part (None: render with v1),
+    the stored answer's `transcripts` block (None: HUB_CHAT_TX off), or an outcome that ends the
+    request (lease lost, refused, stopping)."""
+
+    block: passages.TxBlock | None = None
+    use: dict[str, Any] | None = None
+    outcome: _Outcome | None = None
+    fill_s: float = 0.0
+
+
+def _use(reason: str | None = None) -> dict[str, Any]:
+    return {"used": False, "calls": 0, "calls_stored": 0, "calls_used": 0, "passages": 0, "missing": {},
+            "reason": reason}  # fmt: skip
+
+
 class ChatRunner:
     def __init__(
         self,
@@ -180,12 +218,21 @@ class ChatRunner:
         pause_s: float = 1800.0,
         clock: Callable[[], float] = time.time,
         wait: Wait = _event_wait,
+        tx_store: TxStore | None = None,
+        prompt_v2: ChatPrompt | None = None,
+        filler: TxFiller | None = None,
     ) -> None:
         self._connect = connect
         self._store = store
         self._model = model
         self._masker = masker
         self.prompt = prompt
+        # the call transcripts: the store's functions (None: HUB_CHAT_TX off, chat as before), the
+        # v2 prompt (None: not usable, answers go on with v1) and the BigQuery fill (None: no fill)
+        self._tx_store = tx_store
+        self.prompt_v2 = prompt_v2
+        self._filler = filler
+        self._tx_absent = threading.Event()
         self.settings = settings
         self.status = status
         self._model_name = model_name
@@ -288,9 +335,10 @@ class ChatRunner:
                 outcome = _Outcome("abandoned", "runner_error")
         log.info(
             "chat %s state=%s reason=%s seconds=%.1f model_seconds=%.1f input_tokens=%d output_tokens=%d "
-            "context_chars=%d",
+            "context_chars=%d tx_calls=%d tx_chars=%d tx_fill_s=%.1f",
             ref("chat", rid), outcome.state, outcome.reason or "none", self._clock() - started,
             run["seconds"], run["input_tokens"], run["output_tokens"], run["context_chars"],
+            run.get("tx_calls", 0), run.get("tx_chars", 0), run.get("tx_fill_s", 0.0),
         )  # fmt: skip
         return outcome
 
@@ -348,11 +396,27 @@ class ChatRunner:
         group = self._group(conn, rid, self.settings.group_opts(), masker, checks, extra)
         if group is not None and "refused" in group:
             return _Outcome("refused", str(group.get("refused") or "refused")[:40])
-        rendered = render(context, q, group=group, max_chars=self.settings.context_max_chars)
+        tx = self._transcripts(conn, rid, hb, q, context, extra) if self._tx_store is not None else _Tx()
+        if tx.outcome is not None:
+            return tx.outcome
+        template = self.prompt
+        max_chars = self.settings.context_max_chars
+        if tx.block is not None and self.prompt_v2 is not None:
+            template = self.prompt_v2
+            max_chars = max(8_000, max_chars - self.settings.tx_record_give)
+            run["prompt_version"] = template.version
+            run["tx_calls"], run["tx_chars"] = tx.block.calls_used, tx.block.chars
+            extra["tx_mode"] = tx.block.mode
+        if tx.use is not None:
+            run["tx_fill_s"] = round(tx.fill_s, 1)
+            run.setdefault("tx_calls", 0)
+            run.setdefault("tx_chars", 0)
+        rendered = render(context, q, group=group, max_chars=max_chars,
+                          transcripts=tx.block if template is not self.prompt else None)  # fmt: skip
         checks.update({f"dropped_{k}": v for k, v in rendered.dropped.items()})
         if rendered.over_budget:
             checks["over_budget"] += 1
-        prompt = self.prompt.fill(rendered.parts)
+        prompt = template.fill(rendered.parts)
         run["context_chars"], run["prompt_chars"] = rendered.context_chars, len(prompt)
         if leak_scan(prompt) or grouped_phones(prompt):
             checks["prompt_leak"] += 1
@@ -375,7 +439,7 @@ class ChatRunner:
             # 4. the checks
             if not self._progress(conn, rid, hb, "checking"):
                 return _Outcome("lease_lost", None)
-            return self._check(rendered, result, masker, checks, extra, finish)
+            return self._check(rendered, result, masker, checks, extra, finish, tx.use, template)
         except Exception:
             log.error("%s: the answer could not be checked or stored; it fails as invalid_output",
                       ref("chat", rid), exc_info=True)  # fmt: skip
@@ -420,10 +484,170 @@ class ChatRunner:
             group = {**group, "peer_replies": kept}
         return group
 
+    # ------------------------------------------------------------ the call transcripts
+    def _tx_off(self, what: str) -> None:
+        """The database has no transcript functions: off until restart (one log line)."""
+        if not self._tx_absent.is_set():
+            self._tx_absent.set()
+            self.status.tx_absent = True
+            log.warning("chat transcripts: %s is not installed in the database; transcripts are off until "
+                        "restart", what)  # fmt: skip
+
+    def _tx_plan(self, conn: Any, rid: int) -> dict[str, Any] | None:
+        assert self._tx_store is not None
+        return self._tx_store.plan(conn, rid, self.worker_id, self.settings.tx_plan_opts(MASK_VERSION))
+
+    def _fill(self, conn: Any, rid: int, plan: dict[str, Any]) -> FillReport:
+        """Run the fill this request claimed; any error is a `source` failure of the fill."""
+        assert self._tx_store is not None
+        if self._filler is None:  # no chat source here: give the claim back at once
+            report = FillReport(reason="source")
+            with_token = str(plan.get("fill_token") or "")
+            try:
+                self._tx_store.fill_done(conn, rid, self.worker_id, with_token,
+                                         {"failed": True, "reason": "source", "bq_bytes": 0, "seconds": 0.0,
+                                          "queries": 0, "stored": 0, "misses": []})  # fmt: skip
+            except Exception as exc:
+                log.warning(
+                    "%s: a fill claim could not be given back (%s)", ref("chat", rid), type(exc).__name__
+                )
+            return report
+        try:
+            return self._filler.fill(conn, self._tx_store, rid, self.worker_id, plan, stop=self._aborted)
+        except Exception as exc:
+            log.warning("%s: the transcript fill failed (%s); answering from what is stored",
+                        ref("chat", rid), type(exc).__name__)  # fmt: skip
+            return FillReport(reason="source")
+
+    def _transcripts(self, conn: Any, rid: int, hb: _ChatHeartbeat, question: str, context: dict[str, Any],
+                     extra: dict[str, Any]) -> _Tx:  # fmt: skip
+        """The transcript step (see the module text). Never raises for a transcript problem."""
+        s = self.settings
+        if self.prompt_v2 is None or self._tx_absent.is_set():
+            return _Tx(use=_use("off"))
+        try:
+            plan = self._tx_plan(conn, rid)
+        except (pg_errors.UndefinedFunction, pg_errors.InsufficientPrivilege):
+            self._tx_off("worker.chat_tx_plan")
+            return _Tx(use=_use("off"))
+        except _DB_ERRORS as exc:
+            extra["tx"] = "plan_error"
+            log.warning("%s: the transcript plan failed (%s)", ref("chat", rid), type(exc).__name__)
+            return _Tx(use=_use("source"))
+        if plan is None:
+            hb.lost.set()
+            return _Tx(outcome=_Outcome("lease_lost", None))
+        if "refused" in plan:
+            return _Tx(outcome=_Outcome("refused", str(plan.get("refused") or "refused")[:40]))
+        conf = plan.get("conf") if isinstance(plan.get("conf"), dict) else {}
+        if conf.get("use") is not True:
+            return _Tx(use=_use("off"))
+
+        fill_reason: str | None = None
+        fill_s = 0.0
+        stored_now = 0
+        state = plan.get("fill")
+        waited = 0.0
+        while True:
+            missing = len(plan.get("missing") or []) if isinstance(plan.get("missing"), list) else 0
+            if state == "claimed":
+                if not self._progress(conn, rid, hb, "fetching", {"tx_missing": missing}):
+                    return _Tx(outcome=_Outcome("lease_lost", None))
+                report = self._fill(conn, rid, plan)
+                fill_s += report.seconds
+                stored_now += report.stored
+                # a fill that lost its lease, timed out or failed gave the lease back; the question
+                # is answered from what is stored (a lost request shows at the next heartbeat)
+                if report.reason == "stopping" or self.aborted:
+                    return _Tx(outcome=_Outcome("abandoned", "stopping"))
+                if report.reason == "budget":
+                    fill_reason = "budget"
+                elif report.reason in ("source", "timeout", "fill_lost"):
+                    fill_reason = "source"
+                    extra["tx_fill"] = report.reason
+                elif report.db_full:
+                    fill_reason = "db_full"
+                break
+            if state != "busy":
+                if state in ("user_cap", "db_full"):
+                    fill_reason = str(state)
+                break
+            # another request is fetching this lead: wait for it, asking again every 3 seconds
+            waiting = {"tx_missing": missing, "waiting": True}
+            if waited == 0.0 and not self._progress(conn, rid, hb, "fetching", waiting):
+                return _Tx(outcome=_Outcome("lease_lost", None))
+            if waited >= s.tx_wait_s:
+                fill_reason = "busy"
+                break
+            if self._wait(self._aborted, TX_WAIT_STEP_S):
+                return _Tx(outcome=_Outcome("abandoned", "stopping"))
+            waited += TX_WAIT_STEP_S
+            try:
+                again = self._tx_plan(conn, rid)
+            except _DB_ERRORS:
+                fill_reason = "busy"
+                break
+            if again is None:
+                hb.lost.set()
+                return _Tx(outcome=_Outcome("lease_lost", None))
+            if "refused" in again:
+                return _Tx(outcome=_Outcome("refused", str(again.get("refused") or "refused")[:40]))
+            plan, state = again, again.get("fill")
+
+        total = plan.get("calls_total") if isinstance(plan.get("calls_total"), int) else 0
+        stored = (plan.get("stored") if isinstance(plan.get("stored"), int) else 0) + stored_now
+        detail = {"tx_calls": min(stored, total) if total else stored, "tx_total": total}
+        if not self._progress(conn, rid, hb, "transcripts", detail):
+            return _Tx(outcome=_Outcome("lease_lost", None))
+        try:
+            index = passages.call_index(context.get("calls") or [])
+            named = {e.no: e for e in index}
+            said = passages.named_calls(question, index, context.get("today"))
+            call_nos = [n for n in (named[x].call_no for x in said) if n is not None and 1 <= n <= 100_000]
+            assert self._tx_store is not None
+            found = self._tx_store.transcript(
+                conn, rid, self.worker_id, {"call_nos": call_nos[:5], "max_chars": s.tx_search_max_chars}
+            )
+        except (pg_errors.UndefinedFunction, pg_errors.InsufficientPrivilege):
+            self._tx_off("worker.chat_transcript")
+            return _Tx(use=_use("off"), fill_s=fill_s)
+        except _DB_ERRORS as exc:
+            extra["tx"] = "read_error"
+            log.warning("%s: the transcript read failed (%s)", ref("chat", rid), type(exc).__name__)
+            return _Tx(use=_use("source"), fill_s=fill_s)
+        if found is None:
+            hb.lost.set()
+            return _Tx(outcome=_Outcome("lease_lost", None))
+        if "refused" in found:
+            return _Tx(outcome=_Outcome("refused", str(found.get("refused") or "refused")[:40]))
+        try:
+            block = passages.build(found, question, context, budget=s.tx_max_chars, per_call=s.tx_per_call,
+                                   whole_max=s.tx_whole_max_chars)  # fmt: skip
+        except Exception as exc:  # an answer that cannot be shaped: answer from the record (v1)
+            extra["tx"] = "pick_error"
+            log.warning("%s: the transcript passages could not be picked (%s)", ref("chat", rid),
+                        type(exc).__name__)  # fmt: skip
+            return _Tx(use=_use("source"), fill_s=fill_s)
+        reason = fill_reason or (None if block.calls_stored else "none_stored")
+        use = {
+            "used": block.passages > 0, "calls": block.calls, "calls_stored": block.calls_stored,
+            "calls_used": block.calls_used, "passages": block.passages, "missing": dict(block.missing),
+            "reason": reason,
+        }  # fmt: skip
+        if fill_reason:
+            extra["tx"] = fill_reason
+        return _Tx(block=block, use=use, fill_s=fill_s)
+
     @staticmethod
     def _record_run(run: dict[str, Any], result: RunResult) -> None:
         u = result.usage
         run["seconds"] = round(float(result.seconds), 1)
+        first_event = getattr(result, "first_event_s", None)
+        first_message = getattr(result, "first_message_s", None)
+        if isinstance(first_event, int | float):
+            run["t_first_event_s"] = round(float(first_event), 1)
+        if isinstance(first_message, int | float):
+            run["t_first_message_s"] = round(float(first_message), 1)
         run["input_tokens"] = int(u.get("input_tokens", 0) or 0)
         run["cached_input_tokens"] = int(u.get("cached_input_tokens", 0) or 0)
         run["output_tokens"] = int(u.get("output_tokens", 0) or 0)
@@ -457,19 +681,23 @@ class ChatRunner:
 
     def _check(
         self, rendered: Rendered, result: RunResult, masker: Masker, checks: Counter[str],
-        extra: dict[str, Any], finish: Callable[..., _Outcome],
+        extra: dict[str, Any], finish: Callable[..., _Outcome], use: dict[str, Any] | None = None,
+        template: ChatPrompt | None = None,
     ) -> _Outcome:  # fmt: skip
         checked = validate(
             result.text, rendered, items=result.items, masker=masker, program_names=self._program_names,
-            tool_items=self.settings.tool_items, model=self._model_name, prompt_version=self.prompt.version,
-            now=datetime.fromtimestamp(self._clock(), UTC),
+            tool_items=self.settings.tool_items, model=self._model_name,
+            prompt_version=(template or self.prompt).version, now=datetime.fromtimestamp(self._clock(), UTC),
         )  # fmt: skip
         checks.update(checked.checks)
         if checked.tool_items:
             extra["tool_items"] = dict(sorted(checked.tool_items.items())[:5])
         if not checked.ok:
             return finish("failed", reason=checked.code)
-        return finish("done", answer=checked.answer)
+        answer = checked.answer
+        if answer is not None and use is not None:
+            answer = {**answer, "transcripts": use}
+        return finish("done", answer=answer)
 
 
 def _compact_checks(checks: Counter[str], extra: dict[str, Any]) -> dict[str, Any]:
@@ -495,15 +723,33 @@ def jsonb_size_bound(value: Any) -> int:
 
 def _bounded(run: dict[str, Any]) -> dict[str, Any]:
     """The run record cut to fit the database's limit with a margin (by stored size, not JSON
-    text): the optional check counts go first, then the tool item types, then all checks."""
+    text): the optional check counts go first, then the tool item types, then all checks, then
+    the model timing figures, then the transcript figures."""
     if jsonb_size_bound(run) <= RUN_MAX_BYTES:
         return run
     checks = dict(run.get("checks") or {})
-    for keep in (("group", "tool_items", "tool_used"), ("group",)):
+    for keep in (("group", "tool_items", "tool_used", "tx_mode", "tx"), ("group", "tx_mode")):
         run = {**run, "checks": {k: v for k, v in checks.items() if k in keep}}
         if jsonb_size_bound(run) <= RUN_MAX_BYTES:
             return run
-    return {**run, "checks": {"cut": 1}}
+    run = {**run, "checks": {"cut": 1}}
+    for drop in (("t_first_event_s", "t_first_message_s"), ("tx_calls", "tx_chars", "tx_fill_s")):
+        if jsonb_size_bound(run) <= RUN_MAX_BYTES:
+            return run
+        run = {k: v for k, v in run.items() if k not in drop}
+    if jsonb_size_bound(run) <= RUN_MAX_BYTES:
+        return run
+    # the last resort: the figures the ledger reads, with short texts
+    keep = (
+        "seconds",
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "ran_model",
+    )
+    return {**{k: run[k] for k in keep if k in run}, "model": str(run.get("model", ""))[:40],
+            "prompt_version": str(run.get("prompt_version", ""))[:32], "checks": {"cut": 1}}  # fmt: skip
 
 
 def ran_model(result: RunResult) -> bool:

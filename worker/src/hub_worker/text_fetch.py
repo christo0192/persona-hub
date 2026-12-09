@@ -20,6 +20,8 @@ would pass that (counting the batch's own texts, which the batch keeps in any ca
 are kept in claim order until the next one does not fit. An entry is dropped when its batch is
 settled (`drop`), after `ttl_s`, and at stop (`clear`).
 
+`peek` lets the chat's transcript fill copy texts the cache already holds (nothing is taken out).
+
 Texts live in memory only: never on disk, in a log line, in the database or in an error message.
 Log lines carry counts and bytes.
 """
@@ -152,6 +154,19 @@ class TextFetcher:
         with self._lock:
             self._cache.clear()
             self._chars = 0
+
+    def peek(self, keys: Sequence[TranscriptKey]) -> dict[Pair, TranscriptText]:
+        """The cached texts of `keys` by call id and transcript id, copied: the cache keeps them
+        for their batches (the chat's transcript fill looks here before it queries). Counts
+        nothing; an expired entry is not returned."""
+        with self._lock:
+            self._expire_locked()
+            out: dict[Pair, TranscriptText] = {}
+            for k in keys:
+                entry = self._cache.get(_triple(k))
+                if entry is not None:
+                    out[_pair(k)] = entry.text
+            return out
 
     # ------------------------------------------------------------ the texts of a batch
     def _take_locked(

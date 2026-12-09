@@ -15,8 +15,12 @@ import {
   mergeTurns,
   refusedAskWords,
   newClientKey,
+  POLL_GIVE_UP_SLOW_MS,
   pollDelayMs,
   pollPlan,
+  TRANSCRIPT_MISSING_WORDS,
+  TRANSCRIPT_REASON_WORDS,
+  transcriptUseWords,
   unavailableWords,
   useChatAsk,
   useChatClear,
@@ -35,6 +39,9 @@ import type {
   ChatReason,
   ChatState,
   ChatStatus,
+  ChatTranscriptMissingKey,
+  ChatTranscriptReason,
+  ChatTranscriptUse,
   ChatTurn,
 } from "./types";
 
@@ -126,6 +133,15 @@ describe("pollDelayMs", () => {
     expect(pollDelayMs(10 * 60_000)).toBeNull();
   });
 
+  it("gives up at 240 s instead of 180 s once the turn has shown the fetching step", () => {
+    expect(POLL_GIVE_UP_SLOW_MS).toBe(240_000);
+    expect(pollDelayMs(180_000, { slow: true })).toBe(5000);
+    expect(pollDelayMs(239_999, { slow: true })).toBe(5000);
+    expect(pollDelayMs(240_000, { slow: true })).toBeNull();
+    expect(pollDelayMs(10_000, { slow: true })).toBe(2000);
+    expect(pollDelayMs(180_000, { slow: false })).toBeNull();
+  });
+
   it("asks about 12 to 18 times for a 30 to 45 second wait, and about 60 times before giving up", () => {
     const pollsUntil = (ms: number) => {
       let t = 0;
@@ -169,6 +185,12 @@ describe("pollPlan", () => {
   it("pauses while the tab is hidden and gives up after 180 s", () => {
     expect(pollPlan({ ...base, hidden: true })).toEqual({ action: "pause" });
     expect(pollPlan({ ...base, elapsedMs: 180_000 })).toEqual({ action: "stop", why: "too_slow" });
+  });
+
+  it("gives up after 240 s when the turn has shown the fetching step", () => {
+    expect(pollPlan({ ...base, elapsedMs: 180_000, slow: true })).toEqual({ action: "wait", ms: 5000 });
+    expect(pollPlan({ ...base, elapsedMs: 240_000, slow: true })).toEqual({ action: "stop", why: "too_slow" });
+    expect(pollPlan({ ...base, elapsedMs: 200_000, slow: false })).toEqual({ action: "stop", why: "too_slow" });
   });
 
   it("a pending turn from chat_open resumes from its asked_at", () => {
@@ -267,6 +289,7 @@ describe("failWords", () => {
     expect(failWords("ungrounded_fact")).toBe("The answer did not pass our checks.");
     expect(failWords("masking_refused")).toMatch(/Leave out names and numbers/);
     expect(failWords("expired")).toBe("Chat restarted before answering.");
+    expect(failWords("ungrounded_quote")).toBe("Luna quoted something it could not find in the calls.");
     expect(failWords("floor", { until: "2026-12-16T04:00:00+00:00" })).toMatch(/Wed 16 Dec, 09:30/);
   });
 
@@ -315,6 +338,85 @@ describe("citationLabel", () => {
     expect(citationLabel(c({ kind: "something_new" })).text).toBe("From the record");
     expect(citationLabel(c({ kind: "facts", label: "  " })).text).toBe("Lead facts");
   });
+
+  it("words a transcript passage by its call, date and minute, and links its call", () => {
+    const at = "2026-12-02T04:32:00+00:00";
+    const t = (over: Partial<ChatCitation>) => c({ ref: "T3.5", kind: "transcript", ...over });
+    expect(citationLabel(t({ label: "Call 3, 2 Dec, at minute 14", call_id: "C-3", call_no: 3, minute: 14 }))).toEqual({
+      text: "Call 3, 2 Dec, at minute 14",
+      href: "/calls/C-3",
+    });
+    expect(citationLabel(t({ call_id: "C-3", call_no: 3, call_started_at: at, minute: 14 }))).toEqual({
+      text: "Call 3, 2 Dec, at minute 14",
+      href: "/calls/C-3",
+    });
+    expect(citationLabel(t({ call_no: 3, call_started_at: at, minute: 0 })).text).toBe("Call 3, 2 Dec, at minute 0");
+    expect(citationLabel(t({ call_no: 3, call_started_at: at })).text).toBe("Call 3, 2 Dec");
+    expect(citationLabel(t({ call_no: 3, call_started_at: at, minute: -1 })).text).toBe("Call 3, 2 Dec");
+    expect(citationLabel(t({ call_started_at: at, minute: 6.7 })).text).toBe("Call on 2 Dec, at minute 6");
+    expect(citationLabel(t({ minute: null })).text).toBe("Call transcript");
+    expect(citationLabel(t({ minute: 3 })).text).toBe("Call transcript, at minute 3");
+  });
+});
+
+describe("transcriptUseWords", () => {
+  const use = (over: Partial<ChatTranscriptUse> = {}): ChatTranscriptUse => ({
+    used: true,
+    calls: 6,
+    calls_stored: 5,
+    calls_used: 3,
+    passages: 7,
+    missing: {},
+    reason: null,
+    ...over,
+  });
+  const REASONS: ChatTranscriptReason[] = ["off", "budget", "source", "db_full", "user_cap", "busy", "none_stored"];
+  const MISSING: ChatTranscriptMissingKey[] = ["not_loaded", "not_found", "masking", "over_cap", "no_transcript"];
+
+  it("says how many calls an answer used", () => {
+    expect(transcriptUseWords(use())).toEqual({ line: "Used the call transcripts (3 of 6 calls).", missing: null });
+    expect(transcriptUseWords(use({ calls: 1, calls_used: 1 }))?.line).toBe("Used the call transcripts (1 of 1 call).");
+    expect(transcriptUseWords(use({ calls: 0, calls_used: 0 }))?.line).toBe("Used the call transcripts.");
+  });
+
+  it("has words for every reason an answer did not use them", () => {
+    for (const reason of REASONS) {
+      const words = transcriptUseWords(use({ used: false, reason }))?.line;
+      expect(words, reason).toBe(`Answered from the call notes only: ${TRANSCRIPT_REASON_WORDS[reason]}.`);
+      expect(TRANSCRIPT_REASON_WORDS[reason].length, reason).toBeGreaterThan(10);
+    }
+    expect(transcriptUseWords(use({ used: false, reason: "budget" }))?.line).toBe(
+      "Answered from the call notes only: today's allowance for fetching transcripts is used up; they are fetched again tomorrow.",
+    );
+    expect(transcriptUseWords(use({ used: false, reason: "brand_new" }))?.line).toBe(
+      "Answered from the call notes only: the call transcripts could not be used.",
+    );
+    expect(transcriptUseWords(use({ used: false, reason: null }))?.line).toBe(
+      "Answered from the call notes only: the call transcripts were not used.",
+    );
+  });
+
+  it("has words for every kind of call left out, one and many", () => {
+    for (const key of MISSING) {
+      expect(TRANSCRIPT_MISSING_WORDS[key](1), key).toMatch(/^1 call/);
+      expect(TRANSCRIPT_MISSING_WORDS[key](2), key).toMatch(/^2 calls/);
+      expect(transcriptUseWords(use({ missing: { [key]: 1 } }))?.missing, key).toBe(TRANSCRIPT_MISSING_WORDS[key](1));
+    }
+    expect(transcriptUseWords(use({ missing: { not_loaded: 1 } }))?.missing).toBe("1 call is not loaded yet.");
+    expect(transcriptUseWords(use({ missing: { masking: 1 } }))?.missing).toBe(
+      "1 call could not be cleaned of personal details and was left out.",
+    );
+    expect(transcriptUseWords(use({ missing: { no_transcript: 2, not_loaded: 1, masking: 0 } }))?.missing).toBe(
+      "1 call is not loaded yet. 2 calls have no transcript.",
+    );
+    expect(transcriptUseWords(use({ missing: { something_new: 2 } }))?.missing).toBe("2 other calls were left out.");
+  });
+
+  it("says nothing for an answer written before transcripts existed", () => {
+    expect(transcriptUseWords(undefined)).toBeNull();
+    expect(transcriptUseWords(null)).toBeNull();
+    expect(transcriptUseWords(ANSWER.transcripts)).toBeNull();
+  });
 });
 
 describe("newClientKey", () => {
@@ -353,6 +455,39 @@ describe("types match the documented JSON", () => {
     const poll: ChatPollResult = { ...turn({ state: "running", progress: "asking", answer: null, finished_at: null }), position: null, status: STATUS };
     expect([asked.state, refused.state, poll.state]).toEqual(["queued", "refused", "running"]);
     expect(ANSWER.what_worked?.basis?.leads).toBe(46);
+  });
+
+  it("parses the transcript additions: status, progress steps and details, the citation kind, the answer's use", () => {
+    const status: ChatStatus = JSON.parse(JSON.stringify({ ...STATUS, transcripts: true }));
+    expect(status.transcripts).toBe(true);
+    const fetching: ChatTurn = JSON.parse(
+      JSON.stringify(turn({ state: "running", progress: "fetching", progress_detail: { tx_missing: 3, waiting: true }, answer: null })),
+    );
+    const reading: ChatTurn = JSON.parse(
+      JSON.stringify(turn({ state: "running", progress: "transcripts", progress_detail: { tx_calls: 5, tx_total: 6 }, answer: null })),
+    );
+    expect([fetching.progress, reading.progress]).toEqual(["fetching", "transcripts"]);
+    expect(fetching.progress_detail.tx_missing).toBe(3);
+    expect(reading.progress_detail.tx_total).toBe(6);
+    const answer: ChatAnswer = JSON.parse(
+      JSON.stringify({
+        ...ANSWER,
+        citations: [
+          { ref: "T3.5", kind: "transcript", label: "Call 3, 2 Dec, at minute 14", call_id: "00T0000000000AB", call_no: 3,
+            call_started_at: "2026-12-02T04:32:00+00:00", why: "what the lead said about the fee", minute: 14 },
+        ],
+        transcripts: { used: true, calls: 6, calls_stored: 5, calls_used: 3, passages: 7, missing: { not_loaded: 1 },
+                       reason: null },
+      }),
+    );
+    expect(answer.citations[0]?.minute).toBe(14);
+    expect(Object.keys(answer.transcripts ?? {}).sort()).toEqual(
+      ["calls", "calls_stored", "calls_used", "missing", "passages", "reason", "used"],
+    );
+    expect(transcriptUseWords(answer.transcripts)).toEqual({
+      line: "Used the call transcripts (3 of 6 calls).",
+      missing: "1 call is not loaded yet.",
+    });
   });
 });
 
@@ -606,5 +741,45 @@ describe("useChatPoll", () => {
     act(() => late.result.current.checkAgain());
     await advance(10);
     expect(callsTo(slow.spy, "chat_poll")).toHaveLength(before + 1);
+  });
+});
+
+describe("useChatPoll after the fetching step", () => {
+  beforeEach(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    vi.setSystemTime(new Date("2026-12-09T04:40:12.000Z"));
+  });
+
+  async function advance(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  it("keeps polling past 180 s and says too slow only at 240 s", async () => {
+    const { spy, wrapper } = setup((fn) =>
+      fn === "chat_poll"
+        ? {
+            ...turn({ state: "running", progress: "fetching", progress_detail: { tx_missing: 3 }, answer: null, finished_at: null }),
+            position: null,
+            status: STATUS,
+          }
+        : null,
+    );
+    // asked 192 s ago: past the usual 180 s
+    const { result } = renderHook(
+      () => useChatPoll({ leadId: "L-3", requestId: 901, askedAt: "2026-12-09T04:37:00.000Z", initial: null }),
+      { wrapper },
+    );
+    await advance(10);
+    await advance(5_000);
+    expect(result.current.tooSlow).toBe(false);
+    expect(callsTo(spy, "chat_poll").length).toBeGreaterThanOrEqual(2);
+    await advance(45_000);
+    expect(result.current.tooSlow).toBe(true);
+    const before = callsTo(spy, "chat_poll").length;
+    await advance(30_000);
+    expect(callsTo(spy, "chat_poll")).toHaveLength(before);
   });
 });

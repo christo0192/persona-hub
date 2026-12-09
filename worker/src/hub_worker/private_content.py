@@ -28,6 +28,9 @@ ALL_FILES = (STATUS_MAP, PERSONA_RULES, TAXONOMY, PROMPT_V6, MASK_WORDS, SUMMARY
 # The lead chat's prompt (hub_worker.chat.prompt). Not in ALL_FILES: an install with HUB_CHAT off
 # needs no such file; with HUB_CHAT on, load_settings refuses to start without a valid one.
 CHAT_PROMPT = "chat_prompt_v1.txt"
+# Its version 2, used when answers read the call transcripts (HUB_CHAT_TX=on). Never required: a
+# missing or malformed v2 leaves chat on v1 without transcripts.
+CHAT_PROMPT_V2 = "chat_prompt_v2.txt"
 
 FORMATS = {
     STATUS_MAP: "status_map/1",

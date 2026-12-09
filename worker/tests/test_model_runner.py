@@ -383,3 +383,13 @@ def test_an_ordinary_pass_list_is_accepted() -> None:
     )
     assert load_settings({}).codex_env_pass == ()
 
+
+
+def test_a_run_records_when_its_first_event_and_first_message_came(
+    fake_settings: Callable[..., Settings], fake_env: Callable[..., Path]
+) -> None:
+    fake_env("ok", reply='{"calls": []}')
+    r = runner(fake_settings()).run("PROMPT")
+    assert r.status is RunStatus.OK
+    assert r.first_event_s is not None and r.first_message_s is not None and r.end_s is not None
+    assert 0 <= r.first_event_s <= r.first_message_s <= r.end_s

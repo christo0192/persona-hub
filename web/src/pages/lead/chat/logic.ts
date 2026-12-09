@@ -45,9 +45,13 @@ export function suggestedQuestions(data: Pick<OpenLead, "lead" | "state" | "pers
 
 export const STEP_ORDER: readonly LunaStep[] = ["queued", "reading", "asking", "checking"];
 
-/** The step a turn is on (a finished turn has none). */
+/**
+ * The step a turn is on (a finished turn has none). Fetching and reading the call transcripts are
+ * part of Luna's reading step (no look of their own); a step this app does not know reads as reading.
+ */
 export function stepOf(progress: ChatProgress | null | undefined): LunaStep {
-  return progress && progress !== "finished" ? progress : "queued";
+  if (!progress || progress === "finished") return "queued";
+  return (STEP_ORDER as readonly string[]).includes(progress) ? (progress as LunaStep) : "reading";
 }
 
 function count(n: unknown, one: string, many?: string): string | null {
@@ -66,6 +70,26 @@ export function readingWords(detail: ChatProgressDetail | null | undefined): str
   return out;
 }
 
+/**
+ * The reading step's words while the call transcripts are fetched or read, from the detail the
+ * worker sent (tx_missing and waiting while fetching, tx_calls and tx_total once reading them); null
+ * when there is neither (the record's words apply).
+ */
+export function transcriptStepWords(detail: ChatProgressDetail | null | undefined): string | null {
+  const d = detail ?? {};
+  const isCount = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
+  if (isCount(d.tx_calls)) {
+    return isCount(d.tx_total) && d.tx_total >= d.tx_calls && d.tx_total > 0
+      ? `Reading the call transcripts: ${fmt(d.tx_calls)} of ${fmt(d.tx_total)} ${pl(d.tx_total, "call")}`
+      : `Reading the call transcripts: ${fmt(d.tx_calls)} ${pl(d.tx_calls, "call")}`;
+  }
+  if (d.waiting === true) return "Another question is fetching this lead's transcripts";
+  if (isCount(d.tx_missing)) {
+    return `Fetching the call transcripts: ${fmt(d.tx_missing)} ${pl(d.tx_missing, "call")}. The first question on a lead takes about a minute longer`;
+  }
+  return null;
+}
+
 /** The words for one step. `position` is the number of questions ahead while queued. */
 export function stepWords(step: LunaStep, detail?: ChatProgressDetail | null, position?: number | null): string {
   switch (step) {
@@ -74,7 +98,7 @@ export function stepWords(step: LunaStep, detail?: ChatProgressDetail | null, po
         ? `Waiting to start: ${fmt(position)} ${pl(position, "question")} ahead of yours`
         : "Waiting to start";
     case "reading":
-      return readingWords(detail);
+      return transcriptStepWords(detail) ?? readingWords(detail);
     case "asking":
       return "Writing the answer";
     case "checking":
@@ -160,6 +184,13 @@ export function caveatWords(answer: Pick<ChatAnswer, "coverage" | "confidence">)
   if (answer.coverage === "none") out.push("Little of this lead's record could be used for this answer.");
   if (answer.confidence === "low") out.push("Luna is not sure about this answer.");
   return out.length ? out.join(" ") : null;
+}
+
+/** The first line of an empty thread: what Luna's answers rest on. */
+export function emptyThreadWords(status: Pick<ChatStatus, "transcripts"> | null | undefined): string {
+  return status?.transcripts
+    ? "Luna only knows this lead. Answers use this lead's calls, call notes and record."
+    : "Luna only knows this lead. Answers use only this lead's calls and record.";
 }
 
 /** The text the Copy button puts on the clipboard: the answer and its next steps, plain. */

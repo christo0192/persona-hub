@@ -197,6 +197,15 @@ WORKER_FUNCTIONS = {
     "worker.chat_finish(bigint,text,text,jsonb,text,jsonb)": 6,
     "worker.chat_reclaim()": 0,
     "worker.prune_chat(integer)": 1,
+    # 20261214002100: the chat transcript store (plan, fill, read, hand-off, retention, figures)
+    "worker.chat_tx_plan(bigint,text,jsonb)": 3,
+    "worker.chat_tx_put(bigint,text,uuid,jsonb)": 4,
+    "worker.chat_tx_fill_done(bigint,text,uuid,jsonb)": 4,
+    "worker.chat_transcript(bigint,text,jsonb)": 3,
+    "worker.chat_tx_handoff_want(jsonb)": 1,
+    "worker.chat_tx_handoff_put(jsonb)": 1,
+    "worker.prune_chat_tx(text)": 1,
+    "worker.chat_tx_stats()": 0,
 }
 
 

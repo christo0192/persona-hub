@@ -36,7 +36,11 @@ first); no measurement, or a limit of 0, warns nothing (`hub_worker.db_size`). A
   and at least half as many as the model ran, and the information `chat_closed` (with
   `chat_reason`) while chat is not open in working hours; the `chat` loop's heartbeat is checked
   like every loop's; `chat_prompt_invalid` when HUB_CHAT is on but the chat prompt cannot be
-  used (chat then stays disabled; never a 503). With chat off the body is unchanged.
+  used (chat then stays disabled; never a 503). With chat off the body is unchanged. With the call
+  transcripts on (HUB_CHAT_TX=on) and their prompt v2 not usable, chat runs on v1 and the warning
+  `chat_prompt_invalid` shows next to chat's own figures; the information `chat_bq_spent` shows
+  while chat's own BigQuery allowance (the day account's `chat` kind) is spent, by design not a
+  warning (`bq_day_high` and `bq_day_spent` keep their meaning for `facts` and `transcripts`).
 
 The body holds names of loops and conditions, ages in seconds, counts, rates and the pause time
 only, never lead data and never who. Any other path is 404. Requests are not logged.
@@ -55,6 +59,7 @@ from typing import Any
 
 from hub_worker.db_size import MB, DbSizeSettings, size_level, size_pct
 from hub_worker.model_limit import UNREAD_WARN_S, GuardSnapshot
+from hub_worker.sources.bq_day import CHAT as BQ_CHAT
 from hub_worker.sources.bq_day import GB as BQ_GB
 from hub_worker.sources.bq_day import HIGH_SHARE as BQ_HIGH_SHARE
 from hub_worker.sources.bq_day import KINDS as BQ_KINDS
@@ -67,7 +72,7 @@ WARNINGS = (
     "db_size_high", "db_size_critical", "bq_day_high", "bq_day_spent", "bq_day_unsaved",
     "model_floor_reached", "model_limit_unread", "chat_failing", "chat_prompt_invalid",
 )  # fmt: skip
-INFO = ("model_paused", "chat_closed")
+INFO = ("model_paused", "chat_closed", "chat_bq_spent")
 
 
 def bq_day_conditions(snap: DaySnapshot) -> tuple[list[str], dict[str, Any]]:
@@ -170,11 +175,11 @@ def chat_conditions(reading: MonitorReading) -> tuple[list[str], list[str], dict
     """The lead chat's warning, information and figures; nothing at all while chat is off, so
     the body is then exactly as without chat. HUB_CHAT=on without a usable prompt warns
     `chat_prompt_invalid` (chat runs disabled; a restart cannot cure it)."""
-    if reading.chat_prompt_invalid:
+    if reading.chat_prompt_invalid and not reading.chat_on:
         return ["chat_prompt_invalid"], [], {}
     if not reading.chat_on:
         return [], [], {}
-    warnings: list[str] = []
+    warnings: list[str] = ["chat_prompt_invalid"] if reading.chat_prompt_invalid else []
     info: list[str] = []
     failed, ran = reading.chat_failed_today, reading.chat_ran_today
     if failed >= CHAT_FAILING_MIN and failed >= ran / 2:
@@ -288,6 +293,11 @@ def evaluate(
         bq_warnings, bq_body = bq_day_conditions(snap)
         extra = extra if extra is not None else {"warnings": [], "info": []}
         extra = {**extra, **bq_body, "warnings": [*extra["warnings"], *bq_warnings]}
+        if BQ_CHAT in snap.limits:  # chat's own allowance: figures, and information when spent
+            extra[f"bq_{BQ_CHAT}_used_gb"] = round(snap.used[BQ_CHAT] / BQ_GB, 3)
+            extra[f"bq_{BQ_CHAT}_limit_gb"] = round(snap.limits[BQ_CHAT] / BQ_GB, 3)
+            if snap.spent.get(BQ_CHAT):
+                extra = {**extra, "info": [*extra["info"], "chat_bq_spent"]}
     guard = model_limit() if model_limit is not None else None
     if guard is not None and guard.on:
         limit_warnings, limit_body = model_limit_conditions(guard, now)

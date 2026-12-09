@@ -29,6 +29,10 @@ learned that the CLI exits with code 1 and no message when the usage limit is re
 
 Timeouts kill the whole process tree (the CLI starts child processes).
 
+Timing: the event stream is read as it arrives, so each attempt also records the seconds from the
+start of the process to its first JSON event, to its first `agent_message` item, and to its end
+(`RunResult.first_event_s`, `first_message_s`, `end_s`; None when not seen). Numbers only.
+
 Isolation: the prompt holds transcripts, which are untrusted text, and the CLI is an agent. Its
 process gets only the environment variables of `config.CHILD_ENV_BASE` plus the names listed in
 HUB_CODEX_ENV_PASS (none of the worker's own settings or secrets can be listed), and it runs in a
@@ -98,6 +102,11 @@ class RunResult:
     # how many items of each type the run's event stream held (agent_message, reasoning, and any
     # tool use such as command_execution); the type names come from the CLI, never from the model
     items: Mapping[str, int] = field(default_factory=dict)
+    # the last attempt's timing: seconds from the process start to its first JSON event, to its
+    # first agent_message item, and to its end (None: not seen, or no process ran)
+    first_event_s: float | None = None
+    first_message_s: float | None = None
+    end_s: float | None = None
 
     @property
     def should_pause(self) -> bool:
@@ -111,6 +120,78 @@ class _Attempt:
     usage: Mapping[str, int]
     reason: str
     items: Mapping[str, int] = field(default_factory=dict)
+    timing: tuple[float | None, float | None, float | None] = (None, None, None)
+
+
+@dataclass
+class _Marks:
+    """When the stream showed its first JSON event and its first agent_message (seconds)."""
+
+    first_event: float | None = None
+    first_message: float | None = None
+    end: float | None = None
+
+    def see(self, line: str, at: float) -> None:
+        if self.first_message is not None:
+            return
+        text = line.strip()
+        if not text.startswith("{"):
+            return
+        try:
+            ev = json.loads(text)
+        except ValueError:
+            return
+        if not isinstance(ev, dict):
+            return
+        if self.first_event is None:
+            self.first_event = round(at, 2)
+        kind, item = ev.get("type"), ev.get("item")
+        is_item = isinstance(kind, str) and kind.startswith("item.") and isinstance(item, dict)
+        if is_item and item.get("type") == "agent_message":
+            self.first_message = round(at, 2)
+
+    @property
+    def timing(self) -> tuple[float | None, float | None, float | None]:
+        return (self.first_event, self.first_message, self.end)
+
+
+def _exchange(proc: subprocess.Popen[str], prompt: str, timeout_s: float, marks: _Marks) -> tuple[str, str]:
+    """Send the prompt and read both streams as they come (threads, so neither pipe can fill
+    and block the other), marking the times in `marks`. Raises subprocess.TimeoutExpired when the
+    process, or a child still holding its pipes, outlives `timeout_s`."""
+    start = time.monotonic()
+    out: list[str] = []
+    err: list[str] = []
+
+    def read_out() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                out.append(line)
+                marks.see(line, time.monotonic() - start)
+
+    def read_err() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            assert proc.stderr is not None
+            err.append(proc.stderr.read())
+
+    def write_in() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            assert proc.stdin is not None
+            proc.stdin.write(prompt)
+            proc.stdin.close()
+
+    threads = [threading.Thread(target=f, daemon=True) for f in (write_in, read_out, read_err)]
+    for t in threads:
+        t.start()
+    deadline = start + timeout_s
+    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    if any(t.is_alive() for t in threads[1:]):
+        raise subprocess.TimeoutExpired(proc.args, timeout_s)
+    marks.end = round(time.monotonic() - start, 2)
+    return "".join(out), "".join(err)
 
 
 @dataclass(frozen=True)
@@ -341,14 +422,15 @@ class CodexRunner:
             except OSError:
                 return _Attempt(RunStatus.UNAVAILABLE, None, {}, "cli_not_started")
             self._procs.add(proc)
+        marks = _Marks()
         try:
             try:
-                stdout, stderr = proc.communicate(input=prompt, timeout=self.settings.codex_timeout_s)
+                stdout, stderr = _exchange(proc, prompt, self.settings.codex_timeout_s, marks)
             except subprocess.TimeoutExpired:
                 _kill_tree(proc)
                 with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
-                    proc.communicate(timeout=15)
-                return _Attempt(None, None, {}, "timeout")
+                    proc.wait(timeout=15)  # the reader threads end at the pipes' end
+                return _Attempt(None, None, {}, "timeout", timing=marks.timing)
             except (OSError, ValueError):
                 # the process was ended under us (terminate_all) while its pipes were in use
                 return _Attempt(RunStatus.FAILED, None, {}, "stopping")
@@ -360,7 +442,7 @@ class CodexRunner:
         items: dict[str, int] = {}
         text, usage, errors, other = parse_events(stdout or "", items)
         if text:
-            return _Attempt(RunStatus.OK, text, usage, "ok", items)
+            return _Attempt(RunStatus.OK, text, usage, "ok", items, marks.timing)
         status = classify_failure("\n".join([*errors, stderr or "", *other]))
         if status is RunStatus.AUTH:
             return _Attempt(status, None, usage, "not_logged_in")
@@ -400,7 +482,10 @@ class CodexRunner:
             last.usage.get("input_tokens", 0),
             last.usage.get("output_tokens", 0),
         )
-        return RunResult(status, last.text, last.usage, n, seconds, reason, last.items)
+        first_event, first_message, end = last.timing
+        return RunResult(
+            status, last.text, last.usage, n, seconds, reason, last.items, first_event, first_message, end
+        )
 
     def read_limits(self) -> LimitReading:
         """One limit reading through the model gate (`<codex> limits -m <model>`): the gate runs a

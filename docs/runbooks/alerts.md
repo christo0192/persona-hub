@@ -172,10 +172,15 @@ the conditions (counts and times only) and its `/healthz` answers:
 | `bq_day_spent`: a BigQuery day allowance of the worker is used up (facts U of L GB, transcripts U of L GB); reads of that kind stop until 00:00 IST | One of the two allowances of the worker's BigQuery day account was reached, or a read of it was refused today: reads of that kind (facts sync, or transcript polls and fetches) stop until midnight IST; jobs wait without counting an attempt. The body carries `bq_day` and `bq_<kind>_used_gb` / `_limit_gb`. | "BigQuery day account" below. |
 | `bq_day_high`: the worker has used 80% or more of a BigQuery day allowance (...) | Either allowance is at or over 80% used today (a spent one is reported as spent instead). | "BigQuery day account" below: on an ordinary day, measure and raise the allowance. |
 | `chat_failing`: today N lead-chat answers failed out of M model runs | Only with lead chat on (`HUB_CHAT=on`). Today (IST) at least 5 chat requests failed and the failures are at least half of the runs that called the model: answers time out, or fail the answer checks (grounding, numbers, masking, tool use). Each failed request shows "No answer this time" to the person who asked; nothing wrong is ever shown. Counts come from today's row of `worker.chat_usage`. | `fly logs`: one line per chat request with its state and reason code (never the question or the answer). Many `timeout`: the model is slow (the gate, the CLI); many check codes: a CLI, model or prompt change; `model_unavailable`: as `model_health_failing`. To stop chat at once without a deploy: `update private.app_flag set value = '[]' where name = 'chat_roles';` (the panel disappears for everyone); put the roles back to reopen it. |
+| `chat_prompt_invalid`: lead chat runs without transcripts: the chat prompt v2 is missing or not usable | Only with `HUB_CHAT_TX=on` and the flag `chat_transcripts` `use` on. The worker logged one error line and goes on answering with prompt v1 and no transcripts; it never stops over it. | Put the approved `chat_prompt_v2.txt` in `/data/private`, then `hub-run env HUB_CHAT=on HUB_CHAT_TX=on python -m hub_worker --check` until it passes; restart the worker. Or switch the flag's `use` off ([production-migration.md](production-migration.md), "Chat transcripts"). |
 | `bq_day_unsaved`: the worker cannot read or save its BigQuery day account, so no BigQuery read runs | The day's count could not be read at start or saved after a query (usually the database). Fail closed: no BigQuery read runs until it can; each later read tries again first. | `fly logs`; Supabase status. It clears by itself once the database answers. |
 
 A paused model is information, not a failure (`info: ["model_paused"]` with
-`model_paused_until`). So is lead chat being closed in working hours while it is on
+`model_paused_until`). So is chat's own transcript allowance being spent (`info:
+["chat_bq_spent"]`): by design, the first questions on leads whose transcripts are not stored yet
+are answered from the record and what is stored, and say so ("today's allowance for fetching
+transcripts is used up; they are fetched again tomorrow"); `bq_day_high` and `bq_day_spent` keep
+their meaning for the facts and transcripts allowances only. So is lead chat being closed in working hours while it is on
 (`info: ["chat_closed"]` with `chat_reason`: `floor`, `paused`, `unread`, or the day's cap);
 chat stops at the same weekly floor as the analysis and has no allowance of its own; the alert adds "(information) the model is paused until ..." when it is
 sending warnings anyway. The body holds condition names, ages in seconds, counts and the pause
@@ -197,6 +202,41 @@ The worker counts every BigQuery read in one account per IST day with two allowa
 (`HUB_BQ_DAY_MAX_BYTES`) and transcripts (`HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES`), saved in
 `sync_state` (`facts` / `bq_day`) so a restart keeps the count (README, "The BigQuery day
 account"). `hub-run python -m hub_worker --check` prints both allowances and today's bytes.
+Lead chat's transcript fetches (with `HUB_CHAT_TX=on` and the flag's `fill` on) have a third,
+separate allowance, `chat` (`HUB_BQ_CHAT_DAY_MAX_BYTES`; 0 means no fetches): they are counted
+only there, so chat can never use up the analysis' or the polls' bytes, and a refused chat fetch
+never stops another kind of read. A fetch query that timed out is still counted (its dry-run
+bytes): the source may finish and bill it. A fetch also has an overall deadline
+(`HUB_CHAT_TX_FILL_TIMEOUT_S`, 120 s by default); past it the answer goes ahead with what is
+stored. One person may use most of the allowance on their own: up to `user_fills_day` fetches (10)
+of up to `HUB_CHAT_TX_QUERY_MAX_BYTES` each; lower `user_fills_day` in the flag if that matters more
+than first answers on cold leads. When it is spent (`chat_bq_spent`, information only), first
+questions answer from what is stored until 00:00 IST. If many answers say so on ordinary days,
+raise it (the owner decides the value); `select worker.chat_tx_stats();` shows today's fetches
+and their bytes.
+
+### Chat transcript store full
+
+The store of masked call transcripts for the chat (`private.chat_tx_call`) counts its own size
+and keeps itself under the flag's `cap_mb`: a write that would pass the cap evicts whole leads
+(those nobody asked about first, then the least recently asked), and a call that still does not
+fit is left out for a day. Answers then say "1 call was not loaded (over a size limit)". No
+alert fires for this: it is the cap working. If it shows on many answers, see the store's figures:
+
+```sql
+select worker.chat_tx_stats();  -- leads, calls, bytes, share of the cap, today's evictions
+select tx_evicted, tx_handoff, tx_fills, tx_fill_failed from private.chat_usage order by day desc limit 7;
+```
+
+Raise `cap_mb` if the database has room (`update private.app_flag set value = value ||
+'{"cap_mb": 24}' where name = 'chat_transcripts';`, clamped to 2000), or keep fewer calls of leads
+nobody asked about (`recent_days` lower, or `handoff` off).
+
+**`db_full`**: no transcript is stored while the database is at or above the flag's `db_stop_mb`
+(455 by default, clamped to 300 to 100000; the size is read at most once a minute). Answers say
+"there is no room to keep more transcripts" and use what is already stored. This is the database
+filling up: follow "Database size" below; the store's own lever there is step 5. On a bigger plan,
+raise `db_stop_mb` with the flag (no deploy).
 
 - **Spent**: nothing to do for today; the count starts again at 00:00 IST. If it was an ordinary
   day, the allowance is too small: measure (`--poll-dry-run` for the transcript polls; the facts
@@ -287,7 +327,14 @@ Then, **in this order** (each step is cheaper to undo than the next):
    free all of it at once: `HUB_FACTS_DIALS=off` (the next facts run marks them not loaded, and
    the lead page shows the stored calls only), then as the administrator
    `truncate private.lead_dial;`. Switching them on again needs `--load-dials --restart`.
-5. **Move to the paid plan.** Then set `HUB_DB_SIZE_LIMIT_MB` to the new plan's limit.
+5. **Shrink the chat transcript store** (`private.chat_tx_call`, at most the flag's `cap_mb`, 12 MB
+   counted by default). In this order: `cap_mb` lower (the next write trims to 90% of it, the
+   nightly prune too), `recent_days` lower or `handoff` off (fewer calls of leads nobody asked
+   about), and to give the space back at once, as the administrator:
+   `truncate private.chat_tx_call, private.chat_tx_miss, private.chat_tx_lead;` (instant, and the
+   files shrink at once, unlike a delete). Answers then fetch again as questions come.
+6. **Move to the paid plan.** Then set `HUB_DB_SIZE_LIMIT_MB` to the new plan's limit, and raise the
+   chat store's `db_stop_mb` (and `cap_mb` if wanted) with the flag.
 
 **Deleting does not shrink the measured size by itself.** Postgres reuses the space of deleted
 rows for new rows, so growth stops, but the files (and `pg_database_size`) only get smaller

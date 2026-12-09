@@ -40,6 +40,10 @@ Per batch:
   handed back.
 - `abort()` (the drain time is over) ends the running model processes; the slots then write
   nothing and leave their jobs to lease expiry.
+- The hand-off (optional, `handoff`): after a batch is settled, the masked text of its calls is
+  offered to the lead chat's transcript store (chat.handoff). Anything it raises is caught and
+  logged in one line: it never changes a job's outcome, its lease or the queue. Without it the
+  runner does exactly what it did before.
 
 Logs carry keyed references and counts only.
 """
@@ -58,7 +62,7 @@ import psycopg
 
 from hub_worker.analysis.pipeline import Deps, PipelineError, analyse_batch
 from hub_worker.analysis.rows import WriteSet
-from hub_worker.analysis.types import CallOutcome, CallToAnalyse, Outcome
+from hub_worker.analysis.types import CallOutcome, CallToAnalyse, Outcome, PipelineResult
 from hub_worker.config import Settings, _float, _int
 from hub_worker.db import queue, results
 from hub_worker.db.queue import DEFAULT_RETRY_DELAYS_S, Batch, Job
@@ -211,6 +215,7 @@ class JobRunner:
         clock: Callable[[], datetime] = utc_now,
         guard: Holding | None = None,
         texts: TextFetcher | None = None,
+        handoff: Callable[[psycopg.Connection, PipelineResult], None] | None = None,
     ) -> None:
         self._connect = connect
         self._source = source
@@ -226,6 +231,8 @@ class JobRunner:
         self._probing = False
         # the texts: bounded queries, fetch-ahead and the in-memory cache, shared by the slots
         self.texts = texts or TextFetcher(source, self.settings.ahead, clock=clock)
+        # the lead chat's transcript store takes the batch's masked texts after the settle
+        self._handoff = handoff
 
     # ------------------------------------------------------------ state shared by the slots
     @property
@@ -521,4 +528,12 @@ class JobRunner:
                 log.warning("model capacity paused (%s) until %s", result.pause, pause_until.isoformat())
             elif result.model_run is not None:
                 self._model_got_through()
-        return self._settle(conn, batch, settled, lead_id, write_set, pause_until, pause_queue)
+        actions = self._settle(conn, batch, settled, lead_id, write_set, pause_until, pause_queue)
+        if self._handoff is not None and result is not None and result.masked:
+            try:
+                self._handoff(conn, result)
+            except Exception as exc:
+                log.warning(
+                    "chat hand-off failed (%s); the batch stays settled as it was", type(exc).__name__
+                )
+        return actions

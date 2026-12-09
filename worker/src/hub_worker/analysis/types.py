@@ -10,6 +10,7 @@ from enum import StrEnum
 from typing import Any
 
 from hub_worker.analysis.rows import AdvisorFactorRow, LeadItemRow, WriteSet
+from hub_worker.masking import MaskedTranscript
 
 # Source ids are used inside row keys; refuse anything that could break a key or a log line.
 _ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -192,6 +193,10 @@ class PipelineResult:
     pause: str | None = None  # limited | auth | unavailable, when the queue must pause
     model_run: RunSummary | None = None
     persona_changed: bool = False
+    # call id -> the masked text of each call that passed the masking gate, for the chat's
+    # transcript store (chat.handoff). In memory only: never stored with the results, logged or
+    # compared, and left out of the repr.
+    masked: Mapping[str, MaskedTranscript] = field(default_factory=dict, repr=False, compare=False)
 
     def outcome_of(self, call_id: str) -> CallOutcome:
         for o in self.outcomes:

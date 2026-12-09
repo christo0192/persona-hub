@@ -28,6 +28,7 @@ tests pass a fake with the same two methods.
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -112,6 +113,12 @@ class PollReserveRefusal(TotalBytesCapExceeded):
     the next 00:00 of the day's zone."""
 
 
+class QueryTimedOut(SourceTransientError):
+    """A query was submitted and the client stopped waiting for it (its time ran out). BigQuery may
+    still run and bill it, so the runner counts its dry-run bytes (the cautious side) and the
+    client asks BigQuery to cancel it."""
+
+
 class DayAccountUnavailable(SourceQueryError):
     """The long-running worker's day account (`sources.bq_day`) could not be read or saved, so
     no BigQuery read runs until it can (fail closed: a read is never left uncounted)."""
@@ -184,7 +191,9 @@ class BigQueryClient(Protocol):
     def run(
         self, sql: str, params: Sequence[Param], *, location: str, maximum_bytes_billed: int
     ) -> tuple[list[dict[str, Any]], int, int]:
-        """(rows as dicts, bytes processed, bytes billed)"""
+        """(rows as dicts, bytes processed, bytes billed). A client that takes `timeout_s` (the
+        Google one) gets it as a keyword when the caller sets one; on running out of it after the
+        query was submitted it raises `QueryTimedOut`."""
         ...
 
 
@@ -286,7 +295,7 @@ class BigQueryRunner:
 
     def _guarded_dry_run(
         self, name: str, sql: str, params: Sequence[Param], *, reserve: bool = False, keep: int = 0,
-        admit: bool = True,
+        admit: bool = True, timeout_s: float | None = None,
     ) -> int:  # fmt: skip
         """The checks before a query runs, and its dry run. With the day account and `reserve`,
         the dry-run bytes are held against the allowance until the query settles, so two
@@ -318,7 +327,8 @@ class BigQueryRunner:
                     resets_at=self._resets_at(today),
                 )
         try:
-            dry = int(self.client.dry_run(sql, list(params), location=self.location) or 0)
+            limit = {"timeout_s": timeout_s} if timeout_s is not None else {}
+            dry = int(self.client.dry_run(sql, list(params), location=self.location, **limit) or 0)
         except Exception as exc:
             raise self._wrap(name, exc) from exc
         if dry > self.max_bytes_per_query:
@@ -357,13 +367,21 @@ class BigQueryRunner:
         self._stat(QueryStat(name, dry))
         return dry
 
-    def probe(self, name: str, sql: str, params: Sequence[Param] = (), *, keep: int = 0) -> int:
+    def probe(
+        self,
+        name: str,
+        sql: str,
+        params: Sequence[Param] = (),
+        *,
+        keep: int = 0,
+        timeout_s: float | None = None,
+    ) -> int:
         """The bytes a query would scan, from its dry run, with every check before it (read
         only, the day account readable, the kind not spent, room above `keep`) and the per-query
         cap (`BytesCapExceeded`), but without the check against the allowance: the caller
         compares the bytes with `room` and decides. Nothing is held, run or billed, and a probe
         never marks the allowance spent."""
-        dry = self._guarded_dry_run(name, sql, params, keep=keep, admit=False)
+        dry = self._guarded_dry_run(name, sql, params, keep=keep, admit=False, timeout_s=timeout_s)
         self._stat(QueryStat(name, dry))
         return dry
 
@@ -382,15 +400,37 @@ class BigQueryRunner:
         return self.query_counted(name, sql, params, keep=keep)[0]
 
     def query_counted(
-        self, name: str, sql: str, params: Sequence[Param] = (), *, keep: int = 0
+        self,
+        name: str,
+        sql: str,
+        params: Sequence[Param] = (),
+        *,
+        keep: int = 0,
+        timeout_s: float | None = None,
     ) -> tuple[list[dict[str, Any]], int, int]:
         """`query`, also returning (dry-run bytes, bytes counted). `keep`: bytes of the day
-        account's allowance the query must leave, else `PollReserveRefusal`."""
-        dry = self._guarded_dry_run(name, sql, params, reserve=True, keep=keep)
+        account's allowance the query must leave, else `PollReserveRefusal`. `timeout_s`: how long
+        the client may take for the dry run and for the query (None: the client's own). A query
+        that ran out of time after it was submitted (`QueryTimedOut`) is counted with its dry-run
+        bytes, once: BigQuery may bill it although no rows came back."""
+        dry = self._guarded_dry_run(name, sql, params, reserve=True, keep=keep, timeout_s=timeout_s)
+        limit = {"timeout_s": timeout_s} if timeout_s is not None else {}
         try:
             rows, processed, billed = self.client.run(
-                sql, list(params), location=self.location, maximum_bytes_billed=self.max_bytes_per_query
+                sql,
+                list(params),
+                location=self.location,
+                maximum_bytes_billed=self.max_bytes_per_query,
+                **limit,
             )
+        except QueryTimedOut:
+            if self.account is not None:
+                self.account.settle(self.kind, dry, dry)
+            else:
+                self._today()
+                self.used_bytes += dry
+            self._stat(QueryStat(name, dry, refused="timed_out"))
+            raise
         except Exception as exc:
             if self.account is not None:
                 self.account.release(self.kind, dry)
@@ -482,31 +522,81 @@ def _plain(value: Any) -> Any:
     return value
 
 
+_TIMEOUT_NAMES = {
+    "TimeoutError",
+    "Timeout",
+    "ReadTimeout",
+    "ConnectTimeout",
+    "DeadlineExceeded",
+    "RetryError",
+}
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or bool({c.__name__ for c in type(exc).__mro__} & _TIMEOUT_NAMES)
+
+
 class GoogleBigQueryClient:
-    """`BigQueryClient` over google-cloud-bigquery."""
+    """`BigQueryClient` over google-cloud-bigquery. `timeout_s`: the most any one call may take
+    (None: the library's defaults, which wait and retry for minutes). With a time set (here or
+    per call, the smaller wins) every request of the call gets it, retries stop at it, and a
+    failed job is not re-submitted. A query whose result is not back in time is cancelled on the
+    server (best effort) and `QueryTimedOut` is raised: it was submitted, so it may be billed."""
 
-    def __init__(self, client: Any) -> None:
+    def __init__(self, client: Any, timeout_s: float | None = None) -> None:
         self._client = client
+        self._timeout_s = timeout_s
 
-    def dry_run(self, sql: str, params: Sequence[Param], *, location: str) -> int:
+    def _time(self, timeout_s: float | None) -> float | None:
+        times = [t for t in (self._timeout_s, timeout_s) if t is not None]
+        return max(0.1, min(times)) if times else None
+
+    @staticmethod
+    def _bounded(t: float | None) -> dict[str, Any]:
+        if t is None:
+            return {}
+        from google.cloud.bigquery.retry import DEFAULT_RETRY
+
+        return {"timeout": t, "retry": DEFAULT_RETRY.with_deadline(t), "job_retry": None}
+
+    def dry_run(
+        self, sql: str, params: Sequence[Param], *, location: str, timeout_s: float | None = None
+    ) -> int:
         from google.cloud import bigquery
 
         config = bigquery.QueryJobConfig(
             dry_run=True, use_query_cache=False, query_parameters=_to_library(params)
         )
-        job = self._client.query(sql, job_config=config, location=location)
+        job = self._client.query(
+            sql, job_config=config, location=location, **self._bounded(self._time(timeout_s))
+        )
         return int(job.total_bytes_processed or 0)
 
     def run(
-        self, sql: str, params: Sequence[Param], *, location: str, maximum_bytes_billed: int
-    ) -> tuple[list[dict[str, Any]], int, int]:
+        self, sql: str, params: Sequence[Param], *, location: str, maximum_bytes_billed: int,
+        timeout_s: float | None = None,
+    ) -> tuple[list[dict[str, Any]], int, int]:  # fmt: skip
         from google.cloud import bigquery
 
         config = bigquery.QueryJobConfig(
             query_parameters=_to_library(params), maximum_bytes_billed=int(maximum_bytes_billed)
         )
-        job = self._client.query(sql, job_config=config, location=location)
-        rows = [{k: _plain(v) for k, v in row.items()} for row in job.result()]
+        t = self._time(timeout_s)
+        bounded = self._bounded(t)
+        job = self._client.query(sql, job_config=config, location=location, **bounded)
+        if t is None:
+            result = job.result()
+            rows = [{k: _plain(v) for k, v in row.items()} for row in result]
+            return rows, int(job.total_bytes_processed or 0), int(job.total_bytes_billed or 0)
+        try:
+            result = job.result(timeout=t, retry=bounded["retry"], job_retry=None)
+            rows = [{k: _plain(v) for k, v in row.items()} for row in result]
+        except Exception as exc:
+            if not _is_timeout(exc):
+                raise
+            with contextlib.suppress(Exception):  # best effort: the bytes are counted whatever happens
+                job.cancel(timeout=min(t, 10.0))
+            raise QueryTimedOut(f"the query was submitted and gave no result within {t:g} s") from None
         return rows, int(job.total_bytes_processed or 0), int(job.total_bytes_billed or 0)
 
 
@@ -514,22 +604,30 @@ class LazyGoogleClient:
     """`GoogleBigQueryClient` created on the first query, so a process can start (and `--check`
     can run) without the library or the key being touched."""
 
-    def __init__(self, project: str, credentials_path: Any, location: str) -> None:
+    def __init__(
+        self, project: str, credentials_path: Any, location: str, timeout_s: float | None = None
+    ) -> None:
         self._args = (project, credentials_path, location)
+        self._timeout_s = timeout_s
         self._client: GoogleBigQueryClient | None = None
 
     def _get(self) -> GoogleBigQueryClient:
         if self._client is None:
-            self._client = GoogleBigQueryClient(make_google_client(*self._args))
+            self._client = GoogleBigQueryClient(make_google_client(*self._args), self._timeout_s)
         return self._client
 
-    def dry_run(self, sql: str, params: Sequence[Param], *, location: str) -> int:
-        return self._get().dry_run(sql, params, location=location)
+    def dry_run(
+        self, sql: str, params: Sequence[Param], *, location: str, timeout_s: float | None = None
+    ) -> int:
+        return self._get().dry_run(sql, params, location=location, timeout_s=timeout_s)
 
     def run(
-        self, sql: str, params: Sequence[Param], *, location: str, maximum_bytes_billed: int
-    ) -> tuple[list[dict[str, Any]], int, int]:
-        return self._get().run(sql, params, location=location, maximum_bytes_billed=maximum_bytes_billed)
+        self, sql: str, params: Sequence[Param], *, location: str, maximum_bytes_billed: int,
+        timeout_s: float | None = None,
+    ) -> tuple[list[dict[str, Any]], int, int]:  # fmt: skip
+        return self._get().run(
+            sql, params, location=location, maximum_bytes_billed=maximum_bytes_billed, timeout_s=timeout_s
+        )
 
 
 def as_date(value: Any) -> date | None:

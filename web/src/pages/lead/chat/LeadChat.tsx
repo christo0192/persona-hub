@@ -20,7 +20,7 @@ import { ErrorBlock } from "../../../components/States";
 import { fmt } from "../../../lib/format";
 import { Luna } from "./Luna";
 import { PHONE, useMedia } from "./media";
-import { isAsleepReason, lunaStateFor, suggestedQuestions, WITHHELD } from "./logic";
+import { emptyThreadWords, isAsleepReason, lunaStateFor, stepOf, suggestedQuestions, WITHHELD } from "./logic";
 import { Answer, NoAnswer, Question, Thinking } from "./Turns";
 import { useLeadChat, type LeadChatModel } from "./useLeadChat";
 import "./chat.css";
@@ -253,7 +253,7 @@ function Panel({
 
         {empty ? (
           <div className="lc-empty" data-testid="chat-empty">
-            <p>Luna only knows this lead. Answers use only this lead's calls and record.</p>
+            <p>{emptyThreadWords(status)}</p>
             <p className="lc-fine">Do not type names, phone numbers or emails.</p>
             <ul className="lc-sugg" aria-label="Suggested questions">
               {suggestedQuestions(lead).map((q) => (
@@ -403,7 +403,7 @@ function TurnReply({
     <Thinking
       // the timer runs on this browser's clock from the ask it saw (a resumed turn: the server's time)
       askedAt={followed && chat.followed ? chat.followed.askedAt : turn.asked_at}
-      step={turn.progress && turn.progress !== "finished" ? turn.progress : "queued"}
+      step={stepOf(turn.progress)}
       detail={followed ? chat.detail : turn.progress_detail}
       position={followed ? chat.position : null}
       tooSlow={followed && chat.tooSlow}

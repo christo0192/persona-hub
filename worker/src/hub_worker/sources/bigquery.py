@@ -170,14 +170,29 @@ class BigQueryTranscriptSource:
         *,
         call_window_start: datetime,
         call_window_end: datetime | None = None,
+        timeout_s: float | None = None,
     ) -> dict[tuple[str, str], TranscriptText]:
         """The texts of `keys` in one query. With the day account it must leave the poll reserve
-        (`PollReserveRefusal` otherwise)."""
+        (`PollReserveRefusal` otherwise). `timeout_s`: how long the dry run and the query may take
+        (the lead chat's fills; None: the client's own)."""
         if not keys:
             return {}
         sql, params = self._fetch_query(keys, call_window_start, call_window_end)
-        rows = self.runner.query(FETCH, sql, params, keep=self.poll_reserve_bytes)
+        rows = self.runner.query_counted(
+            FETCH, sql, params, keep=self.poll_reserve_bytes, timeout_s=timeout_s
+        )[0]
         return _texts(keys, rows)
+
+    def probe_text(
+        self, keys: Sequence[TranscriptKey], *, call_window_start: datetime, call_window_end: datetime,
+        timeout_s: float | None = None,
+    ) -> int:  # fmt: skip
+        """The bytes one text query of `keys` would scan, from its dry run, with every check
+        before it (the day account readable, the allowance not spent) and the per-query cap
+        (`BytesCapExceeded`). Nothing is read, billed or held, and the allowance is never marked
+        spent by it. The lead chat's transcript fill uses it to fit its query under its cap."""
+        sql, params = self._fetch_query(keys, call_window_start, call_window_end)
+        return self.runner.probe(FETCH, sql, params, keep=self.poll_reserve_bytes, timeout_s=timeout_s)
 
     def fetch_text_ahead(
         self, keys: Sequence[TranscriptKey], *, call_window_start: datetime, call_window_end: datetime

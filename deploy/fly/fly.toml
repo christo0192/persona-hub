@@ -79,16 +79,24 @@ kill_timeout = 90
   HUB_CHAT_KEEP_DAYS = "30"
   # The prompt: the record part at most this many characters (older lines are dropped first),
   # the last 3 turns of the thread, and the figures of enrolled leads like this one only when at
-  # least 30 leads (10 per figure) stand behind them, fetched within 2 s or left out.
+  # least 30 leads (10 per figure) stand behind them, fetched within 8 s or left out (the database
+  # caches them per lead and IST day, so only a day's first question on a lead waits for them).
   HUB_CHAT_CONTEXT_MAX_CHARS = "24000"
   HUB_CHAT_TURNS = "3"
   HUB_CHAT_COHORT_MIN = "30"
   HUB_CHAT_CELL_MIN = "10"
-  HUB_CHAT_GROUP_TIMEOUT_S = "2"
+  HUB_CHAT_GROUP_TIMEOUT_S = "8"
   # refuse: an answer from a run that used any tool (a command, a file read, a search) is not
   # stored. count: stored, with the tool item types recorded (only if the CLI turns out to emit a
   # harmless item on every run).
   HUB_CHAT_TOOL_ITEMS = "refuse"
+  # The call transcripts for chat answers: off until the owner switches them on. On needs
+  # chat_prompt_v2.txt in /data/private (missing or malformed: chat answers with v1 and no
+  # transcripts, /healthz warns and --check fails). The database flag chat_transcripts switches
+  # use, handoff and fill without a deploy; every other HUB_CHAT_TX_* keeps its code default. Chat
+  # keeps its one slot (HUB_CHAT_SLOTS above is not raised). Chat's own BigQuery allowance per IST
+  # day, HUB_BQ_CHAT_DAY_MAX_BYTES, is set as a secret by the owner (code default otherwise).
+  HUB_CHAT_TX = "off"
 
 # Secrets (names only; set with `fly secrets import` from a local file, see
 # docs/runbooks/first-deployment.md). Never put their values in this file.
