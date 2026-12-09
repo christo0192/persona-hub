@@ -19,5 +19,5 @@
     "types": ["vite/client", "vitest/globals", "@testing-library/jest-dom"]
   },
   "include": ["src"],
-  "exclude": ["src/auth/dev/exclusion.test.ts"]
+  "exclude": ["src/auth/dev/exclusion.test.ts", "src/styles/uiScale.test.ts"]
 }

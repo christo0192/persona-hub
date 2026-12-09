@@ -15,6 +15,7 @@
  * animation) and the eyes do not follow the pointer.
  */
 import { useEffect, useRef } from "react";
+import { cssPoint, cssRect } from "../../../lib/uiScale";
 import { NO_HOVER, REDUCED_MOTION, useMedia } from "./media";
 
 export type LunaState = "asleep" | "idle" | "listening" | "thinking" | "done" | "error";
@@ -55,8 +56,10 @@ export function Luna({
     const apply = () => {
       frame = 0;
       if (!last) return;
-      const r = svg.getBoundingClientRect();
-      const o = lookOffset(last.x - (r.left + r.width / 2), last.y - (r.top + r.height / 2));
+      // both in the app's CSS px, so the scaled desktop UI gives the same look as an unscaled one
+      const r = cssRect(svg);
+      const p = cssPoint(last.x, last.y);
+      const o = lookOffset(p.x - (r.left + r.width / 2), p.y - (r.top + r.height / 2));
       svg.style.setProperty("--lx", `${o.x}px`);
       svg.style.setProperty("--ly", `${o.y}px`);
     };

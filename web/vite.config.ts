@@ -1,8 +1,17 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { renderHeaders, supabaseOrigin } from "./scripts/headers.mjs";
+import { readUiScale, uiScaleMedia } from "./scripts/ui-scale.mjs";
+
+/**
+ * The desktop UI scale (--ui-scale in src/styles/tokens.css) zooms the root, so the media
+ * queries, written in layout px, are moved to the real viewport width where browser zoom would
+ * fire them (scripts/ui-scale.mjs). The scale is read from tokens.css: it is set in one place.
+ */
+const uiScale = readUiScale(readFileSync(fileURLToPath(new URL("./src/styles/tokens.css", import.meta.url)), "utf-8"));
 
 /**
  * The dev sign-in lives in src/auth/dev/. A production build must never contain it: the only
@@ -47,6 +56,7 @@ function cloudflareHeaders(): Plugin {
 
 export default defineConfig(({ mode }) => ({
   plugins: [react(), refuseDevAuthInProduction(mode), cloudflareHeaders()],
+  css: { postcss: { plugins: [uiScaleMedia(uiScale)] } },
   server: { host: "127.0.0.1", port: 5173, strictPort: false },
   preview: { host: "127.0.0.1", port: 4173 },
   build: {
