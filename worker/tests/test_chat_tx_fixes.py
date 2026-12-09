@@ -167,6 +167,8 @@ class _Client:
 
 
 def test_the_google_client_bounds_every_call_and_cancels_a_query_out_of_time() -> None:
+    # the client library is an optional extra: without it there is no Google client to test
+    pytest.importorskip("google.cloud.bigquery")
     job = _Job(concurrent.futures.TimeoutError())
     client = _Client(job)
     google = GoogleBigQueryClient(client, timeout_s=60.0)
