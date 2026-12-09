@@ -1,6 +1,12 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { setApiClient } from "../../api/client";
 import { AppError } from "../../api/errors";
+import { ROUTER_FUTURE } from "../../app/router";
+import { MeContext } from "../../shell/MeContext";
+import { LeadPage } from "./LeadPage";
 import type { ActivityRow, AdvisorFactor, GapItem, LeadCard, LeadDial, LeadDials, LeadItem, NotEnrolled, NotEnrolledAssessment, OpenLead, PersonaPage, SkillGaps } from "../../api/types";
 import { writeGate } from "../../state/writeGate";
 import { ME, fakeApi, renderApp } from "../../test/fakes";
@@ -152,6 +158,56 @@ function open(data: OpenLead, extra: Record<string, (a: object) => unknown> = {}
   renderApp("/leads/SYN-000009", { api });
   return api;
 }
+
+describe("the lead page and its chat", () => {
+  it("mounts a fresh chat for each lead, also when the page comes back from the cache", async () => {
+    const A = "SYN-000009";
+    const B = "SYN-000010";
+    const STATUS = {
+      available: true,
+      reason: null,
+      until: null,
+      opens_at: null,
+      user_left_today: 18,
+      user_day_max: 20,
+      typical_wait_s: null,
+      pending_lead_id: null,
+    };
+    const api = fakeApi({
+      open_lead: (a) => {
+        const d = lead(null);
+        return { ...d, lead: { ...d.lead, lead_id: (a as { p_lead_id: string }).p_lead_id } };
+      },
+      persona_page: () => PAGE,
+      chat_open: () => ({ status: STATUS, keep_days: 30, turns: [], more: false, pending: null }),
+    });
+    // the lead page on its own (the app shell happens to remount pages per address; the chat must
+    // not rely on that), with the same query cache across the moves
+    setApiClient(api);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createMemoryRouter([{ path: "/leads/:leadId", element: <LeadPage /> }], {
+      initialEntries: [`/leads/${A}`],
+      future: ROUTER_FUTURE,
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MeContext.Provider value={ME}>
+          <RouterProvider router={router} future={{ v7_startTransition: true }} />
+        </MeContext.Provider>
+      </QueryClientProvider>,
+    );
+    await screen.findByTestId("chat-launcher");
+    await act(() => router.navigate(`/leads/${B}`));
+    await waitFor(() => expect(screen.getByTestId("lf-id")).toHaveTextContent(B));
+    const onB = await screen.findByTestId("lead-chat");
+    // A's page data is cached, so the lead page is reused as it is: the chat must not be
+    await act(() => router.navigate(`/leads/${A}`));
+    await waitFor(() => expect(screen.getByTestId("lf-id")).toHaveTextContent(A));
+    const onA = await screen.findByTestId("lead-chat");
+    expect(onA).not.toBe(onB);
+    expect(onB.isConnected).toBe(false);
+  });
+});
 
 describe("the lead page overview", () => {
   it("opens with a fresh story", async () => {

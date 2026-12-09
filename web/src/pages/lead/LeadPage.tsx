@@ -6,6 +6,7 @@
  * Data: api.open_lead (everything on first paint, with the first page of activity),
  * api.lead_activity (later activity pages), api.mark_promise (owner and manager only),
  * api.persona_page (the playbook), api.personas and app.taxonomy_label (names and labels).
+ * Ask Luna (chat/LeadChat.tsx) adds its own launcher and popover when chat is on for the person.
  * A lead that does not exist and a lead outside the caller's scope show the same page.
  */
 import { useQuery } from "@tanstack/react-query";
@@ -22,6 +23,7 @@ import { TabPanel, Tabs } from "../../components/Tabs";
 import { TODO_STATE } from "../../lib/labels";
 import { useCurrentUser } from "../../shell/MeContext";
 import { LeadActivity } from "./Activity";
+import { LeadChat } from "./chat/LeadChat";
 import { canMarkPromises } from "./logic";
 import { LeadOverview } from "./Overview";
 import { PersonaPanel } from "./PersonaPanel";
@@ -147,6 +149,8 @@ function LeadRecord({ data }: { data: OpenLead }) {
         </div>
         <PersonaPanel persona={persona} calls={data.calls} />
       </div>
+      {/* keyed by lead: the page is reused for a cached lead, the chat must start afresh */}
+      <LeadChat key={lead.lead_id} data={data} />
     </div>
   );
 }
