@@ -37,7 +37,7 @@ def test_chat_is_off_by_default_and_needs_no_private_file(tmp_path: Path) -> Non
         30.0,
     )
     assert (c.day_max, c.user_day_max, c.queue_max, c.keep_days, c.turns) == (100, 20, 20, 30, 3)
-    assert (c.cohort_min, c.cell_min, c.group_timeout_s, c.tool_items) == (30, 10, 2.0, "refuse")
+    assert (c.cohort_min, c.cell_min, c.group_timeout_s, c.tool_items) == (30, 10, 8.0, "refuse")
     assert c.context_opts() == {"turns": 3} and c.group_opts() == {"min": 30, "cell": 10}
 
 

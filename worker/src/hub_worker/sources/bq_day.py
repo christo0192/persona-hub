@@ -7,7 +7,11 @@ allowances live inside the one account, so one kind of read cannot starve the ot
 - `facts`: the facts sync's queries (`HUB_BQ_DAY_MAX_BYTES`);
 - `transcripts`: every transcript read: the 5-minute detect poll, the job runner's text
   fetches, the nightly late-transcript sweep and the weekly quality audit's fetches
-  (`HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES`).
+  (`HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES`);
+- `chat` (only in a worker with the lead chat's transcripts on): the lead chat's transcript fills
+  (`HUB_BQ_CHAT_DAY_MAX_BYTES`, which may be 0: no fills). Counted only there, so a chat read can
+  never take bytes from the analysis or the polls, and a refused chat read touches nothing else.
+  A stored day without a `chat` block (an older row) reads as 0 used.
 
 Rules:
 - Every query is dry-run first; a query that would take its allowance past the limit, or any
@@ -56,8 +60,14 @@ log = get_logger(__name__)
 
 FACTS = "facts"
 TRANSCRIPTS = "transcripts"
-KINDS = (FACTS, TRANSCRIPTS)
-SETTING = {FACTS: "HUB_BQ_DAY_MAX_BYTES", TRANSCRIPTS: "HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES"}
+CHAT = "chat"
+KINDS = (FACTS, TRANSCRIPTS)  # every account has these two
+ALL_KINDS = (FACTS, TRANSCRIPTS, CHAT)  # an account may add chat's allowance
+SETTING = {
+    FACTS: "HUB_BQ_DAY_MAX_BYTES",
+    TRANSCRIPTS: "HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES",
+    CHAT: "HUB_BQ_CHAT_DAY_MAX_BYTES",
+}
 # where the day is kept: an existing row type the worker may insert and update (worker.sync_state)
 STATE_LANE = "facts"
 STATE_SOURCE = "bq_day"
@@ -97,6 +107,10 @@ class DaySnapshot:
         return self.used[kind] / limit if limit > 0 else 1.0
 
     @property
+    def kinds(self) -> tuple[str, ...]:
+        return tuple(k for k in ALL_KINDS if k in self.limits)
+
+    @property
     def stopped(self) -> bool:
         """No BigQuery read runs: the day could not be read or saved."""
         return self.unsaved or not self.loaded
@@ -112,7 +126,7 @@ class DaySnapshot:
                     "limit_bytes": int(self.limits[k]),
                     "spent": bool(self.spent[k]),
                 }
-                for k in KINDS
+                for k in self.kinds
             },
         }
 
@@ -127,7 +141,7 @@ def parse_detail(detail: Mapping[str, Any]) -> StoredDay | None:
         day = date.fromisoformat(str(detail["day"]))
         used: dict[str, int] = {}
         spent: dict[str, bool] = {}
-        for k in KINDS:
+        for k in (*KINDS, *(x for x in ALL_KINDS if x not in KINDS and x in detail)):
             part = detail.get(k) or {}
             value = part.get("used_bytes", 0)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
@@ -174,22 +188,25 @@ class DayAccount:
         zone: tzinfo = IST,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
-        if set(limits) != set(KINDS) or any(int(v) <= 0 for v in limits.values()):
+        if not set(KINDS) <= set(limits) <= set(ALL_KINDS) or any(int(limits[k]) <= 0 for k in KINDS):
             raise ValueError(f"a day account needs a positive limit for each of {', '.join(KINDS)}")
-        self._limits = {k: int(limits[k]) for k in KINDS}
+        if any(int(limits[k]) < 0 for k in limits):
+            raise ValueError("a day account's limits may not be negative")
+        self.kinds = tuple(k for k in ALL_KINDS if k in limits)
+        self._limits = {k: int(limits[k]) for k in self.kinds}
         self.store = store
         self.zone = zone
         self._clock = clock
         self._lock = threading.Lock()  # the figures
         self._save_lock = threading.Lock()  # one save at a time, always of the latest figures
         self._day = self._now_day()
-        self._used = dict.fromkeys(KINDS, 0)
-        self._reserved = dict.fromkeys(KINDS, 0)
-        self._spent = dict.fromkeys(KINDS, False)
+        self._used = dict.fromkeys(self.kinds, 0)
+        self._reserved = dict.fromkeys(self.kinds, 0)
+        self._spent = dict.fromkeys(self.kinds, False)
         # the day a read that keeps the poll reserve was refused (in memory only: such reads stop
         # for the rest of that day), and the day that was last logged
-        self._keep_stopped: dict[str, date | None] = dict.fromkeys(KINDS, None)
-        self._keep_logged: dict[str, date | None] = dict.fromkeys(KINDS, None)
+        self._keep_stopped: dict[str, date | None] = dict.fromkeys(self.kinds, None)
+        self._keep_logged: dict[str, date | None] = dict.fromkeys(self.kinds, None)
         self._loaded = store is None
         self._unsaved = False
 
@@ -202,8 +219,8 @@ class DayAccount:
         today = self._now_day()
         if today != self._day:
             self._day = today
-            self._used = dict.fromkeys(KINDS, 0)
-            self._spent = dict.fromkeys(KINDS, False)
+            self._used = dict.fromkeys(self.kinds, 0)
+            self._spent = dict.fromkeys(self.kinds, False)
             # holds of queries still running are kept: they end with release or settle
         return today
 
@@ -230,7 +247,7 @@ class DayAccount:
                 day=day,
                 used=dict(self._used),
                 limits=dict(self._limits),
-                spent={k: self._spent[k] or self._used[k] >= self._limits[k] for k in KINDS},
+                spent={k: self._spent[k] or self._used[k] >= self._limits[k] for k in self.kinds},
                 loaded=self._loaded,
                 unsaved=self._unsaved,
             )
@@ -254,7 +271,7 @@ class DayAccount:
         with self._lock:
             today = self._roll()
             if stored is not None and stored.day == today:
-                for k in KINDS:
+                for k in self.kinds:
                     self._used[k] = max(self._used[k], int(stored.used.get(k, 0)))
                     self._spent[k] = self._spent[k] or bool(stored.spent.get(k, False))
             self._loaded = True
@@ -415,7 +432,7 @@ def describe(snap: DaySnapshot) -> str:
     """One line for `--check` and the log: the day, each allowance and today's bytes."""
     parts = [
         f"{k} {gb(snap.used[k])} of {gb(snap.limits[k])} ({SETTING[k]})" + (" SPENT" if snap.spent[k] else "")
-        for k in KINDS
+        for k in snap.kinds
     ]
     state = "" if not snap.stopped else "; reads STOPPED (the day could not be read or saved)"
     return f"BigQuery day {snap.day.isoformat()} (IST): " + "; ".join(parts) + state

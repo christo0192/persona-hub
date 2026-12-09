@@ -10,6 +10,17 @@
    `not_in_record` is false: ungrounded. `not_in_record` true turns coverage `full` into `none`.
 4. `what_worked` when the context had no group and no playbook, or with no ref left: set to null
    (counted).
+5b. Quotes, only when call transcripts were sent (prompt v2): every quoted span in the answer,
+   the next steps, the what-worked text and the citation reasons is checked against everything
+   that was sent (the record, the group and playbook lines, the transcript passages, the
+   question) and the program names. Quote marks: straight and curly double quotes, low-9 quotes,
+   guillemets, and straight or curly single quotes that open and close a span (an apostrophe
+   inside a word is not one). A mark that cannot open a span (it follows a letter or digit, as in
+   a size in inches) does not. A span may run over line breaks. An ellipsis splits a span into
+   separate pieces. Both sides are compared as word sequences: lower case, every run of
+   whitespace one space, punctuation and dashes dropped. A piece of 4 or more words that is not
+   found refuses the answer (ungrounded_quote); shorter pieces are counted only (loose_quotes).
+   A transcript ref (T<call>.<n>) is evidence only when its passage was sent.
 5. Facts: a money amount, a percentage or a program name in the answer, the next steps or a
    citation reason must be in this lead's record, the question, or the approved playbook content
    (B lines: persona guidance, approved snippets, approved program facts); group figures and
@@ -101,6 +112,18 @@ _SECRETS = (
     re.compile(r"HUB_"),
     re.compile(r"\bsk-[A-Za-z0-9]"),
 )
+_ELLIPSIS = re.compile(r"\.{3,}|…")
+_WORDS = re.compile(r"[^\W_]+")
+QUOTE_MIN_WORDS = 4
+QUOTE_MAX_CHARS = 2000
+# quote marks by family: (opening marks, closing marks); straight marks are both, by position
+_FAMILIES = {
+    "double": ('"“„', '"”“'),
+    "single": ("'‘‚", "'’‘"),
+    "angle": ("«‹", "»›"),
+}
+_FAMILY_OF = {ch: name for name, (opens, closes) in _FAMILIES.items() for ch in opens + closes}
+_OPEN_BEFORE = set("([{—–-/:")
 _MULT = {"k": 1_000, "lakh": 100_000, "lakhs": 100_000, "lac": 100_000, "lacs": 100_000, "crore": 10_000_000,
          "crores": 10_000_000, "cr": 10_000_000}  # fmt: skip
 
@@ -217,6 +240,66 @@ def fact_like(text: str) -> bool:
     return bool(set(re.findall(r"[a-z]+", text.lower())) & _DATE_WORDS)
 
 
+def quote_norm(text: str) -> str:
+    """The quote check's normalisation: the words in order, lower case, single spaces; every
+    punctuation mark, dash and quote mark dropped."""
+    return " ".join(_WORDS.findall(text.lower()))
+
+
+def _can_open(ch: str, prev: str, nxt: str) -> bool:
+    if ch in "\"'":  # straight marks open after a space, a line start or an opening bracket
+        return (prev.isspace() or prev in _OPEN_BEFORE or prev == "") and not nxt.isspace() and nxt != ""
+    return ch in "“„«‹‘‚"
+
+
+def _can_close(ch: str, prev: str, nxt: str) -> bool:
+    if ch in "\"'":
+        return prev != "" and not prev.isspace() and not nxt.isalnum()
+    return ch in "”“»›’‘"
+
+
+def quoted_spans(text: str) -> list[tuple[str, str]]:
+    """(family, text) of each quoted span (see check 5b), outermost only."""
+    spans: list[tuple[str, str]] = []
+    family: str | None = None
+    start = 0
+    for i, ch in enumerate(text):
+        fam = _FAMILY_OF.get(ch)
+        if fam is None:
+            continue
+        prev = text[i - 1] if i > 0 else ""
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        if fam == "single" and prev.isalnum() and nxt.isalnum():
+            continue  # an apostrophe inside a word
+        if family is None:
+            if _can_open(ch, prev, nxt):
+                family, start = fam, i + 1
+        elif fam == family and _can_close(ch, prev, nxt) and i > start:
+            spans.append((family, text[start:i][:QUOTE_MAX_CHARS]))
+            family = None
+    return spans
+
+
+def quotes_check(texts: Iterable[str], sources: Iterable[str]) -> tuple[str | None, Counter[str]]:
+    """(ungrounded_quote or None, counts): see check 5b. `sources` are the texts that were sent
+    (each searched on its own, as a word sequence)."""
+    hay = [f" {quote_norm(x)} " for x in sources if x]
+    counts: Counter[str] = Counter()
+    for text in texts:
+        for family, span in quoted_spans(text):
+            for piece in _ELLIPSIS.split(span):
+                q = quote_norm(piece)
+                words = len(q.split())
+                if not words:
+                    continue
+                if words < QUOTE_MIN_WORDS:
+                    if family != "single":  # a short single-quoted span is no quote at all
+                        counts["loose_quotes"] += 1
+                elif not any(f" {q} " in h for h in hay):
+                    counts["ungrounded_quote"] += 1
+    return ("ungrounded_quote" if counts["ungrounded_quote"] else None), counts
+
+
 def secret_found(text: str) -> bool:
     return any(p.search(text) for p in _SECRETS)
 
@@ -298,6 +381,13 @@ def _validate(
     record_texts = [obj["answer"], *obj["next_steps"], *whys]
     group_texts = [ww["text"]] if ww else []
     texts = [*record_texts, *group_texts]
+    # 5b. quotes (only with call transcripts in the prompt)
+    if rendered.tx is not None:
+        sent = [rendered.parts.get(k, "") for k in ("RECORD", "GROUP", "PLAYBOOK", "TRANSCRIPTS", "QUESTION")]
+        code, quote_counts = quotes_check(texts, [*sent, *rendered.tx.sent, *program_names])
+        checks.update(quote_counts)
+        if code:
+            return _fail(code, checks, tools)
     # 5. facts
     grounded = (
         rendered.hay + " " + rendered.hay_playbook
@@ -333,10 +423,13 @@ def _validate(
     citations = []
     for ref, why in kept:
         r = refs[ref]
-        citations.append({
+        citation = {
             "ref": r.ref, "kind": r.kind, "label": r.label, "call_id": r.call_id, "call_no": r.call_no,
             "call_started_at": r.call_started_at, "why": masked_by_text[why] if why else None,
-        })  # fmt: skip
+        }  # fmt: skip
+        if r.kind == "transcript":
+            citation["minute"] = r.minute
+        citations.append(citation)
     what_worked = None
     if ww is not None:
         what_worked = {

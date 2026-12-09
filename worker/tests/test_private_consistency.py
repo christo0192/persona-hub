@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from hub_worker.chat.prompt import PLACEHOLDERS, ChatPrompt
+from hub_worker.chat.prompt import PLACEHOLDERS, PLACEHOLDERS_V2, ChatPrompt
 from hub_worker.config import DEFAULT_PRIVATE_DIR
 from hub_worker.extraction.prompt import PromptBuilder
 from hub_worker.extraction.schema import (
@@ -31,7 +31,7 @@ from hub_worker.extraction.schema import (
 from hub_worker.extraction.taxonomy import SummaryTerms, Taxonomy
 from hub_worker.masking import MaskWords
 from hub_worker.persona import PersonaRules
-from hub_worker.private_content import CHAT_PROMPT, PROMPT_V6, PrivateDir
+from hub_worker.private_content import CHAT_PROMPT, CHAT_PROMPT_V2, PROMPT_V6, PrivateDir
 from hub_worker.status_map import StatusMap
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "private.example"
@@ -110,6 +110,22 @@ def test_chat_prompt_loads_and_fits(private_dir: Path) -> None:
     filled = prompt.fill({p: "" for p in PLACEHOLDERS if p != "SCHEMA"})
     for key in ('"not_in_record"', '"citations"', '"what_worked"', '"coverage"', '"confidence"'):
         assert key in filled
+
+
+CHAT_V2_DIRS = [pytest.param(EXAMPLE, id="example")]
+if (DEFAULT_PRIVATE_DIR / CHAT_PROMPT_V2).is_file():
+    CHAT_V2_DIRS.append(pytest.param(DEFAULT_PRIVATE_DIR, id="real"))
+
+
+@pytest.mark.parametrize("private_dir", CHAT_V2_DIRS)
+def test_chat_prompt_v2_loads_and_fits(private_dir: Path) -> None:
+    """Prompt v2 (the call transcripts; only where it exists) has every placeholder once, the
+    transcript part between the playbook and the turns, and fits the instructions budget."""
+    prompt = ChatPrompt.load_v2(private_dir)
+    assert prompt.version and prompt.transcripts
+    filled = prompt.fill({p: f"<{p}>" for p in PLACEHOLDERS_V2 if p != "SCHEMA"})
+    assert filled.index("<PLAYBOOK>") < filled.index("<TRANSCRIPTS>") < filled.index("<TURNS>")
+    assert "T3.2" in filled  # the v2 schema names transcript refs
 
 
 def test_real_prompt_names_every_output_field() -> None:

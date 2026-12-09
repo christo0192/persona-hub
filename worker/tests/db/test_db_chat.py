@@ -322,7 +322,8 @@ def test_retention_and_reclaim_through_the_store(world: dict[str, Any], su: psyc
     with connect(worker_url) as conn:
         got = store.reclaim(conn)
         assert (got["failed"], got["expired"]) == (0, 0)
-        assert set(store.prune(conn, 90)) == {"chat_request", "chat_user_day", "chat_usage"}
+        pruned = set(store.prune(conn, 90))
+        assert pruned == {"chat_request", "chat_user_day", "chat_usage", "chat_group_cache"}
         with pytest.raises(psycopg.Error):
             store.prune(conn, 2)
 

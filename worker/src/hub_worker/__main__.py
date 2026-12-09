@@ -32,7 +32,9 @@ every private file in HUB_PRIVATE_DIR, the name model when HUB_MASK_REQUIRE_NER 
 HUB_DATABASE_URL (and HUB_DATABASE_SESSION_URL behind a transaction pooler), and the transcript
 source settings (HUB_BQ_PROJECT, HUB_BQ_TRANSCRIPT_TABLE), and with HUB_CHAT=on the weekly limit
 floor (hub_worker.chat.settings). With HUB_CHAT=on and no usable chat prompt the worker starts with
-chat disabled and /healthz warns; `--check` reports it and exits 2. The facts source is used when the
+chat disabled and /healthz warns; `--check` reports it and exits 2. With HUB_CHAT_TX=on too,
+`--check` prints one more line (prompt v2, the transcript store's size, chat's BigQuery allowance
+today) and exits 2 when prompt v2 cannot be used. The facts source is used when the
 private directory also holds `sources.json`; without it the facts loop says "not configured".
 A database that cannot be reached gives exit code 3. When another worker process already holds
 the lock, this one exits with 0 (a backfill or a dials load exits with 4: it did not run). A
@@ -47,6 +49,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -103,17 +106,21 @@ def startup_check(settings: Settings, *, spacy_loader: Callable[[str], tuple[Any
         raise ConfigError("; ".join(problems))
 
 
-def build_day_account(env: Mapping[str, str] | None) -> Any:
+def build_day_account(env: Mapping[str, str] | None, *, chat: bool = False) -> Any:
     """The long-running worker's BigQuery day account (sources.bq_day): the facts and the
     transcript allowances of one IST day, saved in sync_state after every query that used bytes
-    and read back at start. Nothing connects until it is first read or saved."""
+    and read back at start. With `chat` (the lead chat's transcripts on) it also holds chat's own
+    allowance (HUB_BQ_CHAT_DAY_MAX_BYTES). Nothing connects until it is first read or saved."""
     from hub_worker.db import connect_from, load_db_settings
-    from hub_worker.sources.bq_day import DayAccount, SyncStateStore
-    from hub_worker.sources.settings import load_day_limits
+    from hub_worker.sources.bq_day import CHAT, DayAccount, SyncStateStore
+    from hub_worker.sources.settings import chat_day_max_bytes, load_day_limits
     from hub_worker.workdays import IST
 
     db = load_db_settings(env)
-    return DayAccount(load_day_limits(env), SyncStateStore(lambda: connect_from(db)), zone=IST)
+    limits = load_day_limits(env)
+    if chat:
+        limits[CHAT] = chat_day_max_bytes(env)
+    return DayAccount(limits, SyncStateStore(lambda: connect_from(db)), zone=IST)
 
 
 def build_facts_source(
@@ -163,6 +170,33 @@ def build_transcript_source(env: Mapping[str, str] | None, account: Any | None =
     return BigQueryTranscriptSource(s, runner=runner)
 
 
+def build_chat_transcript_source(env: Mapping[str, str] | None, account: Any, chat: Any) -> Any:
+    """The lead chat's transcript source for fills: the same BigQuery table and query as the
+    analysis' text fetches, on its own runner that counts ONLY against the day account's `chat`
+    allowance (HUB_BQ_CHAT_DAY_MAX_BYTES). Per-query cap: HUB_CHAT_TX_QUERY_MAX_BYTES, never above
+    HUB_BQ_MAX_BYTES_BILLED; no poll reserve (chat's allowance has no polls); each query's result is
+    waited for at most HUB_CHAT_TX_FETCH_TIMEOUT_S."""
+    from hub_worker.sources.bigquery import BigQueryTranscriptSource
+    from hub_worker.sources.bq_day import CHAT
+    from hub_worker.sources.bq_runner import BigQueryRunner, LazyGoogleClient
+    from hub_worker.sources.settings import load_bigquery_settings
+    from hub_worker.workdays import IST
+
+    s = replace(load_bigquery_settings(env), poll_reserve_bytes=0)
+    client = LazyGoogleClient(s.project, s.credentials_path, s.location, timeout_s=chat.tx_fetch_timeout_s)
+    runner = BigQueryRunner(
+        client, s.location, min(chat.tx_query_max_bytes, s.max_bytes_billed), account.limit(CHAT),
+        day_zone=IST, account=account, kind=CHAT, keep_stats=False,
+    )  # fmt: skip
+    return BigQueryTranscriptSource(s, runner=runner)
+
+
+def chat_tx_on(settings: Settings) -> bool:
+    """The lead chat and its call transcripts are both switched on (HUB_CHAT, HUB_CHAT_TX)."""
+    c = settings.chat
+    return c is not None and c.on and c.tx_on
+
+
 def use_process_cap(source: Any, max_bytes_total: int) -> None:
     """A one-shot command (the facts backfill) counts its bytes per process, against
     `HUB_BQ_TOTAL_MAX_BYTES`, not against the long-running worker's per-day allowance."""
@@ -178,12 +212,14 @@ def default_sources(settings: Settings, env: Mapping[str, str] | None) -> Source
     configured."""
     from hub_worker.app_export import build_export
 
-    account = build_day_account(env)
+    tx = chat_tx_on(settings)
+    account = build_day_account(env, chat=tx)
     return Sources(
         transcripts=build_transcript_source(env, account),
         facts=build_facts_source(settings, env, account),
         exports=build_export(settings.private_dir, env),
         bq_day=account,
+        chat_transcripts=build_chat_transcript_source(env, account, settings.chat) if tx else None,
     )
 
 
@@ -351,6 +387,42 @@ def describe_chat(settings: Settings) -> str:
         f"chat: on, slots {c.slots}, day {c.day_max}, user {c.user_day_max}, queue {c.queue_max}, "
         f"keep {c.keep_days} days, tool items {c.tool_items}, {prompt}"
     )
+
+
+def describe_chat_transcripts(settings: Settings, db: DbSettings, sources: Sources) -> tuple[str, bool]:
+    """`--check`: the lead chat's call transcripts: on or off, prompt v2, the store's size and
+    chat's BigQuery allowance today (read only; counts only). (line, False when prompt v2 cannot
+    be used while HUB_CHAT_TX is on)."""
+    c = settings.chat
+    if c is None or not c.on or not c.tx_on:
+        return "chat transcripts: off (HUB_CHAT_TX)", True
+    if c.tx_problem is not None:
+        return f"chat transcripts: on but NOT USED, prompt v2 is not usable ({c.tx_problem})", False
+    from hub_worker.chat.prompt import ChatPrompt
+    from hub_worker.chat.tx_store import DbTxStore
+    from hub_worker.sources.bq_day import CHAT, gb
+
+    parts = [f"prompt {ChatPrompt.load_v2(settings.private_dir).version} found"]
+    try:
+        with connect_from(db) as conn:
+            stats = DbTxStore().stats(conn)
+        calls = int(stats.get("calls") or 0)
+        cap = stats.get("cap_mb")
+        if not isinstance(cap, int | float) and isinstance(stats.get("cap_bytes"), int | float):
+            cap = stats["cap_bytes"] / 1_048_576
+        parts.append(f"store {calls} calls of {cap:g} MB cap" if isinstance(cap, int | float) else
+                     f"store {calls} calls")  # fmt: skip
+    except psycopg.errors.UndefinedFunction:
+        parts.append("store functions NOT INSTALLED (transcripts stay off)")
+    except (psycopg.Error, ValueError, TypeError) as e:
+        parts.append(f"store not readable ({type(e).__name__})")
+    account = sources.bq_day
+    if account is not None and CHAT in getattr(account, "kinds", ()):
+        snap = account.snapshot()
+        parts.append(f"chat BigQuery {gb(snap.used[CHAT])} of {gb(snap.limits[CHAT])}")
+    else:
+        parts.append("chat BigQuery not configured (no fills)")
+    return "chat transcripts: on, " + ", ".join(parts), True
 
 
 def chat_check_failed(settings: Settings) -> bool:
@@ -632,10 +704,15 @@ def main(
         print(line)
         print(describe_model_limit(settings, db))
         print(describe_chat(settings))
+        tx_line, tx_ok = describe_chat_transcripts(settings, db, sources)
+        if chat_tx_on(settings):
+            print(tx_line)
         if not readable:
             return _refuse("the BigQuery day account cannot be read", EXIT_UNREACHABLE)
         if chat_check_failed(settings):
             return _refuse("HUB_CHAT is on but the chat prompt cannot be used", EXIT_CONFIG)
+        if not tx_ok:
+            return _refuse("HUB_CHAT_TX is on but the chat prompt v2 cannot be used", EXIT_CONFIG)
         return 0
 
     if args.backfill_facts:

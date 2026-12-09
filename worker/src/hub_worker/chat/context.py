@@ -31,22 +31,26 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from hub_worker.extraction.transcript import norm
 from hub_worker.workdays import IST
+
+if TYPE_CHECKING:
+    from hub_worker.chat.passages import TxBlock
 
 GROUP_LABEL = "Enrolled leads like this one"
 PEER_LABEL = "How advisors answered this for similar enrolled leads (summary)"
 EVIDENCE_KINDS = frozenset(
     ("facts", "story", "call", "earlier_call", "item", "promise", "exchange", "not_enrolled", "skill_gap",
-     "activity")
+     "activity", "transcript")
 )  # fmt: skip
 GROUP_KINDS = frozenset(("group", "playbook"))
 
 _MARKER = re.compile(r"<(/?)(data|question|turns)-", re.IGNORECASE)
 _WS = re.compile(r"\s+")
-_REF_TOKEN = re.compile(r"\b[CEIPXGWB]\d{1,3}\b")
+# refs, wherever they are written (the hay is lower case): their numbers never ground a fact
+_REF_TOKEN = re.compile(r"\b(?:[CEIPXGWB]\d{1,3}|T\d{1,6}\.\d{1,3})\b", re.IGNORECASE)
 _TEXT_MAX = 600  # any one text field, after the caps the database already applies
 
 
@@ -138,6 +142,7 @@ class Ref:
     call_no: int | None = None
     call_started_at: str | None = None
     snippet_id: int | None = None
+    minute: int | None = None  # a transcript ref: the minute of the call its passage starts at
 
     @property
     def evidence(self) -> bool:
@@ -166,6 +171,11 @@ class Rendered:
     has_group: bool = False
     has_playbook: bool = False
     basis: dict[str, Any] | None = None
+    # the transcript part, when one was rendered (prompt v2); None: no transcripts
+    tx: TxBlock | None = None
+    # the record's quotes (items, exchanges) and the question, one per line: with the sent
+    # passages, what a quoted span in the answer may repeat
+    hay_quotes: str = ""
 
 
 @dataclass(frozen=True)
@@ -609,7 +619,10 @@ def _ref_summary(refs: Mapping[str, Ref]) -> str:
     """The refs that may be cited, compactly ('F, S, C1-C6, I1-I20, ...'); no data."""
     groups: dict[str, list[int]] = {}
     singles: list[str] = []
+    transcript = any(r.startswith("T") for r in refs)
     for r in refs:
+        if r.startswith("T"):
+            continue
         if r[1:].isdigit():
             groups.setdefault(r[0], []).append(int(r[1:]))
         else:
@@ -623,22 +636,27 @@ def _ref_summary(refs: Mapping[str, Ref]) -> str:
             out.append(", ".join(f"{letter}{x}" for x in nums))
         else:
             out.append(f"{letter}{nums[0]}" if len(nums) == 1 else f"{letter}{nums[0]} to {letter}{nums[-1]}")
-    return (
+    text = (
         "Record refs (citations): "
         + ", ".join(x for x in out if x[0] not in "WB")
         + "\nGroup and playbook refs (what_worked only): "
         + (", ".join(x for x in out if x[0] in "WB") or "none")
     )
+    if transcript:
+        text += "\nTranscript refs (citations): T<call>.<n>, as written on each passage"
+    return text
 
 
 def _build(context: Mapping[str, Any], group: Mapping[str, Any] | None, question: str, keep: _Keep,
-           nonce: str) -> tuple[Rendered, Counter[str]]:  # fmt: skip
+           nonce: str, tx: TxBlock | None = None) -> tuple[Rendered, Counter[str]]:  # fmt: skip
     b = _Builder(context, group, keep)
     record = b.record()
     group_lines = b.group_lines()
     playbook_lines = b.playbook_lines()
     turn_lines, _ = b.turns()
     q = _text(question, 600)
+    if tx is not None:
+        b.refs.update(tx.refs)
     parts = {
         "NONCE": nonce,
         "TODAY": day_text(context.get("today")) or _text(context.get("today"), 20),
@@ -648,9 +666,11 @@ def _build(context: Mapping[str, Any], group: Mapping[str, Any] | None, question
         "PLAYBOOK": _wrap("data", nonce, "\n".join(playbook_lines) if playbook_lines else "(no playbook)"),
         "TURNS": _wrap("turns", nonce, "\n".join(turn_lines) if turn_lines else "(none)"),
         "QUESTION": _wrap("question", nonce, q),
+        # filled only by prompt v2; a v1 template has no such placeholder and never shows it
+        "TRANSCRIPTS": _wrap("data", nonce, tx.text if tx is not None else "(no call transcripts)"),
     }
     size = sum(len(parts[k]) for k in ("REFS", "RECORD", "GROUP", "PLAYBOOK", "TURNS", "QUESTION"))
-    hay = _REF_TOKEN.sub(" ", norm(" ".join([*b.hay, q])))
+    hay = _REF_TOKEN.sub(" ", norm(" ".join([*b.hay, q, *(tx.sent if tx is not None else [])])))
     g = _dict(group)
     basis = _dict(g.get("basis")) or None
     leads = _int(g.get("leads")) or (_int(basis.get("leads")) if basis else None)
@@ -665,9 +685,18 @@ def _build(context: Mapping[str, Any], group: Mapping[str, Any] | None, question
         nonce=nonce, parts=parts, refs=b.refs, hay=hay, context_chars=size, detail=detail,
         hay_group=_REF_TOKEN.sub(" ", norm(" ".join(b.hay_group))),
         hay_playbook=_REF_TOKEN.sub(" ", norm(" ".join(b.hay_playbook))),
-        has_group=bool(group_lines), has_playbook=bool(playbook_lines), basis=basis,
+        has_group=bool(group_lines), has_playbook=bool(playbook_lines), basis=basis, tx=tx,
+        hay_quotes=_record_quotes(context, q),
     )  # fmt: skip
     return rendered, b.counts
+
+
+def _record_quotes(context: Mapping[str, Any], question: str) -> str:
+    """The record's quotes (items, exchanges) and the question, one per line, so no quoted span
+    can be matched across two of them."""
+    quotes = [str(x.get("quote")) for x in _list(context.get("items")) if x.get("quote")]
+    quotes += [str(x.get("lead_quote")) for x in _list(context.get("exchanges")) if x.get("lead_quote")]
+    return "\n".join([*quotes, question])
 
 
 def render(
@@ -677,17 +706,20 @@ def render(
     group: Mapping[str, Any] | None = None,
     max_chars: int = 24_000,
     nonce: str | None = None,
+    transcripts: TxBlock | None = None,
 ) -> Rendered:
-    """The prompt parts for one request, inside the budget (see the module's rules)."""
+    """The prompt parts for one request, inside the budget (see the module's rules). With
+    `transcripts` (prompt v2) the transcript part is filled and its refs join the table; it has
+    its own budget, so `max_chars` bounds the record parts alone."""
     nonce = nonce or new_nonce()
     keep = _Keep()
-    rendered, _ = _build(context, group, question, keep, nonce)
+    rendered, _ = _build(context, group, question, keep, nonce, transcripts)
     dropped: Counter[str] = Counter()
     for name, step in _DROPS:
         if rendered.context_chars <= max_chars:
             break
         keep = step(keep)
-        rendered, counts = _build(context, group, question, keep, nonce)
+        rendered, counts = _build(context, group, question, keep, nonce, transcripts)
         if counts[name]:
             dropped[name] = counts[name]
     rendered.dropped = dropped

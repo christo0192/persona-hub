@@ -6,6 +6,11 @@ off, the working window and the last claim time, the caps, and why chat is close
 `beat_at`: a row older than two minutes reads as "the worker is not answering". So the row is
 written whenever it changes and at least every `REFRESH_S` seconds, also from the heartbeat thread
 while a long model run is in progress. Codes, times and caps only; nothing about a lead or a user.
+
+With HUB_CHAT_TX=on the row also says whether answers can read the call transcripts: `tx_on`
+true when prompt v2 loads and the database has the transcript functions; false otherwise, with
+`tx_problem` (`prompt_v2`: the v2 prompt cannot be used; `absent`: the functions are not
+installed). With HUB_CHAT_TX off neither key is written.
 """
 
 from __future__ import annotations
@@ -56,6 +61,8 @@ class ChatStatus:
         self._last: dict[str, Any] | None = None  # the last published detail, without beat_at
         self._published_at: float | None = None
         self.last_claim = settings.last_claim(window.stop)
+        # set by the runner when the database turns out not to have the transcript functions
+        self.tx_absent = False
 
     # ------------------------------------------------------------ what the row says
     def is_claim_time(self, now: float | None = None) -> bool:
@@ -86,7 +93,18 @@ class ChatStatus:
             "user_day_max": s.user_day_max,
             "queue_max": s.queue_max,
             "keep_days": s.keep_days,
+            **self._tx(),
         }
+
+    def _tx(self) -> dict[str, Any]:
+        s = self.settings
+        if not s.tx_on:
+            return {}
+        if s.tx_problem is not None:
+            return {"tx_on": False, "tx_problem": "prompt_v2"}
+        if self.tx_absent:
+            return {"tx_on": False, "tx_problem": "absent"}
+        return {"tx_on": True}
 
     @property
     def current(self) -> dict[str, Any] | None:
