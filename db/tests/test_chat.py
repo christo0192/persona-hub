@@ -488,8 +488,9 @@ def status_of(as_user, *setup, user="pa_a1"):
 
 def test_chat_status_shape_when_open(as_user):
     s = status_of(as_user)
+    # transcripts: 20261214002100 (false while the flag chat_transcripts has use off)
     assert s == {"available": True, "reason": None, "until": None, "opens_at": None, "user_left_today": 20,
-                 "user_day_max": 20, "typical_wait_s": None, "pending_lead_id": None}
+                 "user_day_max": 20, "typical_wait_s": None, "pending_lead_id": None, "transcripts": False}
 
 
 @pytest.mark.parametrize("setup,reason", [
@@ -787,10 +788,12 @@ def test_prune_chat_bounds_and_counts(as_user, world, su):
             worker(su, f"select worker.prune_chat({bad}::integer)")
     assert su.execute("select count(*) from private.chat_request").fetchone()[0] == 3
     out = worker(su, "select worker.prune_chat(14)")
-    assert out == {"chat_request": 1, "chat_user_day": 1, "chat_usage": 1}
+    # chat_group_cache: 20261214002100 (the group figures' cache, nothing cached here)
+    assert out == {"chat_request": 1, "chat_user_day": 1, "chat_usage": 1, "chat_group_cache": 0}
     left = {r[0] for r in su.execute("select request_id from private.chat_request").fetchall()}
     assert left == {keep_done, old_open} and old_done not in left
-    assert worker(su, "select worker.prune_chat(90)") == {"chat_request": 0, "chat_user_day": 0, "chat_usage": 0}
+    assert worker(su, "select worker.prune_chat(90)") == {"chat_request": 0, "chat_user_day": 0, "chat_usage": 0,
+                                                         "chat_group_cache": 0}
 
 
 def test_chat_finish_is_only_for_the_worker(as_user):
@@ -1283,7 +1286,8 @@ def test_private_chat_functions_reach_no_role(su):
     rows = su.execute("""select p.oid, p.oid::regprocedure::text from pg_proc p
                          join pg_namespace n on n.oid = p.pronamespace
                          where n.nspname = 'private' and p.proname like 'chat\\_%%'""").fetchall()
-    assert len(rows) == 10
+    # 10 of 20261213002000; of 20261214002100, 10 transcript-store helpers and the group cache's clear trigger
+    assert len(rows) == 21
     for oid, signature in rows:
         for role in API_ROLES + ("hub_worker",):
             assert not su.execute("select has_function_privilege(%s, %s, 'execute')", [role, oid]).fetchone()[0], \
@@ -1311,7 +1315,9 @@ def test_chat_erasure_cascades(as_user, world, su):
 
 def test_the_down_file_keeps_audit_rows_and_the_up_file_puts_everything_back(as_user, su):
     ask(as_user, "pa_a1")
+    later = "20261214002100_chat_transcripts.sql"  # builds on this migration: down first, up last
     with su.transaction(force_rollback=True):
+        su.execute((ROOT / "supabase" / "migrations_down" / later).read_text(encoding="utf-8"))
         su.execute(DOWN.read_text(encoding="utf-8"))
         assert su.execute("select to_regclass('private.chat_request')").fetchone()[0] is None
         assert su.execute("select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace "
@@ -1333,6 +1339,7 @@ def test_the_down_file_keeps_audit_rows_and_the_up_file_puts_everything_back(as_
         oid = su.execute("select 'api.chat_ask(text,text,uuid)'::regprocedure::oid").fetchone()[0]
         assert su.execute("select has_function_privilege('authenticated', %s, 'execute')", [oid]).fetchone()[0]
         assert not su.execute("select has_function_privilege('anon', %s, 'execute')", [oid]).fetchone()[0]
+        su.execute((ROOT / "supabase" / "migrations" / later).read_text(encoding="utf-8"))
 
 
 # ---------------------------------------------------------------------------

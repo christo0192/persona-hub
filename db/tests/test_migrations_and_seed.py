@@ -161,6 +161,25 @@ def test_seed_fills_a_fresh_database(server):
             thread = Api(conn, User("asker", email, asker_id, "pa")).call("chat_open", p_lead_id=lead_id)
             assert thread["turns"] and thread["keep_days"] == 30
             assert Api(conn, leader).call("chat_open", p_lead_id=lead_id)["turns"] == []  # asker only
+
+            # 20261214002100: stored transcripts of invented lines on the chat leads only, every body one the
+            # store's own masking check accepts, the leads counted as asked, the flag left off
+            assert counts["chat_tx_calls"] > 0
+            assert conn.execute("select count(*) from private.chat_tx_call").fetchone()[0] == counts["chat_tx_calls"]
+            assert conn.execute(
+                "select count(*) from private.chat_tx_call t where t.lead_id not like 'SYN-%' or t.lead_id not in"
+                " (select r.lead_id from private.chat_request r)").fetchone()[0] == 0
+            assert conn.execute(
+                "select count(*) from private.chat_tx_call where private.chat_mask_basic(body) <> body"
+                " or body not like 'L Synthetic line%' and body not like 'A Synthetic line%'").fetchone()[0] == 0
+            readable = conn.execute(
+                "select count(*) from private.chat_tx_call t join private.call c on c.call_id = t.call_id"
+                " and c.lead_id = t.lead_id and c.transcript_id = t.transcript_id").fetchone()[0]
+            assert readable == counts["chat_tx_calls"]
+            assert conn.execute("select bool_and(last_used_at is not null and bytes > 0) from private.chat_tx_lead"
+                                ).fetchone()[0] is True
+            assert conn.execute("select value -> 'use' from private.app_flag where name = 'chat_transcripts'"
+                                ).fetchone()[0] is False
     finally:
         pgtest.drop_database(server, name)
 

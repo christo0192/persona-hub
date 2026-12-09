@@ -59,6 +59,73 @@ Use this if the migration applied but breaks the app.
    [database-restore.md](database-restore.md), "From your own dump".
 5. Revert the migration's commit on `main` so the next deploy does not apply it again.
 
+## Chat transcripts (migration 20261214002100_chat_transcripts)
+
+The lead chat reads the lead's masked call transcripts: a store in the database, filled by the
+call analysis (the hand-off, no extra source reads) and, on the first question about a lead, by
+one fetch from the transcript source (at most once a lead per IST day, under chat's own daily
+source allowance, `HUB_BQ_CHAT_DAY_MAX_BYTES`). Three switches in the flag `chat_transcripts`
+(`use`, `handoff`, `fill`), all `false` at deploy; each works only while the worker's `HUB_CHAT_TX`
+is on too. Three deploys, then the flags, all on the same day. In this order:
+
+1. **Migration up** (this runbook, "Apply"), with **deploy-db**. Nothing changes: the flag is all
+   off, the old worker never calls the new functions, the old web app ignores the new status key.
+   One thing is live at once, whatever the flag: `worker.chat_group` caches the group figures per
+   lead per IST day, and the cache is cleared whole when any lead is erased, removed or deleted.
+   Its number sorts after `20261213002000_lead_chat`.
+2. **Deploy the web app.** It knows the two new progress steps (`fetching`, `transcripts`), the
+   citation kind `transcript` and the line under an answer; nothing emits them yet. The web app
+   must go before any flag is turned on: an older panel does not know the new steps.
+3. **Prompt file and check.** Copy the approved `chat_prompt_v2.txt` into `/data/private` on the
+   worker's volume (private content, never in the repository). Then, on the worker machine:
+   `hub-run env HUB_CHAT=on HUB_CHAT_TX=on python -m hub_worker --check`. It must report chat
+   transcripts on with the prompt `chat-v2` found, the store's size and cap, and exit 0. A missing
+   or malformed v2 prompt makes `--check` exit non-zero; fix the file and check again. (A worker
+   started that way does not stop: it logs one error line, `/healthz` warns `chat_prompt_invalid`,
+   and chat goes on with prompt v1 and no transcripts.)
+4. **Deploy the worker with `HUB_CHAT_TX=on`**, in a gap between facts runs. Do not change
+   `HUB_CHAT_SLOTS` (the gate refuses a worker whose chat and job slots together pass its limit).
+   Still nothing changes while the flag is off.
+5. **Turn the flag on**, in the SQL editor, the same day, after step 3 passed:
+   `update private.app_flag set value = value || '{"handoff": true}' where name = 'chat_transcripts';`
+   then `'{"use": true}'`, then `'{"fill": true}'`. The status key `transcripts` turns true at the
+   worker's next status beat.
+6. **Watch**: `select worker.chat_tx_stats();` as the migration role (or the worker's status row):
+   the store's size against its cap, the database size, today's fetches, failed fetches, source
+   bytes, hand-off calls and evicted leads, and how many answers used transcripts. `db_size` and
+   `chat_bq_spent` in `/healthz` (see [alerts.md](alerts.md)).
+
+Every number in the flag is clamped by the database (store cap 0 to 2000 MB counted; write stop
+300 to 100000 MB of database), so a bigger database plan needs only a flag change:
+`update private.app_flag set value = value || '{"cap_mb": 24, "db_stop_mb": 900}' where name = 'chat_transcripts';`.
+
+States while rolling out:
+
+| Database | Web | Worker | Behaviour |
+|---|---|---|---|
+| new | old | old | as before |
+| new | new | old | as before; `status.transcripts` false |
+| new | new | new, flag off | as before |
+| old | any | new | the worker's plan and hand-off find no functions: transcripts off (one log line each), chat as before |
+| new | old | new, flag `use` on | must not happen: deploy the web app first |
+
+**Roll back**, fastest first:
+
+1. The flag, no deploy: `update private.app_flag set value = value || '{"use": false, "fill": false,
+   "handoff": false}' where name = 'chat_transcripts';` Answers stop reading the store at the next
+   question, no fetch starts, no write happens.
+2. Give the space back at once (deleting rows does not shrink the database files; truncating
+   does): `truncate private.chat_tx_call, private.chat_tx_miss, private.chat_tx_lead;` as the
+   migration role. The group cache (`private.chat_group_cache`) is small and may stay.
+3. Deploy the worker with `HUB_CHAT_TX=off`. The nightly prune of the store and of the group cache
+   keeps running with the switch off, so what is stored still ends at its retention.
+4. Only if the database objects must go, after step 3: the down migration (this runbook, "Roll
+   back"). It moves a question at `fetching` or `transcripts` back to `reading`, restores the
+   progress check, `worker.chat_heartbeat`, `worker.chat_group` (no cache), `worker.prune_chat` and
+   `private.chat_status` (no `transcripts` key) as `20261213002000` left them, and drops the store,
+   the cache, the new functions, the flag and the new ledger columns. Chat turns and audit rows
+   stay.
+
 ## Lead chat (migration 20261213002000_lead_chat)
 
 Chat answers questions about one lead from that lead's own record. It reaches no one until the

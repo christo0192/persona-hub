@@ -136,14 +136,17 @@ once if no browser is installed).
 One long-running Python process (`python -m hub_worker`) that keeps Postgres up to date and
 reads each sales call once with one model, through the model's command line (`codex exec`).
 It logs in as `hub_worker`, a plain login role that reaches the data only through the views in
-schema `worker` and may execute fifteen narrow functions in that schema:
+schema `worker` and may execute twenty-three narrow functions in that schema:
 `worker.prune_retention(integer)` (the access-log days, 14 to 365, default 90),
 `worker.prune_seen(integer)` (the days final seen-transcript rows are kept, 30 to 500),
 `worker.prune_dials(integer)` (the dials' days, 30 to 730, default 183),
 `worker.access_check()`, `worker.lead_open_burst(integer)`, `worker.export_rows(text)` and
-`worker.export_access_log(bigint, integer)`, and the eight lead-chat functions ("Lead chat"
+`worker.export_access_log(bigint, integer)`, the eight lead-chat functions ("Lead chat"
 below: `worker.chat_claim`, `chat_set_question`, `chat_context`, `chat_group`, `chat_heartbeat`,
-`chat_finish`, `chat_reclaim`, `prune_chat`) (none of them executable by any web role). It also
+`chat_finish`, `chat_reclaim`, `prune_chat`) and the eight of the chat's transcript store ("Call
+transcripts for the chat" below: `worker.chat_tx_plan`, `chat_tx_put`, `chat_tx_fill_done`,
+`chat_transcript`, `chat_tx_handoff_want`, `chat_tx_handoff_put`, `prune_chat_tx`,
+`chat_tx_stats`) (none of them executable by any web role). It also
 reads the database's size with the catalog function `pg_database_size` (no function of its own).
 
 What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
@@ -800,11 +803,86 @@ Settings (the worker's environment; `HUB_CHAT=off` by default):
 | `HUB_CHAT_KEEP_DAYS` | 30 | 3 to 90 | how long turns are kept |
 | `HUB_CHAT_COHORT_MIN` | 30 | 20 to 500 | enrolled peers needed for a group block |
 | `HUB_CHAT_CELL_MIN` | 10 | 5 to 100 | leads needed for one group figure |
-| `HUB_CHAT_GROUP_TIMEOUT_S` | 2 | 1 to 10 | the group query; on a timeout the answer goes ahead without it |
+| `HUB_CHAT_GROUP_TIMEOUT_S` | 8 | 1 to 15 | the group query (cached per lead per IST day, so only the day's first question about a lead pays it); on a timeout the answer goes ahead without it |
 | `HUB_CHAT_TOOL_ITEMS` | `refuse` | refuse, count | a model run that used a tool: refused, or stored and counted |
 
 The worker's own code is the reference for these settings (`worker/.env.example`); this table
 follows the agreed contract.
+
+### Call transcripts for the chat
+
+Answers may also read the lead's masked call transcripts (migration
+`20261214002100_chat_transcripts`, `docs/api.md` "Call transcripts for the chat"). The database
+keeps one compact masked copy of each call (one line per speaker turn), at most once per call, in
+a store with its own size cap, filled two ways: the call analysis hands over the masked text of
+the calls it has just read (`worker.chat_tx_handoff_want`, then `worker.chat_tx_handoff_put`;
+recent calls, and every new call of a lead someone asked about), and the first question about a
+lead whose calls are not stored fetches them, in one query, from the transcript source
+(`worker.chat_tx_plan`, `chat_tx_put`, `chat_tx_fill_done`; at most once a lead per IST day,
+whatever the outcome, under chat's own daily allowance `HUB_BQ_CHAT_DAY_MAX_BYTES`, never the
+analysis' or the polls'). Each answer then reads only the relevant passages of that lead
+(`worker.chat_transcript`: full-text search inside the lead, the calls the question names, the
+end of the newest call for "what next"), or the whole stored story when it is short. A follow-up
+never fetches or masks again.
+
+- Masked text only: the worker masks each transcript with the analysis' masker (and the grouped
+  phone-number rule) and scans the stored form; the database refuses a body its own patterns
+  would change. The store's API takes sealed masked values only.
+- Isolation in the database: every read and write is keyed by the request (fenced, the asker's
+  access re-checked at that moment) or, for the hand-off, by the call's own lead; each call must
+  belong to that lead with that transcript id; nothing searches across leads. No browser function
+  returns transcript text; the store has no grant to any role and is not exported.
+- Bounded: the store counts its size in SQL and evicts whole leads (those nobody asked about first)
+  to stay under the flag's `cap_mb`; nothing is written while the database is at or above
+  `db_stop_mb`; per lead at most `lead_max_kb`; each person may start `user_fills_day` fetches a
+  day. A fetch query that times out is still counted against chat's allowance (its dry-run bytes),
+  since the source may finish and bill it. Retention (nightly, `worker.prune_chat_tx`, which runs
+  whether `HUB_CHAT`, `HUB_CHAT_TX` and the flag are on or off): leads nobody asked about after
+  `unasked_days`, asked leads `keep_days` after the last question. Everything cascades with the lead
+  and the call.
+- The group figures' cache (per lead per IST day) holds other leads' reply summaries: it is cleared
+  whole whenever any lead is erased, marked removed or deleted, and is pruned nightly with chat off too.
+- Switches: the worker's `HUB_CHAT_TX` and the database flag `chat_transcripts` (`use`,
+  `handoff`, `fill`, all off at deploy; the numbers clamped by the database), read per request,
+  no deploy. Needs the private prompt `chat_prompt_v2.txt` (invented example in
+  `worker/private.example/`): missing or malformed, chat goes on with prompt v1 and no
+  transcripts, `/healthz` warns `chat_prompt_invalid`, and `--check` fails. Rollout and rollback:
+  `docs/runbooks/production-migration.md`, "Chat transcripts".
+
+Settings (the worker's environment; `HUB_CHAT_TX=off` by default; the BigQuery byte limits'
+values are in `worker/.env.example`):
+
+| Variable | Default | Range | What |
+|---|---|---|---|
+| `HUB_CHAT_TX` | `off` | on, off | transcripts for chat (needs `HUB_CHAT=on` and prompt v2); off: no plan, no hand-off, no fetch |
+| `HUB_CHAT_TX_WHOLE_MAX_CHARS` | 12000 | 0 to 40000 | the lead's whole stored story is sent, in date order, when it is at most this long (0: never) |
+| `HUB_CHAT_TX_MAX_CHARS` | 10000 | 2000 to 24000 | passage budget of one prompt otherwise |
+| `HUB_CHAT_TX_RECORD_GIVE` | 3000 | 0 to 8000 | record characters given up when passages are sent |
+| `HUB_CHAT_TX_PER_CALL` | 3 | 1 to 8 | passages per call unless the question names the call |
+| `HUB_CHAT_TX_PASSAGE_CHARS` | 1200 | 600 to 2400 | target passage size when a call is stored |
+| `HUB_CHAT_TX_SEARCH_MAX_CHARS` | 60000 | 10000 to 200000 | passage text one read returns |
+| `HUB_CHAT_TX_FILL_MAX_CALLS` | 40 | 1 to 100 | calls one fetch takes (newest first) |
+| `HUB_CHAT_TX_FILL_MAX_CHARS` | 400000 | 50000 to 2000000 | raw characters one fetch masks |
+| `HUB_CHAT_TX_FETCH_TIMEOUT_S` | 60 | 10 to 120 | one source query of a fetch |
+| `HUB_CHAT_TX_FILL_TIMEOUT_S` | 120 | 20 to 280 | the whole fetch (dry runs, query, masking, stores); past it the fetch ends as `source` and the answer goes ahead with what is stored |
+| `HUB_CHAT_TX_QUERY_MAX_BYTES` | see `.env.example` | | one fetch query's dry run (and per-query cap) |
+| `HUB_CHAT_TX_WAIT_S` | 90 | 0 to 150 | how long a question waits for another question's fetch of the same lead |
+| `HUB_BQ_CHAT_DAY_MAX_BYTES` | see `.env.example` | 0 and up | chat's own source allowance per IST day (0: no fetches) |
+
+Database flag `chat_transcripts` (operator-editable in the SQL editor; clamped):
+
+| Key | Default | Clamp | What |
+|---|---|---|---|
+| `use` | false | | answers read stored passages |
+| `handoff` | false | | the analysis hands masked transcripts to the store |
+| `fill` | false | | a question may fetch missing calls from the source |
+| `cap_mb` | 12 | 0 to 2000 | the store's counted size; 0 stores nothing |
+| `db_stop_mb` | 455 | 300 to 100000 | no store write while the database is at or above this |
+| `recent_days` | 10 | 0 to 30 | the hand-off keeps calls this recent for any lead |
+| `unasked_days` | 10 | 1 to 30 | retention of leads nobody asked about |
+| `keep_days` | 30 | 7 to 90 | retention after the last question |
+| `lead_max_kb` | 300 | 50 to 1000 | per-lead counted size |
+| `user_fills_day` | 10 | 0 to 50 | fetches one person may start per IST day |
 
 ### Operator steps
 

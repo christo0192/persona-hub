@@ -153,6 +153,8 @@ PRIVATE_TABLES = [
     "lead_dial",
     # 20261213002000_lead_chat: questions and answers, the daily ledger, per-user day counts
     "chat_request", "chat_usage", "chat_user_day",
+    # 20261214002100_chat_transcripts: the transcript store (leads, calls, misses), the group figures' cache
+    "chat_tx_lead", "chat_tx_call", "chat_tx_miss", "chat_group_cache", "chat_group_cache_reset",
 ]
 
 

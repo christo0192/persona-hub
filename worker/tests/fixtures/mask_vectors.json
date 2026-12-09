@@ -1,5 +1,5 @@
 {
-  "about": "Shared test vectors for structured masking of typed text. Each input is invented. 'vectors': 'expected' is the input after the worker's pattern pass (hub_worker.masking.PATTERNS, in order) and after private.chat_mask_basic in SQL; the two must agree. 'chat_vectors': typed chat questions only; 'expected' is the input after private.chat_mask_basic, which also masks phone numbers typed in groups (10 to 13 digits in groups joined by single spaces, hyphens or dots, optional leading plus); the worker's chat masking must agree.",
+  "about": "Shared test vectors for structured masking of typed text. Each input is invented. 'vectors': 'expected' is the input after the worker's pattern pass (hub_worker.masking.PATTERNS, in order) and after private.chat_mask_basic in SQL; the two must agree. 'chat_vectors': typed chat questions only; 'expected' is the input after private.chat_mask_basic, which also masks phone numbers typed in groups (10 to 13 digits in groups joined by single spaces, hyphens or dots, optional leading plus); the worker's chat masking must agree. 'tx_vectors': compact transcript bodies for the chat transcript store (one line per speaker turn: a speaker code L, A, S1, S2 or -, a space, the text); 'expected' is the body after private.chat_mask_basic. worker.chat_tx_put and worker.chat_tx_handoff_put refuse a body unless it equals its own 'expected' (sql_refused); the worker's grouped-number port and final scan must agree before it offers a body.",
   "vectors": [
     {
       "name": "plain",
@@ -207,6 +207,121 @@
       "name": "unchanged_version",
       "input": "version 1.2.3 of the plan",
       "expected": "version 1.2.3 of the plan"
+    }
+  ],
+  "tx_vectors": [
+    {
+      "name": "plain_turns",
+      "input": "L I have been in testing for four years\nA And what stops you from applying now?",
+      "expected": "L I have been in testing for four years\nA And what stops you from applying now?"
+    },
+    {
+      "name": "email",
+      "input": "L mail it to someone@example.com please\nA Sure, I will",
+      "expected": "L mail it to [EMAIL] please\nA Sure, I will"
+    },
+    {
+      "name": "spoken_email",
+      "input": "L it is first dot last at gmail dot com\nA Noted",
+      "expected": "L it is [EMAIL]\nA Noted"
+    },
+    {
+      "name": "phone_plain",
+      "input": "L my number is 9876543210\nA Thank you",
+      "expected": "L my number is [PHONE]\nA Thank you"
+    },
+    {
+      "name": "phone_grouped_space",
+      "input": "L note 98765 43210 please",
+      "expected": "L note [PHONE] please"
+    },
+    {
+      "name": "phone_grouped_plus_hyphen",
+      "input": "A call on +91 98765-43210 after six",
+      "expected": "A call on [PHONE] after six"
+    },
+    {
+      "name": "phone_grouped_dots",
+      "input": "L it is 98765.43210 at home",
+      "expected": "L it is [PHONE] at home"
+    },
+    {
+      "name": "phone_grouped_three",
+      "input": "L try 9876 543 210 later",
+      "expected": "L try [PHONE] later"
+    },
+    {
+      "name": "card",
+      "input": "L the card 4111 1111 1111 1111 was declined",
+      "expected": "L the card [CARD] was declined"
+    },
+    {
+      "name": "aadhaar",
+      "input": "L my aadhaar is 2345 6789 0123\nA Please do not share it",
+      "expected": "L my aadhaar is [AADHAAR]\nA Please do not share it"
+    },
+    {
+      "name": "pan",
+      "input": "L the PAN is ABCDE1234F",
+      "expected": "L the PAN is [PAN]"
+    },
+    {
+      "name": "upi_known",
+      "input": "L pay to someone@okaxis today",
+      "expected": "L pay to [UPI] today"
+    },
+    {
+      "name": "upi_handle",
+      "input": "L send it to name.surname@bank now",
+      "expected": "L send it to [UPI] now"
+    },
+    {
+      "name": "long_digits",
+      "input": "L the reference is 123456789012345",
+      "expected": "L the reference is [DIGITS]"
+    },
+    {
+      "name": "spelled_digits",
+      "input": "L it is nine eight seven six five four three two one zero",
+      "expected": "L it is nine eight seven six five four three two one zero",
+      "note": "The SQL check cannot see spelled digits: the worker's full masker must mask them before a body is offered to the store."
+    },
+    {
+      "name": "placeholders",
+      "input": "L my number is [PHONE] and mail [EMAIL]\nA Got it, [NAME]",
+      "expected": "L my number is [PHONE] and mail [EMAIL]\nA Got it, [NAME]"
+    },
+    {
+      "name": "timestamps",
+      "input": "A we spoke on 2026-12-09 14:30 and again at 10:15\nL ok",
+      "expected": "A we spoke on 2026-12-09 14:30 and again at 10:15\nL ok"
+    },
+    {
+      "name": "amounts",
+      "input": "A the fee is 1,50,000 or 15,000 a month\nL that is fine",
+      "expected": "A the fee is 1,50,000 or 15,000 a month\nL that is fine"
+    },
+    {
+      "name": "amounts_back_to_back",
+      "input": "L 15000 20000 is too much",
+      "expected": "L [PHONE] is too much",
+      "note": "Accepted side effect: two amounts said back to back read as a grouped phone number."
+    },
+    {
+      "name": "counts_and_dates",
+      "input": "A call 3 on 12 Nov, batch 12 34, in 2 to 3 weeks",
+      "expected": "A call 3 on 12 Nov, batch 12 34, in 2 to 3 weeks"
+    },
+    {
+      "name": "speaker_codes",
+      "input": "S1 hello there\nS2 hi\n- some noise",
+      "expected": "S1 hello there\nS2 hi\n- some noise"
+    },
+    {
+      "name": "grouped_across_lines",
+      "input": "L 98765\nA 43210",
+      "expected": "L 98765\nA 43210",
+      "note": "A line break does not join digit groups."
     }
   ]
 }

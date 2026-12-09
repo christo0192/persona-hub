@@ -591,8 +591,10 @@ lead the caller can no longer open is gone from their view at once.
 ### Status: is chat available now
 
 Every chat result carries `status` = `{available, reason, until, opens_at, user_left_today,
-user_day_max, typical_wait_s, pending_lead_id}`. Not being available is a normal answer, never
-an error. `reason`, first match wins:
+user_day_max, typical_wait_s, pending_lead_id, transcripts}`. Not being available is a normal
+answer, never an error. `transcripts` (since 20261214002100) is true when answers read the lead's
+call transcripts: the flag `chat_transcripts` has `use` on and the worker's status row says
+`tx_on`; an app built before it ignores the key. `reason`, first match wins:
 
 | reason | when | extra |
 |---|---|---|
@@ -633,18 +635,37 @@ fail_reason, finished_at, waited_s}`.
   `[withheld]`. Masking is pattern-based: other ways of writing a number can still get through,
   so the panel asks people not to type names, numbers or emails.
 - `state`: `queued`, `running`, `done`, `failed`, `expired`, `refused`.
-- `progress`: `queued`, `reading` (the record is being read), `asking` (the answer is being
-  written), `checking` (the answer is being checked), `finished`; `progress_detail` may carry
-  `calls`, `items`, `promises`, `group_leads`.
+- `progress`: `queued`, `reading` (the record is being read), `fetching` (the lead's call
+  transcripts are being fetched: the first question on a lead takes about a minute longer),
+  `transcripts` (the stored transcripts are being read), `asking` (the answer is being written),
+  `checking` (the answer is being checked), `finished`; `progress_detail` may carry `calls`,
+  `items`, `promises`, `group_leads`, and with the transcript steps `tx_missing` (calls being
+  fetched), `waiting` (true: another question is fetching this lead's transcripts), `tx_calls`
+  and `tx_total` (calls with a stored transcript, of all calls). The panel shows `fetching` and
+  `transcripts` as part of its reading step.
 - `answer` (only when `done`): `{text, not_in_record, citations: [{ref, kind, label, call_id,
-  call_no, call_started_at, why}], what_worked: null | {text, basis, refs, playbook_snippet_ids},
-  next_steps, coverage (full, partial, none), confidence (high, medium, low), model,
-  prompt_version, written_at}`. Render every text as plain text. A citation that carries a
-  `call_id` links to that call.
+  call_no, call_started_at, why, minute}], what_worked: null | {text, basis, refs,
+  playbook_snippet_ids}, next_steps, coverage (full, partial, none), confidence (high, medium,
+  low), model, prompt_version, written_at, transcripts}`. Render every text as plain text. A
+  citation that carries a `call_id` links to that call. A citation of kind `transcript` (ref
+  `T<call>.<n>`) is a passage of a call's transcript: its label reads like "Call 3, 2 Dec, at
+  minute 14" and `minute` is where the passage starts. Answers written before 20261214002100 have
+  no `transcripts` and no `minute`.
+- `answer.transcripts`, counts only: `{used, calls, calls_stored, calls_used, passages, missing,
+  reason}`. `used` says whether the answer read stored passages; `reason` (null when used) is why
+  not: `off`, `budget` (today's allowance for fetching transcripts is spent), `source` (they could
+  not be fetched just now), `db_full`, `user_cap` (the person started their fetches for today),
+  `busy` (another question was still fetching them), `none_stored`. `missing` counts the calls left
+  out by why: `not_loaded`, `not_found`, `masking` (could not be cleaned of personal details),
+  `over_cap`, `no_transcript`.
 - `fail_reason` (failed, expired or refused): `timeout`, `invalid_output`, `ungrounded`,
-  `ungrounded_fact`, `unsafe_output`, `floor`, `paused`, `unread`, `model_unavailable`,
-  `model_failed`, `masking_refused`, `scope_lost`, `role`, `worker_lost`, `expired`; treat any
-  other code as "something went wrong".
+  `ungrounded_fact`, `ungrounded_quote` (the answer put four or more words in quotation marks
+  that are in no passage it was given), `unsafe_output`, `floor`, `paused`, `unread`,
+  `model_unavailable`, `model_failed`, `masking_refused`, `scope_lost`, `role`, `worker_lost`,
+  `expired`; treat any other code as "something went wrong".
+
+No browser function returns transcript text: a person sees only the answer (masked again by the
+worker) and the short quotes the worker has checked against the passages it sent.
 
 ### `chat_ask(p_lead_id text, p_question text, p_client_key uuid)`
 
@@ -673,7 +694,8 @@ Earlier turns: `useChatOpen` in `web/src/api/chat.ts` pages back with `p_before`
 `allTurns`, `hasEarlier`).
 
 Polling: first poll 2 s after the ask, then every 2 s until 20 s, every 3 s until 60 s, every 5 s
-until 180 s; then stop and offer "Check again" (one poll per press). Stop at once on a final state
+until 180 s (240 s once the turn has shown `fetching`); then stop and offer "Check again" (one
+poll per press). Stop at once on a final state
 (`done`, `failed`, `expired`, `refused`), on `not_found` and on `not_authorised`; wait 30 s after
 `rate_limited`; do not poll while the tab is hidden. `web/src/api/chat.ts` implements this.
 
@@ -694,15 +716,69 @@ Schema `worker`, executable by `hub_worker` only. Every write is fenced on the r
 | `chat_claim(p_worker_id, p_lease_s 30-600, p_queue_max_s 30-900)` | expires questions queued longer than `p_queue_max_s`, then takes the oldest queued one: `{request_id, question, question_masked}` or null (never the lead or the user) |
 | `chat_set_question(p_request_id, p_worker_id, p_question)` | stores the question as the worker's masker left it (1 to 600 characters) |
 | `chat_context(p_request_id, p_worker_id, p_opts {turns 0-6, default 3})` | re-checks that the asker may still open the lead and builds the context from that lead only: `{today, lead, persona, story, calls, items, promises, exchanges, not_enrolled, skill_gaps, dials, activity, playbook, turns}`; on a failed check refuses the request and returns `{refused: "scope_lost" or "role"}`; null when the fence is lost |
-| `chat_group(p_request_id, p_worker_id, p_opts {min 20-500, default 30; cell 5-100, default 10})` | the figures of enrolled leads like this one, counts of leads only (null when no group of `min` peers, or nothing of at least `cell` leads); while the flag `chat_peer_replies` is true (the default), also `peer_replies`: at most six advisor reply summaries (300 characters) from enrolled peers in the same group, only for objection themes this lead raised itself and that at least `cell` peers raised, never an id, date, call number, count, lead quote or advisor turn. Switch them off at once, no deploy: `update private.app_flag set value = 'false' where name = 'chat_peer_replies';` |
-| `chat_heartbeat(p_request_id, p_worker_id, p_lease_s, p_progress default null, p_detail default null)` | extends the lease, records the step: `{held, cancel_requested}` (`cancel_requested` is always false) |
+| `chat_group(p_request_id, p_worker_id, p_opts {min 20-500, default 30; cell 5-100, default 10})` | the figures of enrolled leads like this one, counts of leads only (null when no group of `min` peers, or nothing of at least `cell` leads); while the flag `chat_peer_replies` is true (the default), also `peer_replies`: at most six advisor reply summaries (300 characters) from enrolled peers in the same group, only for objection themes this lead raised itself and that at least `cell` peers raised, never an id, date, call number, count, lead quote or advisor turn. Switch them off at once, no deploy: `update private.app_flag set value = 'false' where name = 'chat_peer_replies';`. Since 20261214002100 the figures are cached per lead per IST day in `private.chat_group_cache` (a lead without a group too): the fence and the access re-check run before the cache is read, the flag is read on every call (off: `peer_replies` removed from what is returned), and only the day's first question about a lead computes them. Because the cached figures carry other leads' reply summaries, the whole cache is cleared whenever any lead is erased (a row in `private.erasure_suppression`), marked removed or deleted (triggers on those tables), and a row computed before the last such clear (`private.chat_group_cache_reset`) is never served |
+| `chat_heartbeat(p_request_id, p_worker_id, p_lease_s, p_progress default null, p_detail default null)` | extends the lease, records the step (`reading`, `fetching`, `transcripts`, `asking`, `checking`): `{held, cancel_requested}` (`cancel_requested` is always false) |
 | `chat_finish(p_request_id, p_worker_id, p_state done or failed, p_answer, p_fail_reason, p_run)` | ends the request, adds its tokens to the ledger, logs `chat_answer`. Limits, checked on the stored jsonb with `pg_column_size` (bytes, not characters of the JSON text, which is smaller): `p_answer` at most 16,384 bytes, `p_run` at most 1,024 bytes; over either, or a missing answer or reason, raises `invalid_argument` (22023) with `details` `p_answer`, `p_run` or `p_fail_reason`, and nothing is written. `ran` (and the asker's day count) is added when `run.ran_model` is true; the worker sets it whenever the model may have run (a timeout, a failed or refused CLI call), the cautious side |
 | `chat_reclaim()` | running requests whose lease passed become failed (`worker_lost`); questions queued over 15 minutes expire. A lost request whose progress had reached `asking` or `checking` may have called the model, so it is also counted as `ran` in `chat_usage` and in the asker's day count, on the IST day it was asked: a run that never reported cannot slip past the caps. Returns `{failed, expired, ran}` |
-| `prune_chat(p_keep_days 3-90)` | deletes finished turns asked before that many IST days ago, per-person day counts older than 35 days and ledger rows older than 400 days |
+| `prune_chat(p_keep_days 3-90)` | deletes finished turns asked before that many IST days ago, per-person day counts older than 35 days, ledger rows older than 400 days and group cache rows computed more than two IST days ago: `{chat_request, chat_user_day, chat_usage, chat_group_cache}` |
 
 The worker reads chat's ledger through the view `worker.chat_usage` (one row per IST day: asked,
 ran, failed, expired, refused, tokens, seconds) and publishes chat's status in `sync_state`
-(`analysis` / `chat`), which `admin_ops_status` already lists.
+(`analysis` / `chat`), which `admin_ops_status` already lists. Since 20261214002100 `chat_usage`
+also counts `tx_fills`, `tx_fill_failed`, `tx_bq_bytes`, `tx_handoff` (calls the analysis handed
+to the store) and `tx_evicted` (leads evicted for the cap), and `chat_user_day.fills` the fetches
+one person started (read them with `worker.chat_tx_stats()`; the view keeps its columns).
+
+### Call transcripts for the chat (20261214002100)
+
+The store keeps masked call transcripts per lead, for the chat only: `private.chat_tx_lead` (one
+row per lead: stored size, last question, fill lease, the IST day of the last fetch),
+`private.chat_tx_call` (one row per call: the whole masked call in compact form, one line per
+speaker turn `L` the lead, `A` the advisor, `S1`, `S2` a speaker the transcript does not name,
+`-` no label; passage offsets; the counted size) and `private.chat_tx_miss` (calls that cannot be
+stored now, and until when). RLS on, no policies, no grant to any role; nothing in the `api`
+schema reads them and they are not in `worker.export_rows`. All three cascade with the lead and
+the call. The group cache (`private.chat_group_cache`, with its one-row reset time
+`private.chat_group_cache_reset`) has the same protections. Only masked text is stored: the worker masks every transcript first, and the database
+refuses a body its own patterns (`private.chat_mask_basic`) would change (`sql_refused`).
+
+Switch and limits: the flag `chat_transcripts`, deployed as `{"use": false, "handoff": false,
+"fill": false, "cap_mb": 12, "db_stop_mb": 455, "recent_days": 10, "unasked_days": 10,
+"keep_days": 30, "lead_max_kb": 300, "user_fills_day": 10}`. `use`: answers read stored passages;
+`handoff`: the call analysis hands masked transcripts to the store; `fill`: a question may fetch
+missing calls from the transcript source. Each part takes effect only when the worker's
+`HUB_CHAT_TX` is on too, and is read per request. A missing or malformed flag is all off;
+booleans must be JSON booleans; numbers are clamped: `cap_mb` 0 to 2000 (MB of 1,048,576 bytes
+counted; 0 stores nothing), `db_stop_mb` 300 to 100000 (no write while the database is at or
+above it; the size is read at most once a minute), `recent_days` 0 to 30, `unasked_days` 1 to 30,
+`keep_days` 7 to 90, `lead_max_kb` 50 to 1000, `user_fills_day` 0 to 50.
+
+Isolation: every function keyed by a request is fenced (running, the caller's worker id, a live
+request lease; null or false otherwise) and re-checks that the asker may still open the lead
+(the rules of `chat_context`), refusing the request with `scope_lost` or `role`. The lead is
+always the request's own (or, for the hand-off, the call's own), read in SQL; every write checks
+that each call belongs to that lead with that transcript id, and every read joins the call again,
+so a call that moved to another lead or points at a newer transcript is never read under the old
+lead. Nothing searches across leads.
+
+| function | does |
+|---|---|
+| `chat_tx_plan(p_request_id, p_worker_id, p_opts {masker (required), fill_max_calls 1-100, default 40})` | which of the lead's calls with a transcript are stored (this masker), missing, or held back by a live miss; with `use` on, marks the lead as asked about and decides `fill`: `none`, `off`, `busy` (another request holds the 300 s fill lease), `today` (already claimed this IST day, whatever the outcome), `later` (back-off after a failed fetch), `user_cap`, `db_full`, or `claimed` (this request now holds the lease; the day and the person's fetch are counted at the claim). Returns `{conf: {use, fill}, calls_total, stored, missing: [{call_id, transcript_id, call_no, started_at, source_call_at, approx}], skipped: {reason: n}, fill}`, plus `fill_token` and `lead_key` (the lead id, the source's key) only when `claimed`; `{refused}` or null |
+| `chat_tx_put(p_request_id, p_worker_id, p_fill_token, p_calls)` | at most 10 `{call_id, transcript_id, body, starts, at_s, turns, masker}`, newest call first, under the claimed lease only (null otherwise); each call is checked (shape, the request's lead, its transcript id, lead not removed or suppressed, the SQL masking check), then the per-lead cap and the store's cap, evicting whole leads as needed; the size is counted in SQL. Returns `{stored, refused: {reason: n}, over_cap, db_full, evicted}`; reasons `invalid`, `no_call`, `other_lead`, `transcript_changed`, `lead_removed`, `sql_refused`, `lead_max`, `over_cap`, `db_full` |
+| `chat_tx_fill_done(p_request_id, p_worker_id, p_fill_token, p_result)` | ends a fetch: `p_result` `{failed, bq_bytes, misses: [{call_id, transcript_id, reason}]}` (reasons `not_found` 7 days, `masking_refused` until the transcript changes, `over_query_cap`, `over_fill_cap`, `too_long` one day; only calls of the request's lead); a failed fetch sets a 30-minute back-off; releases the lease and adds to `chat_usage`. Returns whether the fence and the token held |
+| `chat_transcript(p_request_id, p_worker_id, p_opts {call_nos (at most 5), max_chars 10000-200000, default 60000})` | the lead's call index (every call, oldest first: `{call_id, call_no, started_at, duration_ms, connected, stored, parts, chars, missing_reason}`) and its passages `{call_id, call_no, started_at, seq, at_s, text, rank}`, ranked by full-text search inside this lead only against the request's own stored question: named calls first, then rank, then the newer call, then position, cut at `max_chars`. Writes nothing; reads nothing stored while `use` is off. Returns `{calls, passages, stored_calls, total_calls}`; `{refused}` or null |
+| `chat_tx_handoff_want(p_keys)` | at most 10 `{call_id, transcript_id, masker}` from an analysis batch: which the store wants (`handoff` on, the call has that transcript, its lead is not removed or suppressed, not stored already with that masker, no live miss, and the call started within `recent_days` or its lead already has stored calls). No text crosses. `{want: [call_id]}` |
+| `chat_tx_handoff_put(p_calls)` | stores wanted calls of an analysis batch, the lead taken from each call; the checks and caps of `chat_tx_put` and the want rule again. `{stored, refused, over_cap, db_full}`; extra reasons `off`, `already_stored`, `not_wanted` |
+| `prune_chat_tx(p_masker)` | nightly retention (the worker runs it whether `HUB_CHAT`, `HUB_CHAT_TX` and the flag are on or off, so stored text never outlives its retention after a switch-off): calls of leads nobody asked about whose newest stored call is older than `unasked_days`, of leads last asked about more than `keep_days` ago, rows whose call moved, changed transcript or is gone, whose lead is removed or suppressed, or of another masker version; miss rows 30 days after they lapse or whose transcript changed; lead rows with nothing left; then evicts down to 90% of the cap when over it. Returns the counts `{chat_tx_unasked, chat_tx_expired, chat_tx_stale, chat_tx_miss, chat_tx_lead, chat_tx_evicted}` |
+| `chat_tx_stats()` | counts only, no id: `{leads, calls, bytes, cap_mb, cap_bytes, share, db_bytes, db_stop_mb, db_full, use, handoff, fill, misses, fills_live, today: {fills, fill_failed, bq_bytes, handoff, evicted, answers_used}}` |
+
+Eviction (at every write, under one advisory lock so two writers cannot both pass the cap): when
+the store's counted total would pass the cap, whole leads are evicted until it is at most 90% of
+the cap: leads nobody asked about first (oldest newest call first), then asked leads by oldest
+last question; never the lead being written, a lead asked about in the last 10 minutes, or a lead
+with a live fill lease. A call that still does not fit is not stored and waits a day
+(`over_fill_cap`). Deleting rows does not shrink the database files; to give the space back at
+once, truncate the three tables (see the production runbook).
 
 ## Reference tables (schema `app`, select only)
 
