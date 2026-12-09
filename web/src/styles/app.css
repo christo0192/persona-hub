@@ -50,15 +50,15 @@
 .story{display:flex;flex-direction:column;gap:8px}
 .story-hd{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px}
 .story-hd h3{font-size:15px;line-height:20px;font-weight:500}
-.story-m{font-size:12px;line-height:16px;color:var(--mut)}
+.story-m{font-size:var(--fs-xs);line-height:16px;color:var(--mut)}
 .story-t{color:var(--tx);max-width:72ch}
 .story-c h4{font-size:13px;line-height:20px;font-weight:500;color:var(--tx2)}
 .story-c p{color:var(--tx);max-width:72ch}
 .story-stale{display:flex;align-items:center;gap:8px;font-size:13px;line-height:20px;color:var(--warn)}
-.story-l{font-size:12px;line-height:16px;color:var(--mut)}
+.story-l{font-size:var(--fs-xs);line-height:16px;color:var(--mut)}
 
 /* ---------- pages outside the shell: sign-in, no access ---------- */
-.solo{min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;align-items:center;padding:48px 16px;background:var(--bg)}
+.solo{min-height:calc(100vh / var(--ui-scale));min-height:calc(100dvh / var(--ui-scale));display:flex;flex-direction:column;align-items:center;padding:48px 16px;background:var(--bg)}
 .solo-brand{font-size:15px;line-height:20px;font-weight:600;color:var(--tx);margin-bottom:24px}
 .solo-main{width:100%;max-width:520px}
 .solo-main:focus{outline:none}

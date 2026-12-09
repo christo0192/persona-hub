@@ -1,5 +1,6 @@
 import { act, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { fakeScale, rect } from "../../../test/scale";
 import { lookOffset, Luna, type LunaState } from "./Luna";
 
 function setMedia(matching: string[]) {
@@ -118,6 +119,31 @@ describe("Luna", () => {
     reduce = false;
     act(() => listeners.forEach((l) => l()));
     expect(svg).not.toHaveAttribute("data-still");
+  });
+
+  it("looks the same way on the scaled desktop UI as on an unscaled one", () => {
+    setMedia([]);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+    // the launcher's Luna, 80 CSS px wide, centred at (1750, 1050) CSS px; the pointer 240 CSS px
+    // to her left and 60 above. Unscaled that gives these offsets:
+    const want = lookOffset(-240, -60);
+    for (const rectsZoomed of [true, false]) {
+      const undo = fakeScale(0.8, { width: 1440, height: 900 }, { rectsZoomed });
+      const { container, unmount } = render(<Luna state="idle" track />);
+      const svg = container.querySelector("svg") as SVGSVGElement;
+      const k = rectsZoomed ? 0.8 : 1;
+      vi.spyOn(svg, "getBoundingClientRect").mockReturnValue(rect(1710 * k, 1010 * k, 80 * k, 80 * k));
+      // the pointer always comes in viewport px
+      act(() => move((1750 - 240) * 0.8, (1050 - 60) * 0.8));
+      expect(svg.style.getPropertyValue("--lx")).toBe(`${want.x}px`);
+      expect(svg.style.getPropertyValue("--ly")).toBe(`${want.y}px`);
+      unmount();
+      undo();
+    }
+    expect(want.x).toBeLessThan(0);
   });
 
   it("moves the eyes less near the centre and never past the limits", () => {
