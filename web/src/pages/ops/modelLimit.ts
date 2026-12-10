@@ -18,6 +18,8 @@ export const NOT_WATERMARKS: readonly { lane: string; source: string }[] = [
   { lane: "facts", source: "schedule" },
   { lane: "facts", source: "bq_day" },
   { lane: "facts", source: "db_size" },
+  // the pod mapping's health (shown on the Teams card and in Admin, Teams and pods)
+  { lane: "facts", source: "pod_mapping" },
 ];
 
 export function isWatermark(r: { lane: string; source: string }): boolean {

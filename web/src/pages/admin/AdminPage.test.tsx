@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeAll, describe, expect, it } from "vitest";
-import type { Me, OpsStatus, ProgramFact } from "../../api/types";
+import type { AdminTeams, Me, OpsStatus, ProgramFact } from "../../api/types";
 import { ME, fakeApi, renderApp } from "../../test/fakes";
 
 beforeAll(() => {
@@ -54,7 +54,7 @@ describe("Admin by role", () => {
   it("shows admins every section", async () => {
     renderApp("/admin", { api: fakeApi({ ...as("admin"), ...adminFakes }) });
     const tabs = await screen.findByRole("tablist", { name: "Admin sections" });
-    expect(within(tabs).getAllByRole("tab")).toHaveLength(7);
+    expect(within(tabs).getAllByRole("tab")).toHaveLength(8);
   });
 
   it("refuses PAs and managers with a clear page", async () => {
@@ -170,5 +170,43 @@ describe("Ops", () => {
     const rows = within(screen.getByTestId("ops-sync")).getAllByRole("row");
     expect(rows).toHaveLength(2); // the header and facts, calls
     expect(screen.getByTestId("ops-sync")).not.toHaveTextContent(/model_limit|bq_day|schedule/);
+  });
+});
+
+const OPS_TEAMS: AdminTeams = {
+  team_source: "pod",
+  mapping: { configured: true, status: "held", reason: "shrank", read_at: "2026-12-09T08:32:00Z", last_good_at: "2026-12-08T14:31:00Z", spellings: 3, with_pod: 3, empty: 0, conflicts: 0, labels: 2 },
+  people: { active: 60, placed_by_pa_name: 50, placed_by_alias: 0, no_row: 10, empty_pod: 0, conflict: 0, ambiguous: 0, not_loaded: 0, pod_differs_from_hr: 0 },
+  pods: [],
+  unmapped_people: [],
+  unmatched_spellings: [],
+  warnings: { pods_undecided: 2, leaders_inactive: 0, leaders_not_manager: 1, people_unplaced: 10, spellings_ambiguous: 0, out_of_step: 4, mapping_held: true },
+  apply: { pending: false, since: null, remaining: 4 },
+  preview: { to: "hr", leads_checked: 0, leads_changing: 0, leads_gain_manager: 0, leads_lose_manager: 0, leads_move: 0, leads_pod_changing: null, people_changing: 0, managers: [] },
+};
+
+describe("Ops teams card", () => {
+  it("shows the source, the mapping and only the warnings above 0, with the link", async () => {
+    renderApp("/ops", { api: fakeApi({ ...as("admin"), admin_ops_status: () => OPS, admin_teams: () => OPS_TEAMS }) });
+    const card = await screen.findByTestId("ops-teams");
+    await waitFor(() => expect(card).toHaveTextContent("Teams come from the pod mapping."));
+    expect(card).toHaveTextContent("looked wrong (it shrank), so the mapping of 8 Dec, 20:01 is still used.");
+    const items = within(screen.getByTestId("ops-teams-warnings")).getAllByRole("listitem").map((li) => li.textContent);
+    expect(items).toEqual([
+      "2 pods in use have no leader decided: their leads are seen only by their owners, leadership and admin.",
+      "1 pod leader is not a manager in HR.",
+      "10 active people are not placed by the mapping (their HR pod is used).",
+      "4 leads are out of step with their team. This should be 0: report it.",
+    ]);
+    expect(within(card).getByRole("link", { name: "Open Teams and pods" })).toHaveAttribute("href", "/admin?tab=teams");
+  });
+
+  it("an apply under way is progress, not a fault", async () => {
+    const t = { ...OPS_TEAMS, team_source: "hr" as const, apply: { pending: true, since: null, remaining: 4 } };
+    renderApp("/ops", { api: fakeApi({ ...as("admin"), admin_ops_status: () => OPS, admin_teams: () => t }) });
+    const list = await screen.findByTestId("ops-teams-warnings");
+    expect(list).toHaveTextContent("2 pods in use are not decided yet.");
+    expect(list).toHaveTextContent("Teams are being applied: 4 leads left.");
+    expect(list).not.toHaveTextContent("out of step");
   });
 });

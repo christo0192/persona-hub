@@ -1,12 +1,13 @@
 /**
  * Which Admin sections a role sees, exactly as docs/api.md allows each function:
  * leadership and admin manage leadership access, program facts, playbook snippets and read the
- * access log; only admins see people and access, owners without a match and working days.
+ * access log; only admins see people and access, teams and pods, owners without a match and working
+ * days.
  * The database checks the role again on every call.
  */
 import type { AppRole } from "../../api/types";
 
-export type AdminSectionId = "leadership" | "people" | "owners" | "days" | "facts" | "snippets" | "log";
+export type AdminSectionId = "leadership" | "people" | "teams" | "owners" | "days" | "facts" | "snippets" | "log";
 
 export interface AdminSection {
   id: AdminSectionId;
@@ -17,6 +18,7 @@ export interface AdminSection {
 export const ADMIN_SECTIONS: AdminSection[] = [
   { id: "leadership", label: "Leadership access", adminOnly: false },
   { id: "people", label: "People and access", adminOnly: true },
+  { id: "teams", label: "Teams and pods", adminOnly: true },
   { id: "owners", label: "Owners without a match", adminOnly: true },
   { id: "days", label: "Working days", adminOnly: true },
   { id: "facts", label: "Program facts", adminOnly: false },

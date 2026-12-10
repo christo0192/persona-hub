@@ -801,3 +801,18 @@ describe("why the lead has not enrolled", () => {
     expect(within(screen.getByTestId("lead-items")).queryByText(/Synthetic advisor quote/)).not.toBeInTheDocument();
   });
 });
+
+describe("the manager line when a lead has no manager", () => {
+  const noManager = (data: OpenLead, owner: number | null = 13): OpenLead => ({ ...data, lead: { ...data.lead, manager_name: null, owner_person_id: owner } });
+  it("says who sees an owned lead, in either team mode", async () => {
+    const data = noManager(lead(null));
+    renderApp("/leads/SYN-000009", { api: fakeApi({ open_lead: () => data, persona_page: () => PAGE, me: () => ({ ...ME, team_source: "pod", leads_pods: [] }) }) });
+    const row = await screen.findByTestId("lf-manager");
+    expect(row).toHaveTextContent("NoneSeen by the owner, leadership and admin");
+    expect(row).not.toHaveTextContent("has no leader");
+  });
+  it("an unmatched owner: leadership and admin only", async () => {
+    open(noManager(lead(null), null));
+    expect(await screen.findByTestId("lf-manager")).toHaveTextContent("Seen by leadership and admin");
+  });
+});

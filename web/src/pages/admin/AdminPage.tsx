@@ -11,12 +11,14 @@ import { useCurrentUser } from "../../shell/MeContext";
 import { AccessLogSection } from "./AccessLog";
 import { LeadershipSection, OwnersSection, PeopleSection, WorkDaysSection } from "./AccessSections";
 import { FactsSection, SnippetsSection } from "./ContentSections";
+import { TeamsSection } from "./TeamsSection";
 import { adminSections, pickSection, type AdminSectionId } from "./sections";
 import "./admin.css";
 
 const BODY: Record<AdminSectionId, () => JSX.Element> = {
   leadership: LeadershipSection,
   people: PeopleSection,
+  teams: TeamsSection,
   owners: OwnersSection,
   days: WorkDaysSection,
   facts: FactsSection,
@@ -40,7 +42,7 @@ export function AdminPage() {
     <div data-testid="admin-page">
       <PageHeader
         title="Admin"
-        sub={me.role === "admin" ? "Who can use Persona Hub, the work calendar, program facts, playbook snippets and the access log" : "Leadership access, program facts, playbook snippets and the access log"}
+        sub={me.role === "admin" ? "Who can use Persona Hub, teams and pods, the work calendar, program facts, playbook snippets and the access log" : "Leadership access, program facts, playbook snippets and the access log"}
       />
       {selected ? (
         <>
