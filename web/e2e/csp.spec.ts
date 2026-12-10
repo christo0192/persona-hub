@@ -64,6 +64,25 @@ for (const role of ["pa", "manager", "admin"] as const) {
   });
 }
 
+test("Export to Excel works under the policy: no eval, no worker, the file downloads", async ({ page }) => {
+  const problems = watchConsole(page);
+  await signIn(page, USERS.pa, "/leads");
+  await expect(page.locator("table a[href^='/leads/']").first()).toBeVisible();
+  const [file] = await Promise.all([
+    page.waitForEvent("download", { timeout: 60_000 }),
+    page.getByTestId("export-leads").getByRole("button", { name: "Export to Excel" }).click(),
+  ]);
+  expect(file.suggestedFilename()).toMatch(/\.xlsx$/);
+  await page.locator("table a[href^='/leads/']").first().click();
+  await expect(page.getByTestId("lead-page")).toBeVisible();
+  const [lead] = await Promise.all([
+    page.waitForEvent("download", { timeout: 60_000 }),
+    page.getByTestId("export-lead").getByRole("button", { name: "Export to Excel" }).click(),
+  ]);
+  expect(lead.suggestedFilename()).toMatch(/\.xlsx$/);
+  expect(problems).toEqual([]);
+});
+
 test("a blocked inline script would be reported (the check can fail)", async ({ page }) => {
   const problems = watchConsole(page);
   // the marker in the address tells csp-teardown.ts to ignore this page's (expected) report

@@ -27,6 +27,7 @@ import { cssRect } from "../../lib/uiScale";
 import { useCurrentUser } from "../../shell/MeContext";
 import { useActivityPages } from "./Activity";
 import { CaseBar } from "./CaseBar";
+import { ExportLeadButton } from "./ExportLeadButton";
 import { LeadChat } from "./chat/LeadChat";
 import { canMarkPromises, type DialFilter } from "./logic";
 import { CallsTab } from "./tabs/CallsTab";
@@ -171,8 +172,12 @@ function LeadRecord({ data }: { data: OpenLead }) {
 
   return (
     <div className="lead-page" data-testid="lead-page">
-      {/* the actions slot is kept empty on purpose, so actions can be added without moving anything */}
-      <PageHeader title={`Lead ${lead.lead_id}`} sub={sub || undefined} crumbs={[{ label: "Leads", to: "/leads" }, { label: `Lead ${lead.lead_id}` }]} actions={<></>} />
+      <PageHeader
+        title={`Lead ${lead.lead_id}`}
+        sub={sub || undefined}
+        crumbs={[{ label: "Leads", to: "/leads" }, { label: `Lead ${lead.lead_id}` }]}
+        actions={<ExportLeadButton leadId={lead.lead_id} />}
+      />
       <CaseBar data={data} onOpenPromises={() => goTo("prepare", "promises")}>
         <Tabs label="Lead" tabs={tabs} selected={tab} onSelect={onTab} idPrefix="lead-tab" className="lead-tabs" />
       </CaseBar>

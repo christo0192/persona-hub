@@ -618,6 +618,56 @@ export interface MarkPromiseResult {
 }
 
 // ---------------------------------------------------------------------------
+// Export to Excel (20261219002600)
+// ---------------------------------------------------------------------------
+
+/** api.export_leads_start: a run within the cap, or a refusal above it (no run, nothing logged). */
+export type ExportLeadsStart =
+  | { ok: true; export_id: string; total: number; cap: number; today: IsoDate; generated_at: IsoTime; page_size: number }
+  | { ok: false; reason: "too_many_rows"; total: number; cap: number; today: IsoDate };
+
+/** One lead of a leads export; every field but sort_key means what it means in a list_leads row. */
+export interface ExportLeadRow {
+  lead_id: string;
+  entry_date: IsoDate | null;
+  role_domain: string | null;
+  experience_band: string | null;
+  city: string | null;
+  persona_code: PersonaCode | null;
+  persona_suggested: PersonaCode | null;
+  lead_status: string | null;
+  status_bucket: StatusBucket;
+  enrolled: boolean;
+  prior_customer: boolean;
+  todo_state: TodoState;
+  promise_due: IsoDate | null;
+  followup_on: IsoDate | null;
+  last_call_at: IsoTime | null;
+  calls: number;
+  connected_calls: number;
+  owner_name: string | null;
+  pod: string | null;
+  /** list_leads' ordering key for the run's sort: order by (sort_key, lead_id), both ascending. */
+  sort_key: number;
+}
+
+/** api.export_leads_page: rows in lead-id order; next_after null when the run is done. */
+export interface ExportLeadsPage {
+  rows: ExportLeadRow[];
+  next_after: string | null;
+  sent: number;
+  planned: number;
+  repeated: boolean;
+}
+
+/** api.export_lead_start */
+export interface ExportLeadStart {
+  export_id: string;
+  today: IsoDate;
+  generated_at: IsoTime;
+}
+
+// ---------------------------------------------------------------------------
 // Personas
 // ---------------------------------------------------------------------------
 
