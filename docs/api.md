@@ -251,7 +251,11 @@ due_today | open | null), followup_on, todo_state, todo_reason`. No quotes.
 
 Logged (`search`). `p_q` 2 to 100 characters. Matches a lead id (prefix first, then anywhere)
 or words in the analysed quotes and summaries of the lead card. **The lead story is never
-searched** (see the card below). Pages of 50: `{rows, next_cursor}`; each row `lead_id,
+searched** (see the card below). The words follow web-search syntax (`"a phrase"`, `or`, `-word`
+to exclude a word), but a query with no word to look for is not a text search: when it has only
+exclusions (`-word`, `-"a phrase"`, `-a -b`, and also forms like `a or -b`), only lead-id matches
+are returned (migration `20261214002200`; before, it returned every lead in scope whose text
+lacked the word). `a -b` searches as usual. Pages of 50: `{rows, next_cursor}`; each row `lead_id,
 persona_code, lead_status, status_bucket, owner_name, matched (lead_id | text), snippet`. In
 `snippet` the matched words are wrapped in `[[` and `]]`; render it as text and turn only those
 markers into highlighting.
