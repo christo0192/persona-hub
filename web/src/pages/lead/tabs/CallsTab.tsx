@@ -13,7 +13,7 @@ import { callsNote, CALL_LIST_LIMIT, type DialFilter, dialsNote, dialsComplete, 
 import { Section } from "../parts/Section";
 import { ItemTags, StateWord } from "../parts/StateWord";
 import { Topic } from "../parts/Topic";
-import { callGroups, ON_CALL_WORD, type AttemptGroup, type CallRow, type ObjectionRow, type OnCallLine } from "../tabsLogic";
+import { callGroups, ON_CALL_WORD, unlistedNote, type AttemptGroup, type CallRow, type ObjectionRow, type OnCallLine } from "../tabsLogic";
 
 export function CallsTab({
   data,
@@ -55,7 +55,7 @@ export function CallsTab({
     <div className="lp" data-testid="tab-calls">
       <Section
         title={v.complete ? "Calls dialled" : "Calls that connected"}
-        count={v.listed}
+        count={v.listed + v.unlisted.length}
         right={filterButtons}
         sub={
           v.groups.length
@@ -83,7 +83,7 @@ export function CallsTab({
           </div>
         ) : null}
         {v.orphan.length ? <Orphans lines={v.orphan} /> : null}
-        {v.more || v.latestNote || v.notMarkedShown || note || (!v.complete && data.calls.length >= CALL_LIST_LIMIT) ? (
+        {v.more || v.latestNote || v.notMarkedShown || note || v.unlisted.length || (!v.complete && data.calls.length >= CALL_LIST_LIMIT) ? (
           <div className="lx-foot lx-notes">
             {v.more ? (
               <button type="button" className="btn btn-sm" aria-expanded={expanded} aria-controls="lead-dials" onClick={() => onExpanded(!expanded)} data-testid="dials-more">
@@ -96,6 +96,11 @@ export function CallsTab({
               {v.notMarkedShown ? (
                 <p className="cs" data-testid="nmc-note">
                   {NOT_MARKED_CONNECTED_NOTE}
+                </p>
+              ) : null}
+              {unlistedNote(v.unlisted.length) ? (
+                <p className="cs" data-testid="unlisted-note">
+                  {unlistedNote(v.unlisted.length)}
                 </p>
               ) : null}
               {note ? (

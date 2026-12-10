@@ -65,7 +65,8 @@ export function Tabs({
     const t = tabs[next];
     if (!t) return;
     onSelect(t.id, "key");
-    requestAnimationFrame(() => bar.current?.querySelector<HTMLElement>(`#${idPrefix}-${t.id}`)?.focus());
+    // at once, so a key pressed straight after lands on the tab just chosen
+    bar.current?.querySelector<HTMLElement>(`#${idPrefix}-${t.id}`)?.focus();
   };
 
   return (

@@ -16,6 +16,8 @@ import {
   storyParagraphs,
   tabCounts,
   tabSearch,
+  unlistedCalls,
+  unlistedNote,
   type BriefTile,
 } from "./tabsLogic";
 
@@ -128,6 +130,15 @@ describe("pairObjections", () => {
     expect(rows).toHaveLength(3);
     expect(new Set(rows.map((r) => r.key)).size).toBe(3);
     expect(rows.filter((r) => r.itemId === "d" && r.paired)).toHaveLength(1);
+  });
+
+  it("labels words by the item's source only when they are the item's; the exchange's quote is the lead's", () => {
+    const own = pairObjections([objItem("a1", { source: "advisor_turn" })], [exch("a1")], callNo);
+    expect(own[0]).toMatchObject({ quote: "quote a1", source: "advisor_turn" });
+    const borrowed = pairObjections([objItem("a2", { quote: null, source: "advisor_turn" })], [exch("a2")], callNo);
+    expect(borrowed[0]).toMatchObject({ quote: "exchange quote a2", source: "stated" });
+    const none = pairObjections([objItem("a3", { quote: null, what: "Worried about the fee", source: "confirmed_summary" })], [], callNo);
+    expect(none[0]).toMatchObject({ quote: null, what: "Worried about the fee", source: "confirmed_summary" });
   });
 
   it("keeps an exchange whose id names a question, not an objection, as its own row", () => {
@@ -388,6 +399,17 @@ describe("tabCounts", () => {
       facts: { text: "14+", words: "entries" },
     });
   });
+  it("counts a stored call the dial list leaves out, as the Calls tab lists it", () => {
+    const w = worstLead();
+    expect(w.dials!.listed).toBe(14);
+    expect(unlistedCalls(w).map((c) => c.call_no)).toEqual([123]);
+    expect(tabCounts(w, [], { loaded: 0, more: false }).calls).toEqual({ text: "15", words: "dialled" });
+    expect(unlistedNote(1)).toBe("Also listed: 1 stored call the dial list leaves out.");
+    expect(unlistedNote(0)).toBeNull();
+    expect(unlistedCalls(busyLead())).toEqual([]);
+    expect(unlistedCalls({ ...w, dials: undefined })).toEqual([]);
+  });
+
   it("shows zero and hides Prepare's count when nothing is open", () => {
     const data = emptyLead();
     expect(tabCounts(data, [], { loaded: 0, more: false })).toEqual({

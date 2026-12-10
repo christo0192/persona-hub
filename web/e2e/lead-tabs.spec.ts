@@ -280,6 +280,27 @@ test("keyboard: the arrows, Home and End move and select, the address follows, T
   await expect(page).toHaveURL(/\/leads$/);
 });
 
+test("keys pressed back to back are never lost while the address catches up", async ({ page }) => {
+  await signIn(page, USERS.pa, `/leads/${leadId}?tab=facts`);
+  await expect(page.getByTestId("tab-facts")).toBeVisible();
+  // tab order: Prepare, Objections and questions, Calls, Coaching, Facts and activity (the arrows wrap)
+  await tab(page, "Facts and activity").focus();
+  // Facts -> Prepare -> Facts -> Coaching, with no waiting between the keys
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  await expect(tab(page, "Coaching")).toHaveAttribute("aria-selected", "true");
+  await expect(tab(page, "Coaching")).toBeFocused();
+  await expect(page).toHaveURL(/[?&]tab=coaching(&|$)/);
+  await expect(page.getByTestId("tab-coaching")).toBeVisible();
+  // and a pair that ends where it started: Coaching -> Facts -> Coaching
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowLeft");
+  await expect(tab(page, "Coaching")).toHaveAttribute("aria-selected", "true");
+  await expect(tab(page, "Coaching")).toBeFocused();
+  await expect(page).toHaveURL(/[?&]tab=coaching(&|$)/);
+});
+
 test("the address keeps the tab: reload, Back, Forward, and the earlier tab names", async ({ page }) => {
   await signIn(page, USERS.pa, `/leads/${leadId}?tab=coaching`);
   await expect(page.getByTestId("tab-coaching")).toBeVisible();

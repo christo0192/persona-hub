@@ -221,7 +221,8 @@ export function pairObjections(
       result: x?.outcome ?? fromItem,
       main: i.is_primary,
       provisional: i.provisional,
-      source: i.source,
+      // the source says who spoke the item's own words; the exchange's quote is always the lead's
+      source: i.quote ? i.source : x?.lead_quote ? "stated" : i.source,
       evidence: evidence.has(i.item_id),
     });
   });
@@ -730,6 +731,18 @@ export function callGroups(
   };
 }
 
+/** Stored calls the dial rows leave out (the server caps the dial rows); none without every dial. */
+export function unlistedCalls(data: Pick<OpenLead, "calls" | "dials">): LeadCall[] {
+  if (!dialsComplete(data.dials)) return [];
+  const listed = new Set(data.dials.rows.flatMap((r) => (r.call_id ? [r.call_id] : [])));
+  return data.calls.filter((c) => !listed.has(c.call_id));
+}
+
+/** The footnote's extra sentence for those calls, or null. */
+export function unlistedNote(n: number): string | null {
+  return n > 0 ? `Also listed: ${fmt(n)} stored ${pl(n, "call")} the dial list leaves out.` : null;
+}
+
 // ---------------------------------------------------------------------------
 // The count after each tab's name
 // ---------------------------------------------------------------------------
@@ -755,7 +768,7 @@ export function tabCounts(
     prepare: open > 0 ? { text: `${fmt(open)} open`, words: pl(open, "promise") } : null,
     objections: { text: fmt(objections.length + questions), words: "items" },
     // the rows the tab lists: every dial when the dials are complete, else the stored calls
-    calls: dialsComplete(data.dials) ? { text: fmt(data.dials.listed), words: "dialled" } : { text: fmt(calls), words: "connected" },
+    calls: dialsComplete(data.dials) ? { text: fmt(data.dials.listed + unlistedCalls(data).length), words: "dialled" } : { text: fmt(calls), words: "connected" },
     coaching: { text: fmt(factors + gaps), words: "items" },
     facts: { text: `${fmt(activity.loaded)}${activity.more ? "+" : ""}`, words: "entries" },
   };

@@ -3,13 +3,18 @@
  * 14 objections, a long story) and the quiet states: nothing missing, every empty text, the pinned
  * bar and its promises, the address and history of the tabs, and no extra request on a switch.
  */
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useState } from "react";
+import { Route, Router, Routes, type Navigator, type To } from "react-router-dom";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import type { ApiClient } from "../../api/client";
+import { setApiClient, type ApiClient } from "../../api/client";
 import { AppError } from "../../api/errors";
 import type { OpenLead } from "../../api/types";
 import { writeGate } from "../../state/writeGate";
+import { MeContext } from "../../shell/MeContext";
 import { ME, fakeApi, renderApp } from "../../test/fakes";
+import { LeadPage } from "./LeadPage";
 import { BUSY_PLAYBOOK, busyLead, emptyLead, LABEL_ROWS, worstLead } from "../../test/leadFixtures";
 
 beforeAll(() => {
@@ -412,6 +417,10 @@ describe("a call the dial rows leave out", () => {
     expect(within(call).getAllByTestId("on-call")).toHaveLength(8);
     expect(call).toHaveTextContent("min 121.25");
     expect(screen.queryByTestId("calls-orphan")).not.toBeInTheDocument();
+    // the section count, the tab badge and the footnote agree with what is listed
+    expect(screen.getByTestId("unlisted-note")).toHaveTextContent("Also listed: 1 stored call the dial list leaves out.");
+    expect(tab(/^Calls/)).toHaveAccessibleName("Calls 15 dialled");
+    expect(within(screen.getByTestId("lead-calls")).getAllByTestId("dial-row").length + within(left).getAllByTestId("unlisted-call").length).toBe(15);
   });
 });
 
@@ -425,17 +434,56 @@ describe("moving between tabs", () => {
     expect(router.state.location.search).toBe("?tab=facts");
   });
 
-  it("keys pressed before the address catches up are not lost", async () => {
-    const { router } = openLead(busyLead(), "?tab=facts");
+  it("keys pressed while the address is still catching up are not lost", async () => {
+    // a router whose address only moves when the test says so: every navigation stays pending
+    setApiClient(Object.assign(fakeApi({ open_lead: () => busyLead(), persona_page: () => BUSY_PLAYBOOK }), { select: (async () => LABEL_ROWS) as ApiClient["select"] }));
+    const moves: string[] = [];
+    const searchOf = (to: To) => {
+      const s = typeof to === "string" ? (to.split("?")[1] ?? "") : (to.search ?? "").replace(/^[?]/, "");
+      return s ? `?${s}` : "";
+    };
+    const navigator: Navigator = {
+      createHref: (to) => (typeof to === "string" ? to : `${to.pathname ?? ""}${to.search ?? ""}`),
+      push: (to) => void moves.push(searchOf(to)),
+      replace: (to) => void moves.push(searchOf(to)),
+      go: () => undefined,
+    };
+    let land: (search: string) => void = () => undefined;
+    function Held() {
+      const [search, setSearch] = useState("?tab=facts");
+      land = setSearch;
+      return (
+        <Router location={{ pathname: "/leads/SYN-000301", search, hash: "", state: null, key: search }} navigator={navigator}>
+          <Routes>
+            <Route path="/leads/:leadId" element={<LeadPage />} />
+          </Routes>
+        </Router>
+      );
+    }
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MeContext.Provider value={ME}>
+          <Held />
+        </MeContext.Provider>
+      </QueryClientProvider>,
+    );
     await screen.findByTestId("tab-facts");
-    // three keys in one go: Facts -> Prepare (wraps) -> Facts (wraps back) -> Coaching
-    act(() => {
-      fireEvent.keyDown(tab(/^Facts/), { key: "ArrowRight" });
-      fireEvent.keyDown(tab(/^Prepare/), { key: "ArrowLeft" });
-      fireEvent.keyDown(tab(/^Facts/), { key: "ArrowLeft" });
-    });
-    await screen.findByTestId("tab-coaching");
-    await waitFor(() => expect(router.state.location.search).toBe("?tab=coaching"));
+    tab(/^Facts/).focus();
+    // Facts -> Prepare (wraps); the address has not moved when the next key comes
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(tab(/^Prepare/)).toHaveFocus();
+    // Prepare -> Facts (wraps back): must not be dropped as "already on Facts"
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowLeft" });
+    expect(moves).toEqual(["", "?tab=facts"]);
+    expect(tab(/^Facts/)).toHaveAttribute("aria-selected", "true");
+    expect(tab(/^Facts/)).toHaveFocus();
+    // Facts -> Coaching, then the address finally lands
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowLeft" });
+    expect(moves.at(-1)).toBe("?tab=coaching");
+    act(() => land("?tab=coaching"));
+    expect(await screen.findByTestId("tab-coaching")).toBeInTheDocument();
+    expect(tab(/^Coaching/)).toHaveAttribute("aria-selected", "true");
+    expect(tab(/^Coaching/)).toHaveFocus();
   });
 
   it("Evidence in Coaching opens Coaching with focus on the full assessment", async () => {
