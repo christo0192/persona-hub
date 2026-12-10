@@ -8,8 +8,14 @@
  * The tick (api.call_list_mark) removes the row from every cached copy of the caller's list at
  * once, counts it in "Called today", and puts everything back if the call fails. Afterwards the
  * lists and the team table are read again, so the next lead past the cap moves up.
+ *
+ * Nothing polls on a timer: every read writes an access-log row on the server. The lists are read
+ * when Home opens (reusing what is on screen for half a minute), after a tick, when a brief opens
+ * or closes and the list is older than that, when "Refresh" is pressed, and when the person comes
+ * back to the tab after five minutes or more.
  */
-import { useMutation, useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query";
+import { useCallback } from "react";
+import { useMutation, useQuery, useQueryClient, type Query, type QueryKey } from "@tanstack/react-query";
 import type { AppError } from "./errors";
 import { api } from "./functions";
 import type { CallList, CallListMarkResult, CallListTeam, LeadBrief } from "./types";
@@ -24,8 +30,15 @@ export const callListKeys = {
   brief: (leadId: string) => ["lead_brief", leadId] as const,
 };
 
-/** The list re-reads itself every five minutes while open, so new work and calls show up. */
-const LIST_REFRESH_MS = 5 * 60_000;
+/** Opening Home again within this reuses the list on screen. */
+export const LIST_FRESH_MS = 30_000;
+/** Coming back to the tab re-reads only a list older than this. */
+export const FOCUS_AFTER_MS = 5 * 60_000;
+
+/** Re-read on window focus only when the data is older than FOCUS_AFTER_MS. */
+export function focusRefetch(query: Pick<Query, "state">, now = Date.now()): boolean {
+  return query.state.dataUpdatedAt > 0 && now - query.state.dataUpdatedAt > FOCUS_AFTER_MS;
+}
 
 /** One person's list: null is the caller's own. `all` asks for the rows past the cap. */
 export function useCallList(pa: number | null, all = false, enabled = true) {
@@ -33,9 +46,8 @@ export function useCallList(pa: number | null, all = false, enabled = true) {
     queryKey: callListKeys.list(pa, all),
     queryFn: ({ signal }) => api.call_list({ p_pa: pa, p_all: all }, { signal }),
     enabled,
-    staleTime: 30_000,
-    refetchInterval: LIST_REFRESH_MS,
-    refetchIntervalInBackground: false,
+    staleTime: LIST_FRESH_MS,
+    refetchOnWindowFocus: focusRefetch,
   });
 }
 
@@ -45,10 +57,26 @@ export function useCallListTeam(pod: string | null, enabled = true) {
     queryKey: callListKeys.team(pod),
     queryFn: ({ signal }) => api.call_list_team({ p_pod: pod }, { signal }),
     enabled,
-    staleTime: 30_000,
-    refetchInterval: LIST_REFRESH_MS,
-    refetchIntervalInBackground: false,
+    staleTime: LIST_FRESH_MS,
+    refetchOnWindowFocus: focusRefetch,
   });
+}
+
+/**
+ * Re-read the lists and the team table on screen: all of them ("Refresh"), or only those older
+ * than LIST_FRESH_MS (a brief opening or closing).
+ */
+export function useRefreshCallLists() {
+  const qc = useQueryClient();
+  return useCallback(
+    (onlyStale: boolean) => {
+      // a read already under way is reused, never cancelled and sent again
+      const opts = { cancelRefetch: false };
+      void qc.refetchQueries({ queryKey: callListKeys.root, type: "active", stale: onlyStale ? true : undefined }, opts);
+      void qc.refetchQueries({ queryKey: callListKeys.teamRoot, type: "active", stale: onlyStale ? true : undefined }, opts);
+    },
+    [qc],
+  );
 }
 
 /** The five lines for one lead; nothing is read while no lead is open. */

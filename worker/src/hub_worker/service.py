@@ -847,7 +847,9 @@ class Service:
         # the call list's "Called" ticks (worker.prune_call_list: older than 7 days), last and on its
         # own, guarded like the chat steps and run whatever the chat switches say (absent: the
         # function is not installed)
-        ticks, out["call_list_prune"] = self._chat_step("call list prune", self.prune_call_list)
+        ticks, out["call_list_prune"] = self._chat_step(
+            "call list prune", self.prune_call_list, absent="worker.prune_call_list is not installed"
+        )
         out["call_list_done"] = int(ticks.get("call_list_done", 0) or 0)
         if out["chat_prune"] == "ok":
             log.info("chat prune: %d requests, %d user days, %d usage days deleted (kept %d days)",
@@ -862,14 +864,18 @@ class Service:
         return dict(got) if isinstance(got, dict) else {}
 
     def _chat_step(
-        self, name: str, call: Callable[[Any], dict[str, Any]]
+        self,
+        name: str,
+        call: Callable[[Any], dict[str, Any]],
+        absent: str = "the chat functions are not installed",
     ) -> tuple[dict[str, Any], str]:
-        """One guarded chat database call on its own connection: (its counts, ok/absent/failed)."""
+        """One guarded database call on its own connection: (its counts, ok/absent/failed). `absent`
+        says what is missing when the function does not exist."""
         try:
             with self.connect() as conn:
                 return call(conn), "ok"
         except (pg_errors.UndefinedFunction, pg_errors.InsufficientPrivilege):
-            log.info("%s: skipped, the chat functions are not installed", name)
+            log.info("%s: skipped, %s", name, absent)
             return {}, "absent"
         except Exception:
             log.error("%s: failed; the other steps are not affected", name, exc_info=True)

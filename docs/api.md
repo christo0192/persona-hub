@@ -1068,17 +1068,41 @@ in the housekeeping run's `rows.steps.access_check`; both already reach `admin_o
 
 Computed when read, from stored rows; no model runs. Rate limits: `call_list` and
 `call_list_team` count against `list`, `lead_brief` against `open` (shared with `open_lead`),
-`call_list_mark` against `mark`. Access log: `call_list` and `call_list_team` write one `list` row
-(`filters` `{fn: "call_list", pa, all}` or `{fn: "call_list_team", pod}`, `rows_returned` the rows
-sent); `lead_brief` writes `open_lead` for the lead with `filters` `{view: "brief"}`;
-`call_list_mark` writes `list` for the lead with `filters` `{fn: "call_list_mark", done}`.
+`call_list_mark` against `mark`; every call counts.
 
-**Two definitions of "calls to make today".** Home's tile and the list under it use
-`call_list` (`total`, and `called_today` for "called so far"), so they always agree.
-`home_counts.calls_today`, the Leads filter "Calls to make today" (`list_leads` with
-`{todo: "today"}`) and `todo_reason` keep the older rule (`private.lead_state`): it has no cap, no
-callback date the lead asked for, no discount ask, no CRM Lost or Archived exclusion, no tick, and
-counts leads quiet for any number of days. The two numbers can differ until those are aligned.
+Access log. The app re-reads the lists in the background every few minutes, so `call_list` and
+`call_list_team` write at most ONE `list` row per user, function and target per IST day:
+`filters` `{fn: "call_list", pa}` (the advisor whose list it is: the caller's own, or the one
+named) or `{fn: "call_list_team", pod}`, `rows_returned` the rows of the first read that day. A
+later read finds that row with the user's own rows since the start of today
+(`access_log_user_at_idx`) and writes nothing. `lead_brief` writes `open_lead` for the lead with
+`filters` `{view: "brief"}` on every read, and `call_list_mark` writes `list` for the lead with
+`filters` `{fn: "call_list_mark", done}` on every call: each is about one lead.
+
+Expected volume, 200 advisors and 10 managers, 30 briefs and 30 ticks per advisor per day: about
+200 own-list rows, at most about 200 manager rows (their table and each advisor's list they
+open) and a few leadership pod rows, so about 400 list rows a day (under 0.1 MB a day at about
+180 bytes a row with its index entries) instead of one row per background read (about 14,000 a
+day); plus about 6,000 brief rows and 6,000 tick rows a day (about 2 MB a day, about 200 MB over
+the default 90-day retention of `HUB_ACCESS_LOG_KEEP_DAYS`), which is the price of logging every
+lead read.
+
+**Which number backs which figure ("calls to make today").** Two rules exist on purpose for now:
+
+| Figure | Function and field | Rule |
+|---|---|---|
+| Home tile "Calls to make today" (advisor) and "called so far" | `call_list.total`, `call_list.called_today` | this list's rules (below) |
+| The list under the tile | `call_list.rows` | the same call: the tile and the list never disagree |
+| "Today's calls by advisor" and its "Team: N to call today" (managers, leadership per pod) | `call_list_team.rows[].to_call`, `totals.to_call` | this list's rules |
+| Leadership's "Today's work" line, and every other "calls today" count | `home_counts.calls_today` | the older to-do rule (`private.lead_state`) over every lead in scope |
+| Leads page filter "Calls to make today" | `list_leads` with `{todo: "today"}` (`todo_reason`) | the older to-do rule |
+
+The older rule has no cap, no callback date the lead asked for, no discount ask, no CRM Lost or
+Archived exclusion, no tick, and counts leads quiet for any number of days, so its figure is
+usually higher. `home_counts` is unchanged: its `calls_today` is a plain count, so the app may
+label it differently (for example "Calls due (Leads filter)") or link it to the Leads filter
+without any change here; a link from the call list's tile should go to the list, not to that
+filter.
 
 ### Who is on the list, and in what order
 
@@ -1091,16 +1115,19 @@ fits gives the group and the reason:
 | # | group | reason codes | rule | order inside the group |
 |---|---|---|---|---|
 | 1 | `promise` | `promise_mine_overdue`, `promise_mine_today`, `promise_theirs_due` | the open, unmarked promise due first (its date, else 2 working days after it was made) is due today or earlier | oldest due first; the advisor's own before the lead's on the same day |
-| 2 | `callback` | `callback_asked`, `followup_date`, `recontact_date` | the callback date the lead asked for on the latest analysed call is today or in the last 7 days and no call connected on or after that date; or the CRM follow-up date is today or past; or a `later` lead's re-contact date has arrived (the earliest of these is the reason) | earliest date first |
+| 2 | `callback` | `callback_asked`, `followup_date`, `recontact_date` | the callback date the lead asked for on the latest analysed call is today or in the last 7 days; or the CRM follow-up date, or a `later` lead's re-contact date, is today or in the last 14 days; each only while no call has connected on or after that date (the earliest date that still counts is the reason) | earliest date first |
 | 3 | `signal` | `ready_to_enrol`, `discount_asked` | CRM stage `rte`; or a discount asked for on the latest analysed call, in the last 7 days | most recent call first |
 | 4 | `new` | `new_lead` | never dialled (`n_attempts` 0) | newest entry date first, none last |
 | 5 | `cold` | `cold` | last connected call 3 to 14 days ago, stage not `later` | `int`, then `fu`, then `dcd`; fewest days first |
 
-Inside every group a lead dialled today without connecting goes to the bottom (its `facts.tried_at`
-is set); remaining ties break on the lead id. Anything else is not on the list (for example a lead
-quiet for more than 14 days, or dialled and never reached). The callback date and the discount
-ask come from `private.lead_signal`, which a trigger fills from each call analysis (only the
-newest analysed call of a lead counts; cards before prompt v6 give none).
+A CRM date older than 14 days, or one a connected call has answered, no longer counts; the lead
+falls through to the later rules (for example going cold) or leaves the list. Inside every group
+a lead dialled today without connecting goes to the bottom (its `facts.tried_at` is set); remaining
+ties break on the lead id. Anything else is not on the list (for example a lead quiet for more
+than 14 days, or dialled and never reached). The callback date and the discount ask come from
+`private.lead_signal`, which a trigger fills from each call analysis (only the newest analysed
+call of a lead counts; cards before prompt v6 give none; a call whose start time is corrected
+later is re-keyed only when it is analysed again).
 
 Facts per reason (a key with no value is left out): promise `{what (cut at a word to 120
 characters), due, made_by, days (days overdue, 0 today)}`; callback, follow-up and re-contact
@@ -1112,29 +1139,35 @@ entry date); `cold` `{days}` (since the last connected call); any row dialled to
 
 One advisor's list as the caller sees it. `p_pa` null is the caller's own (a manager's own leads;
 leadership without leads gets an empty list). An advisor may pass only their own id; a manager
-someone who owns a lead in their scope; leadership and admin any person. Anything else
+someone who owns a lead in their scope (the same people the filter options and the home
+breakdown list for them, in either team mode); leadership and admin any person. Anything else
 `not_found`. `p_all` returns up to 200 rows from rank 1 instead of the first 12.
 
 `{today, cap (12), total (every lead on the list), shown (rows sent), called_today (the advisor's
 leads in scope that connected today or that the advisor ticked today), next_refresh_at (the next
 time of the worker's recorded facts schedule, `sync_state` facts / schedule, after now: today or
-else tomorrow's first; null without one), rows: [{rank, lead_id, group, reason, facts,
-persona_code, persona_suggested, status_bucket, last_connected_at, owner_person_id}]}`.
+else tomorrow's first, a full timestamp; null without one), rows: [{rank, lead_id, group, reason,
+facts, persona_code, persona_suggested, status_bucket, last_connected_at, owner_person_id}]}`.
 
-A manager or leadership opening an advisor's list sees that advisor's ticks; their own ticks
-never change another person's list.
+A manager or leadership opening an advisor's list sees that advisor's ticks (read only: only the
+owner can tick).
 
 ### `call_list_team(p_pod text default null)`
 
 One row per advisor in scope: the owners of the leads in the caller's scope (an advisor: only
-themselves). Leadership and admin must name a pod (`p_pod`, the leads' pod) and get the owners of
-that pod's leads; for anyone else a pod is refused. Both refusals are `invalid_argument` (detail
-`pod`). Each row counts the advisor's list exactly as `call_list(p_pa)` returns it to this caller.
+themselves). A manager's rows count each advisor's list exactly as `call_list(p_pa)` returns it to
+them. Leadership and admin must name a pod (`p_pod`, the leads' pod): the owners of that pod's
+leads, each counted over their leads OF THAT POD only (an advisor with leads in two pods appears
+in both pods' tables with each pod's share; opening their list with `call_list(p_pa)` shows all
+of it). For anyone else a pod is refused. Both refusals are `invalid_argument` (detail `pod`).
 
 `{today, pod, totals: {to_call, overdue_promises, buying_signals, connected_today, called_today},
 rows: [{person_id, name, to_call, overdue_promises (rows in the promise group due before today),
 buying_signals (rows in the signal group), connected_today, called_today, top: {group, reason,
 facts, status_bucket} or null}]}`, rows by `to_call` descending, then name.
+
+A PA who leads a pod gets only their own row here and their own list from `call_list`; the app
+offers them nothing more.
 
 ### `lead_brief(p_lead_id text)`
 
@@ -1157,34 +1190,47 @@ analysed), last_call, promise, words, expect, worked}`:
   high or medium confidence (`not_enrolled`); else the theme the lead raised most
   (`most_raised`). `quote` is the lead's own words on that theme, 90 characters or less, or null.
   Null when the lead raised no objection.
-- `worked`: `{theme (the expect theme), playbook, summary, counts}`. `playbook`: the newest active,
-  approved playbook line for the lead's persona (a provisional lead's suggested persona) and that
-  theme, 140 characters. `summary`: while the flag `brief_peer_replies` is true (seeded true; read
-  on every call), at most one advisor reply summary, chosen as the lead chat chooses its peer
-  replies: the same group of enrolled leads like this one (`private.chat_basis`, at least 30), a
-  theme this lead raised and at least 10 of the group raised, outcome `advanced`, newest first;
-  and never one that contains a digit, a percent sign, or a currency sign or word (rupee, Rs,
-  INR, lakh, crore, dollar and the like); 140 characters. `counts` `{raised, enrolled}` only when
-  there is neither: of the enrolled leads of the same persona (at least 30), how many raised the
-  theme (at least 10); else null. From other leads the brief returns nothing but these: never an
-  id, a date, a quote or an advisor's turn.
+- `worked`: `{theme (the expect theme), playbook, counts}`, plus `summary` only while the flag
+  `brief_peer_replies` is JSON true. `playbook`: the newest active, approved playbook line for the
+  lead's persona (a provisional lead's suggested persona) and that theme, 140 characters.
+  `counts` `{raised, enrolled}` when there is no playbook line and no summary: of the enrolled
+  leads of the same persona (at least 30), how many raised the theme (at least 10); else null.
+  From other leads the brief returns nothing but these: never an id, a date, a quote or an
+  advisor's turn.
 
-Switch the reply summaries off at once, no deploy:
+**The reply summary is OFF and must stay off for now.** The flag is seeded `false`, and with it
+off `worked` has no `summary` key at all. When on, `summary` is at most one advisor reply summary
+from an enrolled lead like this one, chosen as the lead chat chooses its peer replies (the same
+group of enrolled leads, `private.brief_group` = `private.chat_basis` and
+`private.chat_peer_ids`, at least 30; a theme this lead raised and at least 10 of the group raised;
+outcome `advanced`; newest first; 140 characters), and never one that contains a digit, a percent
+sign, a currency sign or word, an amount word, a spelled-out number, an ordinal word, a month or
+weekday name (full or short), today, tomorrow, yesterday or tonight, an `@`, or a link
+(`private.brief_summary_ok`). **SQL does not find names of people or places**: the lead chat runs
+every summary through the worker's masker, which the database cannot. Switch the flag on only
+after summaries are vetted by that masker (a later change). Off again at once, no deploy:
 `update private.app_flag set value = 'false' where name = 'brief_peer_replies';`
 
-The group of enrolled leads is computed in one pass (`private.brief_group`, the same basis and
-leads as `private.chat_basis` and `private.chat_peer_ids`) over the enrolled leads only, through
-the partial index `lead_enrolled_idx` this migration adds.
+The group of enrolled leads is computed in one pass over the enrolled leads only, through the
+partial index `lead_enrolled_idx` this migration adds.
 
 ### `call_list_mark(p_lead_id text, p_done boolean)`
 
-Sets (`true`) or clears (`false`) the caller's "Called" tick on a lead in scope for today (IST);
-`not_found` out of scope; refused under maintenance. A ticked lead leaves the caller's list at
-once and comes back the next day if the rules still put it there. Returns `{ok, lead_id, done,
+Sets (`true`) or clears (`false`) the caller's "Called" tick for today (IST) on a lead the caller
+OWNS; any other lead, in scope or not, is `not_found` (a tick is the owner's: one by a manager or
+leadership would never be read). Refused under maintenance. A ticked lead leaves the owner's list
+at once and comes back the next day if the rules still put it there. Returns `{ok, lead_id, done,
 day, called_today}` (`called_today` of the caller's own list).
 
 ### For the worker
 
 `worker.prune_call_list()` (`hub_worker` only) deletes ticks of IST days more than 7 days before
-today: `{call_list_done}`. It is a new nightly step: the worker does not call it yet (add it to
-the nightly prune beside the chat's steps, guarded the same way: `ok`, `absent`, `failed`).
+today: `{call_list_done}`. The worker's nightly prune calls it last, after the chat's steps and
+whatever the chat switches say, recorded as `call_list_prune`: `ok` (with `call_list_done`, the
+rows deleted), `absent` (the function is not installed) or `failed` (logged; the other prunes are
+not affected).
+
+### Deploy and rollback
+
+Database first, then the web, then the worker; roll back the web first, then the down migration.
+See `docs/runbooks/production-migration.md`, "Today's call list".

@@ -29,7 +29,7 @@ ACTION = {
     # 20261216002300_call_list
     "call_list": "list", "call_list_team": "list", "lead_brief": "open", "call_list_mark": "mark",
 }
-LIMITS ={"list": 600, "search": 300, "home": 600, "open": 300, "calls": 600, "mark": 300, "fresh": 600,
+LIMITS = {"list": 600, "search": 300, "home": 600, "open": 300, "calls": 600, "mark": 300, "fresh": 600,
           "admin": 300, "me": 600, "options": 600, "persona": 600,
           # 20261213002000_lead_chat
           "chat": 10, "chat_poll": 1200, "chat_read": 300}

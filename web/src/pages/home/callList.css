@@ -3,7 +3,7 @@
    Breakpoints are layout px, as everywhere (the build moves them for --ui-scale). */
 
 /* ---------- the list: one line per lead, five plain groups ---------- */
-.cl .dt th,.cl .dt td{padding-left:8px;padding-right:8px}
+.cl .dt th,.cl .dt td{padding-left:6px;padding-right:6px}
 .cl .dt tr>:first-child{padding-left:var(--pad)}
 .cl .dt tr>:last-child{padding-right:var(--pad)}
 .cl .dt tbody td,.cl .dt tbody th{padding-top:10px;padding-bottom:10px;vertical-align:middle;white-space:nowrap}
@@ -12,8 +12,8 @@
 .cl .pcell{flex-wrap:nowrap}
 .cl .dt td>.pchip,.cl .dt td>.pcell{display:flex}
 .dt td.cl-act>.cl-done{display:flex;margin-left:auto}
-.dt .cl-rk{width:48px;color:var(--mut);text-align:right;padding-right:8px}
-.cl .dt tr>.cl-rk:first-child{padding-right:8px}
+.dt .cl-rk{width:40px;color:var(--mut);text-align:right;padding-right:8px}
+.cl .dt tr>.cl-rk:first-child{padding-right:4px}
 .dt tr.grp>th{padding:14px 16px 6px var(--pad);font-size:var(--fs-xs);line-height:16px;font-weight:500;color:var(--mut);border-bottom:1px solid var(--line);background:none;white-space:nowrap}
 .dt tbody tr.grp:first-child>th{padding-top:8px}
 .cl .dt tbody+tbody tr.grp>th{border-top:1px solid var(--line);padding-top:14px}
@@ -25,19 +25,25 @@
 /* the lead ID opens the brief: a button that reads as the ID link */
 .cl-open{display:inline;margin:0;padding:0;border:0;background:none;font:inherit;color:var(--link);font-weight:500;cursor:pointer;border-radius:var(--r-tag)}
 .cl-open:hover{text-decoration:underline;text-underline-offset:3px}
-.cl-open.mono{font-family:var(--mono)}
+.cl-open.mono{font-family:var(--mono);font-size:max(.93em,var(--fs-min))}
 /* the one quiet control on a row */
-.btn.cl-done{height:28px;padding:0 8px;font-size:13px;font-weight:500}
+.btn.cl-done{height:28px;padding:0 6px;font-size:13px;font-weight:500}
 .cl-foot p{color:var(--tx2);font-size:13px;line-height:20px}
 .cl-foot .acts{align-items:center}
 .cl-undo{display:inline;margin:0 0 0 4px;padding:0;border:0;background:none;font:inherit;font-weight:500;color:var(--link);cursor:pointer;border-radius:var(--r-tag)}
 .cl-undo:hover{text-decoration:underline;text-underline-offset:3px}
 .cl-how{max-width:72ch}
+.cl-stale{color:var(--mut)}
+/* the "Calls to make today" figure links here; the card itself shows where focus went */
+.cl-anchor{scroll-margin-top:72px;border-radius:var(--r-panel)}
+.cl-anchor:focus{outline:none}
+.cl-anchor:focus-visible{outline:var(--ring) solid var(--focus);outline-offset:2px}
 
 /* ---------- the brief: the side column while it is open ---------- */
 .grid-home.bf-open>.side{order:-1;grid-template-columns:minmax(0,1fr)}
+.grid-home.bf-wide>.side{grid-template-columns:minmax(0,1fr)}
 @media (min-width:1440px){
-  .grid-home.bf-open{grid-template-columns:minmax(0,1fr) 420px}
+  .grid-home.bf-open,.grid-home.bf-wide{grid-template-columns:minmax(0,1fr) 420px}
   .grid-home.bf-open>.side{order:0}
   .bf-panel{position:sticky;top:96px}
 }

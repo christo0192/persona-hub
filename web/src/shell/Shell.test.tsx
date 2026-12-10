@@ -113,8 +113,11 @@ describe("Home", () => {
         },
       }),
     });
+    // the older count, under its own name: never passed off as the list's figure
     await waitFor(() => expect(screen.getByTestId("stat-calls-today-value")).toHaveTextContent("14"));
-    expect(screen.getByTestId("stat-calls-today")).toHaveTextContent("6 going quiet");
+    expect(screen.getByTestId("stat-calls-today")).toHaveTextContent("Leads with something due");
+    expect(screen.getByTestId("stat-calls-today")).not.toHaveTextContent("Calls to make today");
+    expect(screen.getByTestId("calls-today")).toHaveTextContent("The call list is not available right now");
     expect(within(screen.getByTestId("calls-today")).getByRole("button", { name: "Try again" })).toBeInTheDocument();
   });
 

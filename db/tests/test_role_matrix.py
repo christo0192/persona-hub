@@ -76,7 +76,9 @@ def args_for(world: World, fn: str, key: str) -> dict:
         # leadership and admin name a pod; nobody else may
         "call_list_team": {"p_pod": "Pod North"} if key in ("leader", "admin") else {},
         "lead_brief": {"p_lead_id": lead},
-        "call_list_mark": {"p_lead_id": lead, "p_done": True},
+        # a tick only on a lead the caller owns (leadership and admin own none here: not_found)
+        "call_list_mark": {"p_lead_id": min((i for i, f in world.leads.items() if f["owner"] == key),
+                                            default=lead), "p_done": True},
         "admin_teams": {},
         "admin_decide_pod": {"p_pod": "Pod Matrix", "p_decision": "no_leader"},
         "admin_set_team_source": {"p_source": "hr", "p_expect_leads": 0},
@@ -100,7 +102,12 @@ def test_role_matrix(as_user, world, fn, key):
     user = world.users[key]
     api = as_user(key)
     kwargs = args_for(world, fn, key)
-    if user.role != "denied" and allowed(fn, user.role):
+    if fn == "call_list_mark" and user.role in ("leadership", "admin"):
+        # allowed to call, but a tick needs a lead the caller owns, and they own none
+        with pytest.raises(ApiError) as info:
+            api.call(fn, rollback=True, **kwargs)
+        assert info.value.message == "not_found", info.value
+    elif user.role != "denied" and allowed(fn, user.role):
         result = api.call(fn, rollback=True, **kwargs)
         assert result is not None
     else:

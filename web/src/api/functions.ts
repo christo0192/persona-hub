@@ -150,7 +150,7 @@ export const api = {
   admin_resume_queue: (o?: CallOptions) =>
     write<{ ok: true; was_paused_until: Json; released: number }>("admin_resume_queue", {}, o),
 
-  // ---- today's call list and the pre-call brief (design S24) ----
+  // ---- today's call list and the pre-call brief ----
   call_list: (a: CallListArgs = {}, o?: CallOptions) => call<CallList>("call_list", a, o),
   call_list_team: (a: { p_pod?: string | null } = {}, o?: CallOptions) => call<CallListTeam>("call_list_team", a, o),
   lead_brief: (a: { p_lead_id: string }, o?: CallOptions) => call<LeadBrief>("lead_brief", a, o),

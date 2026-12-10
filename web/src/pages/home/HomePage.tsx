@@ -23,9 +23,15 @@ import { fmt, longDay, monthName, pct, pl } from "../../lib/format";
 import { BUCKET_LABEL, BUCKET_ORDER } from "../../lib/labels";
 import { leadsHref } from "../../lib/leadsLink";
 import { useCurrentUser } from "../../shell/MeContext";
-import { CallListCard, CallWorkspace } from "./CallList";
+import { CALLS_ANCHOR, CallListCard, CallWorkspace } from "./CallList";
 import { Loaded, NumLink, ObjectionList, OwnersTable, PersonaMixList, PodsTable } from "./parts";
 import { TeamCallList } from "./TeamCallList";
+
+/**
+ * The older "to do" count (api.home_counts.calls_today, the Leads page's "today" filter). It is a
+ * different definition from the call list's total, so on Home it never carries the list's name.
+ */
+const OLDER_COUNT = "Leads with something due";
 
 export function HomePage() {
   const me = useCurrentUser();
@@ -49,9 +55,11 @@ function Band({ counts, children }: { counts: ReturnType<typeof useHomeCounts>; 
 }
 
 /**
- * "Calls to make today": the call list's own total and how many were called so far (design 10.3),
- * so the figure and the list under it agree. Until the list loads the figure is a placeholder; if
- * it fails, the older home_counts figure stands in with its own line.
+ * "Calls to make today": the call list's own total and how many were called so far, so the figure
+ * and the list under it agree; it links to the list on this page. Until the list loads the figure
+ * is a placeholder. If the list cannot be read at all, the tile shows the older home_counts figure
+ * under its own name ("Leads with something due", linking to the Leads filter that counts it), so
+ * it is never read as the list's number.
  */
 function CallsStat({
   list,
@@ -66,12 +74,17 @@ function CallsStat({
   const t = team?.data?.totals;
   const figure = own ? { n: own.total, called: own.called_today } : t ? { n: t.to_call, called: t.called_today } : null;
   const failed = list ? list.isError : !!team?.isError;
+  if (!figure && failed) {
+    return (
+      <Stat label={OLDER_COUNT} value={fallback.calls_today} sub="From the Leads page" to={leadsHref({ todo: "today" })} testId="stat-calls-today" />
+    );
+  }
   return (
     <Stat
       label="Calls to make today"
-      value={figure ? figure.n : failed ? fallback.calls_today : null}
-      sub={figure ? `${fmt(figure.called)} called so far` : failed ? `${fmt(fallback.going_quiet)} going quiet` : " "}
-      to={leadsHref({ todo: "today" })}
+      value={figure ? figure.n : null}
+      sub={figure ? `${fmt(figure.called)} called so far` : " "}
+      to={`#${CALLS_ANCHOR}`}
       testId="stat-calls-today"
     />
   );
@@ -111,7 +124,7 @@ function PaHome({ me }: { me: Me }) {
           </>
         }
       >
-        {(link) => <CallListCard link={link} pa={null} canMark />}
+        {(link) => <CallListCard link={link} pa={null} myPersonId={me.person_id} />}
       </CallWorkspace>
     </div>
   );
@@ -239,7 +252,7 @@ function OrgHome({ me }: { me: Me }) {
                 {(c) => (
                   <ul className="plist" data-testid="todays-work">
                     <li>
-                      <Link to={leadsHref({ todo: "today" })}>Calls to make today</Link>
+                      <Link to={leadsHref({ todo: "today" })}>{OLDER_COUNT}</Link>
                       <NumLink n={c.calls_today} label="" />
                     </li>
                     <li>
@@ -267,7 +280,16 @@ function OrgHome({ me }: { me: Me }) {
             }
           </Loaded>
         </Card>
-        <CallWorkspace side={null}>{(link) => <TeamCallList link={link} me={me} pods={pods} />}</CallWorkspace>
+        <CallWorkspace
+          wide
+          side={
+            <Card title="Before you call" sub="The brief of a lead opens here">
+              <p className="muted">Choose a pod, open an advisor&apos;s list, then a lead.</p>
+            </Card>
+          }
+        >
+          {(link) => <TeamCallList link={link} me={me} pods={pods} />}
+        </CallWorkspace>
       </div>
     </div>
   );

@@ -26,13 +26,16 @@
 --                             leadership and admin name a pod.
 --   api.lead_brief            the five lines of the pre-call brief for one lead in scope. From other
 --                             leads it returns at most counts of leads, an approved playbook line,
---                             or one advisor reply summary (flag brief_peer_replies, seeded true).
---   api.call_list_mark        sets or clears the caller's "Called" tick for today.
+--                             or one advisor reply summary (flag brief_peer_replies, seeded false:
+--                             see private.brief_summary_ok).
+--   api.call_list_mark        sets or clears the caller's "Called" tick on a lead they own, for today.
 --
 -- Rate limits and access log: call_list and call_list_team count against 'list' and log one 'list'
--- row with filters {fn, ...}; lead_brief counts against 'open' and logs 'open_lead' with filters
--- {view: "brief"}; call_list_mark counts against 'mark' and logs 'list' with filters
--- {fn: "call_list_mark", done}. No new action value, no change to the access log's check.
+-- row per user, function and target (filters {fn, pa} or {fn, pod}) per IST day, not one per read,
+-- because the app re-reads them in the background; lead_brief counts against 'open' and logs
+-- 'open_lead' with filters {view: "brief"} on every read; call_list_mark counts against 'mark' and
+-- logs 'list' with filters {fn: "call_list_mark", done} on every call. No new action value, no
+-- change to the access log's check.
 --
 -- One index is added besides the two new primary keys: lead_enrolled_idx, a partial index on the
 -- enrolled leads (a few per cent of the rows), because without it every brief of a lead with an
@@ -81,11 +84,15 @@ comment on table private.call_list_done is
 
 -- The enrolled leads (a few per cent of all), for the brief's group of enrolled leads like this one
 -- (private.brief_group). Without it every brief of a lead with an objection scanned every lead:
--- about 12 ms at 40,000 invented leads, the largest part of the brief's time (load test).
+-- about 12 ms at 40,000 invented leads, the largest part of the brief's time (load test). Its
+-- predicate columns make an update that changes stage or enrolled a non-HOT update; those are rare.
 create index lead_enrolled_idx on private.lead (lead_id) where enrolled or stage = 'enrolled';
 
--- The reply summaries in the brief, read on every call; switched off with false.
-insert into private.app_flag (name, value) values ('brief_peer_replies', 'true'::jsonb)
+-- The reply summaries in the brief, read on every call. Seeded OFF: a summary is the only text from
+-- another lead the brief could show, and SQL cannot find a person's or a place's name in it (the
+-- lead chat runs every summary through the worker's masker first). Keep it off until summaries are
+-- vetted by that masker; private.brief_summary_ok removes what SQL can detect.
+insert into private.app_flag (name, value) values ('brief_peer_replies', 'false'::jsonb)
 on conflict (name) do nothing;
 
 -- ---------------------------------------------------------------------------
@@ -144,8 +151,12 @@ begin
 end
 $$;
 
--- A reply summary the brief may show: not empty, and no digit, percent sign, currency sign or
--- currency or amount word (a figure could single out a lead or read as a promise).
+-- A reply summary the brief may show: not empty, and none of what the lead chat's own check drops
+-- that SQL can see: a digit (any script), a percent sign, a currency sign or word, an amount word, a
+-- spelled-out number or an ordinal word, a month or weekday name (full or short), today, tomorrow,
+-- yesterday or tonight, an '@', or a link. It does NOT find names of people or places: that needs
+-- the worker's masker, so the flag brief_peer_replies stays off until summaries are vetted by it.
+-- Conservative on purpose: a clean summary that uses such a word is simply not shown.
 create function private.brief_summary_ok(p_text text)
 returns boolean
 language sql
@@ -153,8 +164,22 @@ immutable
 as $$
   select p_text is not null
      and btrim(p_text) <> ''
-     and p_text !~ ('[0-9[:digit:]%$' || chr(8377) || chr(8364) || chr(163) || chr(165) || ']')
-     and p_text !~* '\m(rs|inr|usd|eur|gbp|rupees?|lakhs?|lacs?|crores?|cr|lpa|dollars?|euros?|pounds?|paise|paisa)\M'
+     -- Devanagari digits listed too: [[:digit:]] is ASCII only under the C locale
+     and p_text !~ ('[0-9[:digit:]%@$' || chr(2406) || '-' || chr(2415) || chr(8377) || chr(8364) || chr(163)
+                    || chr(165) || ']')
+     and p_text !~* '(https?://|\mwww\.|\m[a-z0-9-]+\.(com|in|org|net|io|co|ai|app|me|info|biz)\M)'
+     and p_text !~* ('\m(rs|inr|usd|eur|gbp|rupees?|paise|paisa|dollars?|euros?|pounds?|lpa|k|lakhs?|lacs?'
+                     '|crores?|cr|hundreds?|thousands?|millions?|billions?|percent|dozens?|half)\M')
+     and p_text !~* ('\m(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen'
+                     '|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy'
+                     '|eighty|ninety)\M')
+     and p_text !~* ('\m(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth'
+                     '|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth'
+                     '|thirtieth|fortieth|fiftieth|sixtieth|seventieth|eightieth|ninetieth|hundredth|thousandth)\M')
+     and p_text !~* ('\m(january|february|march|april|june|july|august|september|october|november|december'
+                     '|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|monday|tuesday|wednesday|thursday'
+                     '|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|today|tomorrow'
+                     '|yesterday|tonight)\M')
 $$;
 
 -- The next facts refresh: the first time of the worker's recorded facts schedule (sync_state facts /
@@ -181,9 +206,35 @@ as $$
          at time zone 'Asia/Kolkata'
 $$;
 
+-- One 'list' access-log row per user, function and target (p_filters: {fn, pa} or {fn, pod}) per
+-- IST day: the lists are re-read in the background every few minutes, and a row per read would
+-- fill the database with identical rows. The check reads only the caller's own rows since the
+-- start of today (access_log_user_at_idx); rows_returned is that of the first read of the day.
+create function private.log_list_once(v private.access_ctx, p_filters jsonb, p_rows integer)
+returns void
+language plpgsql
+volatile
+set search_path = ''
+as $$
+begin
+  if exists (
+    select 1
+      from private.access_log a
+     where a.user_id = v.user_id
+       and a.at >= (private.today_ist()::timestamp at time zone 'Asia/Kolkata')
+       and a.action = 'list'
+       and a.filters = p_filters) then
+    return;
+  end if;
+  perform private.log_access(v, 'list', null, p_filters, p_rows);
+end
+$$;
+
 -- ---------------------------------------------------------------------------
 -- private.lead_signal: the trigger and the one-time fill
 -- ---------------------------------------------------------------------------
+-- Keyed on the analysed call's start: a call whose started_at is corrected later is not re-keyed
+-- until it is analysed again, and a deleted analysis leaves the row (no path deletes one today).
 
 create function private.lead_signal_from_analysis()
 returns trigger
@@ -242,15 +293,18 @@ select distinct on (ca.lead_id)
 --               was made) is due today or overdue: oldest due first, the advisor's own before the
 --               lead's on the same day
 --   2 callback  the callback date the lead asked for on the latest analysed call is today or in
---               the last 7 days and no call connected on or after it; or the CRM follow-up date is
---               today or past; or a "call later" lead's re-contact date has arrived: earliest first
+--               the last 7 days; or the CRM follow-up date, or a "call later" lead's re-contact
+--               date, is today or in the last 14 days; each only while no call has connected on
+--               or after that date (an older or answered date falls through to the rules below):
+--               earliest date first
 --   3 signal    CRM stage ready to enrol, or a discount asked for on the latest analysed call in
 --               the last 7 days: most recent call first
 --   4 new       never dialled: newest entry date first
 --   5 cold      last connected call 3 to 14 days ago (not "call later"): Interested, then Follow up,
 --               then Discovery call done, fewest days first
 -- Inside a group a lead dialled today without connecting goes to the bottom; ties on the lead id.
-create function private.call_list_rows(v private.access_ctx, p_today date, p_pas bigint[])
+-- p_pod, when not null, keeps only the leads of that pod (leadership's team table for one pod).
+create function private.call_list_rows(v private.access_ctx, p_today date, p_pas bigint[], p_pod text)
 returns table (owner_person_id bigint, pos integer, lead_id text, grp text, reason text, facts jsonb,
                persona_code text, persona_suggested text, status_bucket text, last_connected_at timestamptz)
 language sql
@@ -264,6 +318,7 @@ as $$
       from private.lead l
      where l.owner_person_id = any (p_pas)
        and l.status_bucket in ('dcd', 'fu', 'int')
+       and (p_pod is null or l.pod = p_pod)
        and private.in_scope(l, v)
        and not l.enrolled
        and l.stage not in ('lost', 'archived', 'enrolled')
@@ -329,8 +384,11 @@ as $$
                   (case when s.callback_on between p_today - 7 and p_today
                              and (c.lcd is null or c.lcd < s.callback_on) then s.callback_on end,
                    1, 'callback_asked'),
-                  (case when c.followup_on <= p_today then c.followup_on end, 2, 'followup_date'),
-                  (case when c.stage = 'later' and c.recontact_on <= p_today then c.recontact_on end,
+                  (case when c.followup_on between p_today - 14 and p_today
+                             and (c.lcd is null or c.lcd < c.followup_on) then c.followup_on end,
+                   2, 'followup_date'),
+                  (case when c.stage = 'later' and c.recontact_on between p_today - 14 and p_today
+                             and (c.lcd is null or c.lcd < c.recontact_on) then c.recontact_on end,
                    3, 'recontact_date')) as x (on_date, k, kind)
          where x.on_date is not null
          order by x.on_date, x.k
@@ -390,8 +448,9 @@ as $$
 $$;
 
 -- For each owner in p_pas: their leads in the caller's scope that connected today, and those that
--- connected today or that the owner ticked "Called" today.
-create function private.call_list_called(v private.access_ctx, p_today date, p_pas bigint[])
+-- connected today or that the owner ticked "Called" today; only the leads of pod p_pod when it is
+-- not null.
+create function private.call_list_called(v private.access_ctx, p_today date, p_pas bigint[], p_pod text)
 returns table (person_id bigint, connected_today bigint, called_today bigint)
 language sql
 stable
@@ -401,6 +460,7 @@ as $$
            coalesce((l.last_connected_at at time zone 'Asia/Kolkata')::date = p_today, false) as conn
       from private.lead l
      where l.owner_person_id = any (p_pas)
+       and (p_pod is null or l.pod = p_pod)
        and private.in_scope(l, v)
   ),
   ticked as (
@@ -761,8 +821,10 @@ begin
     'promise', v_promise,
     'words', v_words,
     'expect', v_expect,
+    -- with the flag off there is no summary key at all
     'worked', jsonb_build_object('theme', v_theme, 'playbook', private.cut_at_word(v_play, 140),
-                                 'summary', v_summary, 'counts', v_counts));
+                                 'summary', v_summary, 'counts', v_counts)
+              - case when coalesce(v_flag, false) then '' else 'summary' end);
 end
 $$;
 
@@ -823,15 +885,13 @@ begin
            'owner_person_id', r.owner_person_id) order by r.pos) filter (where r.pos <= v_limit), '[]'::jsonb),
          count(*)
     into v_rows, v_total
-    from private.call_list_rows(v, v_today, array[v_pa]) as r;
+    from private.call_list_rows(v, v_today, array[v_pa], null) as r;
   v_shown := least(v_total, v_limit);
 
   select coalesce(sum(c.called_today), 0) into v_done
-    from private.call_list_called(v, v_today, array[v_pa]) as c;
+    from private.call_list_called(v, v_today, array[v_pa], null) as c;
 
-  perform private.log_access(
-    v, 'list', null,
-    jsonb_build_object('fn', 'call_list', 'pa', v_pa, 'all', coalesce(p_all, false)), v_shown::integer);
+  perform private.log_list_once(v, jsonb_build_object('fn', 'call_list', 'pa', v_pa), v_shown::integer);
 
   return jsonb_build_object(
     'today', v_today,
@@ -847,9 +907,10 @@ $$;
 -- ---------------------------------------------------------------------------
 -- api.call_list_team: one row per advisor in scope
 -- ---------------------------------------------------------------------------
--- Advisors: the owners of the leads in the caller's scope (leadership and admin: of the leads of
--- pod p_pod, which they must name; nobody else may). Each row counts that advisor's list exactly
--- as api.call_list(p_pa) returns it to this caller.
+-- Advisors: the owners of the leads in the caller's scope, the people the filter options and the
+-- home breakdown list for them, in either team mode. A manager's rows count each advisor's list
+-- exactly as api.call_list(p_pa) returns it to them. Leadership and admin must name a pod (nobody
+-- else may): its advisors, each counted over their leads of that pod only.
 create function api.call_list_team(p_pod text default null)
 returns jsonb
 language plpgsql
@@ -885,7 +946,7 @@ begin
      and (p_pod is null or l.pod = p_pod);
 
   with r as (
-    select * from private.call_list_rows(v, v_today, v_pas)
+    select * from private.call_list_rows(v, v_today, v_pas, p_pod)
   ),
   agg as (
     select r.owner_person_id as pid,
@@ -904,7 +965,7 @@ begin
   ),
   called as (
     select c.person_id as pid, c.connected_today, c.called_today
-      from private.call_list_called(v, v_today, v_pas) as c
+      from private.call_list_called(v, v_today, v_pas, p_pod) as c
   ),
   per as (
     select p.pid, pe.name,
@@ -941,9 +1002,8 @@ begin
     into v_out
     from per x;
 
-  perform private.log_access(
-    v, 'list', null, jsonb_build_object('fn', 'call_list_team', 'pod', p_pod),
-    jsonb_array_length(v_out -> 'rows'));
+  perform private.log_list_once(
+    v, jsonb_build_object('fn', 'call_list_team', 'pod', p_pod), jsonb_array_length(v_out -> 'rows'));
 
   return v_out;
 end
@@ -984,6 +1044,8 @@ $$;
 -- ---------------------------------------------------------------------------
 -- api.call_list_mark: the caller's "Called" tick for today
 -- ---------------------------------------------------------------------------
+-- Only on a lead the caller owns (in scope and owner_person_id the caller's person): a tick is the
+-- owner's, and a tick by anyone else would be stored and never read, so it is refused as not_found.
 create function api.call_list_mark(p_lead_id text, p_done boolean)
 returns jsonb
 language plpgsql
@@ -1006,7 +1068,8 @@ begin
   end if;
 
   select * into v_lead from private.lead l where l.lead_id = p_lead_id;
-  if not found or not private.in_scope(v_lead, v) then
+  if not found or not private.in_scope(v_lead, v) or v_lead.owner_person_id is distinct from v.person_id
+     or v.person_id is null then
     raise exception 'not_found' using errcode = 'P0002';
   end if;
 
@@ -1021,7 +1084,7 @@ begin
   end if;
 
   select coalesce(sum(c.called_today), 0) into v_done
-    from private.call_list_called(v, v_today, array[v.person_id]) as c;
+    from private.call_list_called(v, v_today, array[v.person_id], null) as c;
 
   perform private.log_access(
     v, 'list', v_lead.lead_id, jsonb_build_object('fn', 'call_list_mark', 'done', p_done), 1);
@@ -1063,9 +1126,11 @@ revoke all on function private.cut_at_word(text, integer) from public, anon, aut
 revoke all on function private.brief_summary_ok(text) from public, anon, authenticated, service_role;
 revoke all on function private.next_facts_refresh() from public, anon, authenticated, service_role;
 revoke all on function private.lead_signal_from_analysis() from public, anon, authenticated, service_role;
-revoke all on function private.call_list_rows(private.access_ctx, date, bigint[])
+revoke all on function private.call_list_rows(private.access_ctx, date, bigint[], text)
   from public, anon, authenticated, service_role;
-revoke all on function private.call_list_called(private.access_ctx, date, bigint[])
+revoke all on function private.call_list_called(private.access_ctx, date, bigint[], text)
+  from public, anon, authenticated, service_role;
+revoke all on function private.log_list_once(private.access_ctx, jsonb, integer)
   from public, anon, authenticated, service_role;
 revoke all on function private.brief_raised(text[], text) from public, anon, authenticated, service_role;
 revoke all on function private.brief_group(text, integer) from public, anon, authenticated, service_role;

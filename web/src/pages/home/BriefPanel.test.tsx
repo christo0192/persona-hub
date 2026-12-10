@@ -18,7 +18,7 @@ beforeAll(() => {
 
 const LABELS = new Map([["OBJ_C01", "Fees"]]);
 
-async function openBrief(brief: LeadBrief | (() => LeadBrief), leadId = "104208317764") {
+async function openBrief(brief: LeadBrief | (() => LeadBrief), leadId = "SYN-000301") {
   const api = fakeApi({
     personas: () => CL_PERSONAS,
     call_list: () => clList(),
@@ -45,21 +45,21 @@ describe("the pre-call brief", () => {
       ["Expect", "Fees. Last time: “It is a big amount to pay at one go.”"],
       ["What worked", `Show the monthly plan beside the raise they are aiming for.${WORKED_NOTE.playbook}`],
     ]);
-    expect(within(panel).getByRole("heading", { level: 2 })).toHaveTextContent("Before you call 104208317764");
+    expect(within(panel).getByRole("heading", { level: 2 })).toHaveTextContent("Before you call SYN-000301");
     expect(panel).toHaveTextContent("Pay-gap climber, Follow up - call back");
   });
 
   it("puts the accent on 'Open lead' only, which goes to the lead page", async () => {
     const { panel } = await openBrief(CL_BRIEF);
     const open = within(panel).getByRole("link", { name: "Open lead" });
-    expect(open).toHaveAttribute("href", "/leads/104208317764");
+    expect(open).toHaveAttribute("href", "/leads/SYN-000301");
     expect(open).toHaveClass("btn-p");
     expect(panel.querySelectorAll(".btn-p")).toHaveLength(1);
     expect(within(panel).getByRole("button", { name: "Next lead" })).not.toHaveClass("btn-p");
   });
 
   it("falls back on every line when nothing is known yet", async () => {
-    const { panel } = await openBrief(CL_BRIEF_EMPTY, "104208377410");
+    const { panel } = await openBrief(CL_BRIEF_EMPTY, "SYN-000307");
     await within(panel).findByTestId("brief-lines");
     expect(lines(panel)).toEqual([
       ["Last call", "No connected call yet."],
@@ -88,10 +88,28 @@ describe("the pre-call brief", () => {
   });
 
   it("shows counts when there is no playbook line and no summary", async () => {
-    const { panel } = await openBrief({ ...CL_BRIEF, worked: { theme: "OBJ_C01", playbook: null, summary: null, counts: { raised: 31, enrolled: 74 } } });
+    const { panel } = await openBrief({ ...CL_BRIEF, worked: { theme: "OBJ_C01", playbook: null, counts: { raised: 31, enrolled: 74 } } });
     await within(panel).findByTestId("brief-lines");
     expect(panel.querySelectorAll("dd")[4]).toHaveTextContent(`31 of 74 enrolled leads like this one raised`);
     expect(panel.querySelectorAll("dd")[4]).toHaveTextContent(WORKED_NOTE.counts);
+  });
+
+  it.each([
+    ["only the playbook line", { playbook: "Show the monthly plan.", counts: null }, [`Show the monthly plan.${WORKED_NOTE.playbook}`]],
+    ["only the counts", { playbook: null, counts: { raised: 31, enrolled: 74 } }, [`31 of 74 enrolled leads like this one raised synthetic objection 03 too.${WORKED_NOTE.counts}`]],
+    [
+      "the playbook line and the counts",
+      { playbook: "Show the monthly plan.", counts: { raised: 31, enrolled: 74 } },
+      [`Show the monthly plan.${WORKED_NOTE.playbook}`, `31 of 74 enrolled leads like this one raised synthetic objection 03 too.${WORKED_NOTE.counts}`],
+    ],
+    ["neither", { playbook: null, counts: null }, []],
+  ] as const)("'What worked' reads well with %s (no summary key)", async (_name, worked, parts) => {
+    const { panel } = await openBrief({ ...CL_BRIEF, worked: { theme: "OBJ_C03", ...worked } });
+    await within(panel).findByTestId("brief-lines");
+    const dd = panel.querySelectorAll("dd")[4]!;
+    if (!parts.length) expect(dd.textContent).toBe("Not enough enrolled leads like this one yet.");
+    else expect(Array.from(dd.children).map((c) => c.textContent)).toEqual(parts);
+    expect(dd).not.toHaveTextContent(WORKED_NOTE.summary);
   });
 
   it("cuts long text at a word behind 'more', and never cuts a quote", async () => {

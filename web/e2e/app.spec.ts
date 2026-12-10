@@ -63,8 +63,10 @@ test.describe("PA", () => {
 
     const c = await rpcAs<Counts>(USERS.pa, "home_counts");
     const l = await rpcAs<CallList>(USERS.pa, "call_list");
+    // the seed gives this advisor a list; an empty one would let the checks below pass on nothing
+    expect(l.total).toBeGreaterThan(0);
     await expect(page.getByTestId("stat-my-leads-value")).toHaveText(fmt(c.my_leads));
-    // "Calls to make today" is the call list's own total (design S24 10.3)
+    // "Calls to make today" is the call list's own total
     await expect(page.getByTestId("stat-calls-today-value")).toHaveText(fmt(l.total));
     await expect(page.getByTestId("stat-calls-today")).toContainText(`${fmt(l.called_today)} called so far`);
     await expect(page.getByTestId("stat-promises-value")).toHaveText(fmt(c.promises_due));
@@ -95,6 +97,7 @@ test.describe("manager", () => {
     const c = await rpcAs<Counts>(USERS.manager, "home_counts");
     const b = await rpcAs<Breakdown>(USERS.manager, "home_breakdown");
     const t = await rpcAs<TeamCalls>(USERS.manager, "call_list_team");
+    expect(t.rows.length).toBeGreaterThan(0);
     await expect(page.getByTestId("stat-my-leads-value")).toHaveText(fmt(c.my_leads));
     await expect(page.getByTestId("stat-calls-today-value")).toHaveText(fmt(t.totals.to_call));
     await expect(page.getByTestId("calls-team-table").locator("tbody tr")).toHaveCount(t.rows.length);

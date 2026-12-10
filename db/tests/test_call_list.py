@@ -3,7 +3,7 @@
 the "Called" tick, scope, the team table, the brief and its fallbacks, the reply summary and its
 filters, the trigger that keeps the newest call's signal, the nightly prune and the down file.
 
-Every row is invented. The module adds its own manager, two advisors and their leads (ids CL-...)
+Every row is invented. The module adds its own manager, two advisors and their leads (ids T-CL-...)
 and removes them afterwards; changes made inside a test run in rolled-back transactions."""
 
 from __future__ import annotations
@@ -43,29 +43,30 @@ def at(n: int, hour: int = 10, minute: int = 0) -> datetime:
 
 # The list cl_pa should see, in order: (lead id, group, reason).
 ORDER = [
-    ("CL-P1", "promise", "promise_mine_overdue"),  # due 30 Nov
-    ("CL-P3", "promise", "promise_mine_overdue"),  # due 1 Dec, the advisor's own first
-    ("CL-P2", "promise", "promise_theirs_due"),  # due 1 Dec, the lead's
-    ("CL-P4", "promise", "promise_mine_today"),  # default due: 2 working days after Monday 30 Nov
-    ("CL-C1", "callback", "callback_asked"),  # asked for 25 Nov: 7 days ago, just inside
-    ("CL-C6", "callback", "recontact_date"),  # 29 Nov
-    ("CL-C4", "callback", "followup_date"),  # today
-    ("CL-S2", "signal", "discount_asked"),  # discount asked on a call 7 days ago, just inside
-    ("CL-S1", "signal", "ready_to_enrol"),
-    ("CL-N1", "new", "new_lead"),  # entry 1 Dec
-    ("CL-N2", "new", "new_lead"),  # entry 28 Nov
-    ("CL-N3", "new", "new_lead"),  # no entry date: last
-    ("CL-K1", "cold", "cold"),  # Interested, 3 days
-    ("CL-K8", "cold", "cold"),  # Interested, 3 days: tie broken on the lead id
-    ("CL-K2", "cold", "cold"),  # Interested, 14 days, just inside
-    ("CL-K5", "cold", "cold"),  # Follow up, 4 days
-    ("CL-K6", "cold", "cold"),  # Discovery call done, 3 days
-    ("CL-K7", "cold", "cold"),  # Interested, 3 days, dialled today without connecting: bottom
+    ("T-CL-P1", "promise", "promise_mine_overdue"),  # due 30 Nov
+    ("T-CL-P3", "promise", "promise_mine_overdue"),  # due 1 Dec, the advisor's own first
+    ("T-CL-P2", "promise", "promise_theirs_due"),  # due 1 Dec, the lead's
+    ("T-CL-P4", "promise", "promise_mine_today"),  # default due: 2 working days after Monday 30 Nov
+    ("T-CL-C1", "callback", "callback_asked"),  # asked for 25 Nov: 7 days ago, just inside
+    ("T-CL-C6", "callback", "recontact_date"),  # 29 Nov
+    ("T-CL-C4", "callback", "followup_date"),  # today
+    ("T-CL-S2", "signal", "discount_asked"),  # discount asked on a call 7 days ago, just inside
+    ("T-CL-S1", "signal", "ready_to_enrol"),
+    ("T-CL-N1", "new", "new_lead"),  # entry 1 Dec
+    ("T-CL-N2", "new", "new_lead"),  # entry 28 Nov
+    ("T-CL-N3", "new", "new_lead"),  # no entry date: last
+    ("T-CL-K1", "cold", "cold"),  # Interested, 3 days
+    ("T-CL-K8", "cold", "cold"),  # Interested, 3 days: tie broken on the lead id
+    ("T-CL-K2", "cold", "cold"),  # Interested, 14 days, just inside
+    ("T-CL-K5", "cold", "cold"),  # Follow up, 4 days
+    ("T-CL-K6", "cold", "cold"),  # Discovery call done, 3 days
+    ("T-CL-K7", "cold", "cold"),  # Interested, 3 days, dialled today without connecting: bottom
 ]
-OFF_LIST = ["CL-P5", "CL-P6", "CL-P7", "CL-C2", "CL-C3", "CL-C5", "CL-C7", "CL-S3", "CL-K3", "CL-K4", "CL-K9",
-            "CL-X1", "CL-X2", "CL-X3", "CL-X4", "CL-X5", "CL-X6", "CL-X7", "CL-X8", "CL-BR"]
+OFF_LIST = ["T-CL-P5", "T-CL-P6", "T-CL-P7", "T-CL-C2", "T-CL-C3", "T-CL-C5", "T-CL-C7", "T-CL-S3", "T-CL-K3",
+            "T-CL-K4", "T-CL-K9", "T-CL-X1", "T-CL-X2", "T-CL-X3", "T-CL-X4", "T-CL-X5", "T-CL-X6",
+            "T-CL-X7", "T-CL-X8", "T-CL-BR"]
 
-PEERS = [f"CL-PEER-{n:02d}" for n in range(1, 33)]
+PEERS = [f"T-CL-PEER-{n:02d}" for n in range(1, 33)]
 # Reply summaries on peers 01..06 for the theme, newest first; only REPLY_OK may be shown.
 REPLY_OK = "Walked through the weekend plan and how it fits their week"
 PEER_REPLIES = [
@@ -103,7 +104,7 @@ def cl(db_url, world):
             "pa_c2": User("pa_c2", email_of("pa_c2"), uid("pa_c2"), "pa"),
         }
         yield {"ids": ids, "users": users}
-        su.execute("delete from private.lead where lead_id like 'CL-%'")
+        su.execute("delete from private.lead where lead_id like 'T-CL-%'")
         su.execute("delete from private.app_user where user_id = any (%s)", [[uid(k) for k in ids]])
         su.execute("delete from private.person where person_id = any (%s)", [list(ids.values())])
         su.execute("delete from app.taxonomy_label where code in (%s, %s)", [THEME, THEME2])
@@ -151,101 +152,101 @@ def build_leads(su, ids):
         add_lead(su, lead_id, a, m, **kw)
 
     # promises
-    lead("CL-P1")
-    add_promise(su, "CL-P1", "k1", "advisor", "Send the fee breakup in writing", day(5), day(2))
-    lead("CL-P2")
-    add_promise(su, "CL-P2", "k1", "lead", "decide on the batch", day(4), day(1))
-    lead("CL-P3")
-    add_promise(su, "CL-P3", "k1", "advisor", "Share the batch dates", day(4), day(1))
-    lead("CL-P4")
-    add_promise(su, "CL-P4", "k1", "advisor", "Send the sample schedule", date(2026, 11, 30), None)
-    lead("CL-P5")  # default due 3 Dec: tomorrow
-    add_promise(su, "CL-P5", "k1", "advisor", "Send the sample schedule", date(2026, 12, 1), None)
-    lead("CL-P6")  # overdue but marked sent (the mark is added before each test)
-    add_promise(su, "CL-P6", "k1", "advisor", "Send the brochure", day(6), day(3))
-    lead("CL-P7")  # due tomorrow
-    add_promise(su, "CL-P7", "k1", "advisor", "Send the brochure", day(1), day(-1))
+    lead("T-CL-P1")
+    add_promise(su, "T-CL-P1", "k1", "advisor", "Send the fee breakup in writing", day(5), day(2))
+    lead("T-CL-P2")
+    add_promise(su, "T-CL-P2", "k1", "lead", "decide on the batch", day(4), day(1))
+    lead("T-CL-P3")
+    add_promise(su, "T-CL-P3", "k1", "advisor", "Share the batch dates", day(4), day(1))
+    lead("T-CL-P4")
+    add_promise(su, "T-CL-P4", "k1", "advisor", "Send the sample schedule", date(2026, 11, 30), None)
+    lead("T-CL-P5")  # default due 3 Dec: tomorrow
+    add_promise(su, "T-CL-P5", "k1", "advisor", "Send the sample schedule", date(2026, 12, 1), None)
+    lead("T-CL-P6")  # overdue but marked sent (the mark is added before each test)
+    add_promise(su, "T-CL-P6", "k1", "advisor", "Send the brochure", day(6), day(3))
+    lead("T-CL-P7")  # due tomorrow
+    add_promise(su, "T-CL-P7", "k1", "advisor", "Send the brochure", day(1), day(-1))
     # callbacks
-    lead("CL-C1", connected=at(9))
-    add_call(su, "CL-C1", "CL-C1-c1", at(9), card={"summary": "s", "next_step": {"callback_on": str(day(7))}})
-    lead("CL-C2")
-    add_call(su, "CL-C2", "CL-C2-c1", at(10), card={"next_step": {"callback_on": str(day(8))}})
-    lead("CL-C3", connected=at(1))  # a call connected on the day the lead asked for
-    add_call(su, "CL-C3", "CL-C3-c1", at(3), card={"next_step": {"callback_on": str(day(1))}})
-    lead("CL-C4", followup=day(0))
-    lead("CL-C5", followup=day(-1))
-    lead("CL-C6", stage="later", recontact=day(3))
-    lead("CL-C7", stage="later", recontact=day(-1))  # parked: off even with an overdue promise
-    add_promise(su, "CL-C7", "k1", "advisor", "Send the brochure", day(6), day(3))
+    lead("T-CL-C1", connected=at(9))
+    add_call(su, "T-CL-C1", "T-CL-C1-c1", at(9), card={"summary": "s", "next_step": {"callback_on": str(day(7))}})
+    lead("T-CL-C2")
+    add_call(su, "T-CL-C2", "T-CL-C2-c1", at(10), card={"next_step": {"callback_on": str(day(8))}})
+    lead("T-CL-C3", connected=at(1))  # a call connected on the day the lead asked for
+    add_call(su, "T-CL-C3", "T-CL-C3-c1", at(3), card={"next_step": {"callback_on": str(day(1))}})
+    lead("T-CL-C4", followup=day(0))
+    lead("T-CL-C5", followup=day(-1))
+    lead("T-CL-C6", stage="later", recontact=day(3))
+    lead("T-CL-C7", stage="later", recontact=day(-1))  # parked: off even with an overdue promise
+    add_promise(su, "T-CL-C7", "k1", "advisor", "Send the brochure", day(6), day(3))
     # buying signals
-    lead("CL-S1", stage="rte")
-    lead("CL-S2", connected=at(7))
-    add_call(su, "CL-S2", "CL-S2-c1", at(7), card={"price": {"discount_asks": [{"quote": "q"}]}})
-    lead("CL-S3")
-    add_call(su, "CL-S3", "CL-S3-c1", at(8), card={"price": {"discount_asks": [{"quote": "q"}]}})
+    lead("T-CL-S1", stage="rte")
+    lead("T-CL-S2", connected=at(7))
+    add_call(su, "T-CL-S2", "T-CL-S2-c1", at(7), card={"price": {"discount_asks": [{"quote": "q"}]}})
+    lead("T-CL-S3")
+    add_call(su, "T-CL-S3", "T-CL-S3-c1", at(8), card={"price": {"discount_asks": [{"quote": "q"}]}})
     # new leads
-    lead("CL-N1", attempts=0, entry=day(1))
-    lead("CL-N2", attempts=0, entry=day(4))
-    lead("CL-N3", attempts=0, entry=None)
+    lead("T-CL-N1", attempts=0, entry=day(1))
+    lead("T-CL-N2", attempts=0, entry=day(4))
+    lead("T-CL-N3", attempts=0, entry=None)
     # going cold
-    lead("CL-K1", bucket="int", connected=at(3))
-    lead("CL-K2", bucket="int", connected=at(14))
-    lead("CL-K3", bucket="int", connected=at(2))
-    lead("CL-K4", bucket="int", connected=at(15))
-    lead("CL-K5", bucket="fu", connected=at(4))
-    lead("CL-K6", bucket="dcd", connected=at(3))
-    lead("CL-K7", bucket="int", connected=at(3), attempted=at(0, 10))
-    lead("CL-K8", bucket="int", connected=at(3))
-    lead("CL-K9", stage="later", connected=at(5))  # "call later" without a date: never cold
+    lead("T-CL-K1", bucket="int", connected=at(3))
+    lead("T-CL-K2", bucket="int", connected=at(14))
+    lead("T-CL-K3", bucket="int", connected=at(2))
+    lead("T-CL-K4", bucket="int", connected=at(15))
+    lead("T-CL-K5", bucket="fu", connected=at(4))
+    lead("T-CL-K6", bucket="dcd", connected=at(3))
+    lead("T-CL-K7", bucket="int", connected=at(3), attempted=at(0, 10))
+    lead("T-CL-K8", bucket="int", connected=at(3))
+    lead("T-CL-K9", stage="later", connected=at(5))  # "call later" without a date: never cold
     # never on the list (each would be going cold otherwise)
-    lead("CL-X1", bucket="ni", connected=at(4))
-    lead("CL-X2", bucket="other", connected=at(4))
-    lead("CL-X3", enrolled=True, connected=at(4))
-    lead("CL-X4", stage="lost", connected=at(4))
-    lead("CL-X5", stage="archived", connected=at(4))
-    lead("CL-X6", stage="enrolled", connected=at(4))
-    lead("CL-X7", connected=at(4), removed=at(1))
-    lead("CL-X8", connected=at(0, 9))  # connected today: off, counted
+    lead("T-CL-X1", bucket="ni", connected=at(4))
+    lead("T-CL-X2", bucket="other", connected=at(4))
+    lead("T-CL-X3", enrolled=True, connected=at(4))
+    lead("T-CL-X4", stage="lost", connected=at(4))
+    lead("T-CL-X5", stage="archived", connected=at(4))
+    lead("T-CL-X6", stage="enrolled", connected=at(4))
+    lead("T-CL-X7", connected=at(4), removed=at(1))
+    lead("T-CL-X8", connected=at(0, 9))  # connected today: off, counted
     # the second advisor: one lead going cold
-    add_lead(su, "CL-B1", b, m, bucket="fu", connected=at(5))
+    add_lead(su, "T-CL-B1", b, m, bucket="fu", connected=at(5))
 
 
 def build_brief(su, ids):
-    """CL-BR (Not interested, so on no list) with calls, promises, quotes and objections, and 32
+    """T-CL-BR (Not interested, so on no list) with calls, promises, quotes and objections, and 32
     enrolled peers of the same persona, experience band and role domain with no owner."""
-    add_lead(su, "CL-BR", ids["pa_c1"], ids["mgr_c"], bucket="ni", persona=PERSONA, band=BAND, domain=DOMAIN)
-    add_call(su, "CL-BR", "CL-BR-c1", at(12), card={"summary": "Analysis summary one"})
-    add_call(su, "CL-BR", "CL-BR-c2", at(5), minutes=20, card={"summary": "Analysis summary two"})
+    add_lead(su, "T-CL-BR", ids["pa_c1"], ids["mgr_c"], bucket="ni", persona=PERSONA, band=BAND, domain=DOMAIN)
+    add_call(su, "T-CL-BR", "T-CL-BR-c1", at(12), card={"summary": "Analysis summary one"})
+    add_call(su, "T-CL-BR", "T-CL-BR-c2", at(5), minutes=20, card={"summary": "Analysis summary two"})
     su.execute(
-        "insert into private.lead_insight (lead_id, card) values ('CL-BR', %s)",
+        "insert into private.lead_insight (lead_id, card) values ('T-CL-BR', %s)",
         [Jsonb({"call_summaries": [
-            {"call_id": "CL-BR-c1", "started_at": at(12).isoformat(), "summary": "Insight summary one"},
-            {"call_id": "CL-BR-c2", "started_at": at(5).isoformat(), "summary": "Talked through fees and the weekend"
+            {"call_id": "T-CL-BR-c1", "started_at": at(12).isoformat(), "summary": "Insight summary one"},
+            {"call_id": "T-CL-BR-c2", "started_at": at(5).isoformat(), "summary": "Talked through fees and the weekend"
                                                                                " batch"}]})])
-    add_promise(su, "CL-BR", "k1", "advisor", "send the fee breakup in writing", day(6), day(2))
-    add_promise(su, "CL-BR", "k2", "lead", "talk to the family", day(3), day(-2))
+    add_promise(su, "T-CL-BR", "k1", "advisor", "send the fee breakup in writing", day(6), day(2))
+    add_promise(su, "T-CL-BR", "k2", "lead", "talk to the family", day(3), day(-2))
     items = [
-        ("w1", "CL-BR-c1", 12, "pain", "PAIN_C01", "Four years in the same pay band.", True, "stated"),
-        ("w2", "CL-BR-c2", 5, "motivation", "MOT_C01", "Weekends are the only time I have.", False, "stated"),
-        ("w3", "CL-BR-c1", 12, "pain", "PAIN_C02", "An older quote that loses to newer ones.", False, "stated"),
-        ("w4", "CL-BR-c2", 5, "pain", "PAIN_C01", "A long quote " + "that keeps going " * 6, True, "stated"),
-        ("w5", "CL-BR-c2", 5, "pain", "PAIN_C01", "An advisor turn quote.", True, "advisor_turn"),
-        ("w6", "CL-BR-c2", 5, "objection", THEME, "It is a big amount at one go.", True, "stated"),
-        ("w7", "CL-BR-c1", 12, "objection", THEME, "Still a big amount for me.", False, "stated"),
+        ("w1", "T-CL-BR-c1", 12, "pain", "PAIN_C01", "Four years in the same pay band.", True, "stated"),
+        ("w2", "T-CL-BR-c2", 5, "motivation", "MOT_C01", "Weekends are the only time I have.", False, "stated"),
+        ("w3", "T-CL-BR-c1", 12, "pain", "PAIN_C02", "An older quote that loses to newer ones.", False, "stated"),
+        ("w4", "T-CL-BR-c2", 5, "pain", "PAIN_C01", "A long quote " + "that keeps going " * 6, True, "stated"),
+        ("w5", "T-CL-BR-c2", 5, "pain", "PAIN_C01", "An advisor turn quote.", True, "advisor_turn"),
+        ("w6", "T-CL-BR-c2", 5, "objection", THEME, "It is a big amount at one go.", True, "stated"),
+        ("w7", "T-CL-BR-c1", 12, "objection", THEME, "Still a big amount for me.", False, "stated"),
     ]
     for key, call, n, kind, cat, quote, primary, source in items:
         su.execute(
             """insert into private.lead_item (item_id, lead_id, call_id, call_started_at, kind, category, quote,
                    is_primary, method, source)
-               values (%s, 'CL-BR', %s, %s, %s, %s, %s, %s, 'fixture', %s)""",
-            [f"CL-BR-{key}", call, at(n), kind, cat, quote, primary, source])
-    for ex, call, theme, outcome, quote in (("x1", "CL-BR-c1", THEME, "pushback", "The fee is too high for now."),
-                                            ("x2", "CL-BR-c2", THEME2, "advanced", "Will the batch suit me?")):
+               values (%s, 'T-CL-BR', %s, %s, %s, %s, %s, %s, 'fixture', %s)""",
+            [f"T-CL-BR-{key}", call, at(n), kind, cat, quote, primary, source])
+    for ex, call, theme, outcome, quote in (("x1", "T-CL-BR-c1", THEME, "pushback", "The fee is too high for now."),
+                                            ("x2", "T-CL-BR-c2", THEME2, "advanced", "Will the batch suit me?")):
         su.execute(
             """insert into private.objection_exchange (exchange_id, lead_id, call_id, persona_code, objection_theme,
                    lead_quote, advisor_reply_summary, advisor_turn, outcome)
-               values (%s, 'CL-BR', %s, %s, %s, %s, 'Own reply summary', 'Own advisor turn', %s)""",
-            [f"CL-BR-{ex}", call, PERSONA, theme, quote, outcome])
+               values (%s, 'T-CL-BR', %s, %s, %s, %s, 'Own reply summary', 'Own advisor turn', %s)""",
+            [f"T-CL-BR-{ex}", call, PERSONA, theme, quote, outcome])
 
     for n, peer in enumerate(PEERS, start=1):
         add_lead(su, peer, None, None, bucket="fu", stage="enrolled", enrolled=True, persona=PERSONA, band=BAND,
@@ -268,11 +269,11 @@ def build_brief(su, ids):
 
 @pytest.fixture(autouse=True)
 def _cl_state(_clean_counters, cl, db_url):
-    """Each test starts with no ticks and with CL-P6's promise marked sent."""
+    """Each test starts with no ticks and with T-CL-P6's promise marked sent."""
     with psycopg.connect(db_url, autocommit=True) as su:
         su.execute("delete from private.call_list_done")
         su.execute("insert into private.promise_mark (lead_id, promise_key, marked_by, mark) "
-                   "values ('CL-P6', 'k1', %s, 'sent')", [uid("pa_c1")])
+                   "values ('T-CL-P6', 'k1', %s, 'sent')", [uid("pa_c1")])
     yield
 
 
@@ -308,30 +309,30 @@ def test_the_advisors_full_list_in_order(conn, cl):
         assert set(r) == ROW_KEYS
         assert r["owner_person_id"] == cl["ids"]["pa_c1"]
     assert not set(OFF_LIST) & {r["lead_id"] for r in out["rows"]}
-    # connected today (CL-X8) is counted; the removed lead (CL-X7) is not in anyone's scope
+    # connected today (T-CL-X8) is counted; the removed lead (T-CL-X7) is not in anyone's scope
     assert out["called_today"] == 1
 
 
 def test_facts_per_reason(conn, cl):
     rows = by_id(api(conn, cl, "pa_c1").call("call_list", p_all=True))
-    assert rows["CL-P1"]["facts"] == {"what": "Send the fee breakup in writing", "due": str(day(2)),
+    assert rows["T-CL-P1"]["facts"] == {"what": "Send the fee breakup in writing", "due": str(day(2)),
                                       "made_by": "advisor", "days": 2}
-    assert rows["CL-P2"]["facts"] == {"what": "decide on the batch", "due": str(day(1)), "made_by": "lead", "days": 1}
-    assert rows["CL-P4"]["facts"] == {"what": "Send the sample schedule", "due": str(TODAY), "made_by": "advisor",
+    assert rows["T-CL-P2"]["facts"] == {"what": "decide on the batch", "due": str(day(1)), "made_by": "lead", "days": 1}
+    assert rows["T-CL-P4"]["facts"] == {"what": "Send the sample schedule", "due": str(TODAY), "made_by": "advisor",
                                       "days": 0}
-    assert rows["CL-C1"]["facts"] == {"on": str(day(7))}
-    assert rows["CL-C6"]["facts"] == {"on": str(day(3))}
-    assert rows["CL-C4"]["facts"] == {"on": str(TODAY)}
-    assert rows["CL-S2"]["facts"] == {"on": str(day(7))}
-    assert rows["CL-S1"]["facts"] == {}
-    assert rows["CL-N1"]["facts"] == {"on": str(day(1))} and rows["CL-N3"]["facts"] == {}
-    assert rows["CL-K2"]["facts"] == {"days": 14} and rows["CL-K5"]["facts"] == {"days": 4}
-    k7 = rows["CL-K7"]["facts"]
+    assert rows["T-CL-C1"]["facts"] == {"on": str(day(7))}
+    assert rows["T-CL-C6"]["facts"] == {"on": str(day(3))}
+    assert rows["T-CL-C4"]["facts"] == {"on": str(TODAY)}
+    assert rows["T-CL-S2"]["facts"] == {"on": str(day(7))}
+    assert rows["T-CL-S1"]["facts"] == {}
+    assert rows["T-CL-N1"]["facts"] == {"on": str(day(1))} and rows["T-CL-N3"]["facts"] == {}
+    assert rows["T-CL-K2"]["facts"] == {"days": 14} and rows["T-CL-K5"]["facts"] == {"days": 4}
+    k7 = rows["T-CL-K7"]["facts"]
     assert k7["days"] == 3 and moment(k7["tried_at"]) == at(0, 10)
-    assert "tried_at" not in rows["CL-K1"]["facts"]
-    assert rows["CL-K1"]["status_bucket"] == "int" and rows["CL-K1"]["persona_code"] == "P04"
-    assert moment(rows["CL-K1"]["last_connected_at"]) == at(3)
-    assert rows["CL-N1"]["last_connected_at"] is None
+    assert "tried_at" not in rows["T-CL-K1"]["facts"]
+    assert rows["T-CL-K1"]["status_bucket"] == "int" and rows["T-CL-K1"]["persona_code"] == "P04"
+    assert moment(rows["T-CL-K1"]["last_connected_at"]) == at(3)
+    assert rows["T-CL-N1"]["last_connected_at"] is None
 
 
 def test_a_long_promise_is_cut_at_a_word(conn, cl):
@@ -339,8 +340,8 @@ def test_a_long_promise_is_cut_at_a_word(conn, cl):
             "each month and the sample schedule")
     out = api(conn, cl, "pa_c1").call(
         "call_list", p_all=True, rollback=True,
-        setup=[("update private.promise set what = %s where lead_id = 'CL-P1'", [long])])
-    what = by_id(out)["CL-P1"]["facts"]["what"]
+        setup=[("update private.promise set what = %s where lead_id = 'T-CL-P1'", [long])])
+    what = by_id(out)["T-CL-P1"]["facts"]["what"]
     assert len(what) <= 120 and what.endswith(chr(8230)) and long.startswith(what[:-1])
 
 
@@ -348,15 +349,15 @@ def test_a_holiday_moves_the_default_due_date(conn, cl):
     out = api(conn, cl, "pa_c1").call(
         "call_list", p_all=True, rollback=True,
         setup=[("update private.work_calendar set is_working_day = false where day = %s", [day(1)])])
-    assert "CL-P4" not in by_id(out)  # due 3 Dec now, and quiet for 20 days
+    assert "T-CL-P4" not in by_id(out)  # due 3 Dec now, and quiet for 20 days
 
 
 def test_a_promise_marked_not_needed_leaves_at_once(conn, cl):
     a = api(conn, cl, "pa_c1")
     out = a.call("call_list", p_all=True, rollback=True, setup=[(
         "insert into private.promise_mark (lead_id, promise_key, marked_by, mark) "
-        "values ('CL-P3', 'k1', %s, 'not_needed')", [uid("pa_c1")])])
-    assert "CL-P3" not in by_id(out)
+        "values ('T-CL-P3', 'k1', %s, 'not_needed')", [uid("pa_c1")])])
+    assert "T-CL-P3" not in by_id(out)
 
 
 def test_one_more_day_moves_leads_across_the_edges(conn, cl):
@@ -368,13 +369,55 @@ def test_one_more_day_moves_leads_across_the_edges(conn, cl):
         "call_list", p_all=True, rollback=True,
         setup=[("update private.app_flag set value = %s where name = 'clock_override'", [Jsonb(tomorrow)])])
     rows = by_id(out)
-    assert rows["CL-C1"]["reason"] == "cold" and rows["CL-S2"]["reason"] == "cold"
-    assert "CL-K2" not in rows
-    assert rows["CL-K3"]["reason"] == "cold" and rows["CL-K3"]["facts"]["days"] == 3
-    assert rows["CL-C5"]["reason"] == "followup_date"
-    assert rows["CL-P5"]["reason"] == "promise_mine_today"
-    assert "CL-X8" not in rows  # connected yesterday: 1 day, not going cold yet
-    assert "CL-K7" in rows and "tried_at" not in rows["CL-K7"]["facts"]
+    assert rows["T-CL-C1"]["reason"] == "cold" and rows["T-CL-S2"]["reason"] == "cold"
+    assert "T-CL-K2" not in rows
+    assert rows["T-CL-K3"]["reason"] == "cold" and rows["T-CL-K3"]["facts"]["days"] == 3
+    assert rows["T-CL-C5"]["reason"] == "followup_date"
+    assert rows["T-CL-P5"]["reason"] == "promise_mine_today"
+    assert "T-CL-X8" not in rows  # connected yesterday: 1 day, not going cold yet
+    assert "T-CL-K7" in rows and "tried_at" not in rows["T-CL-K7"]["facts"]
+
+
+def followup(lead_id: str, on: date, connected: datetime | None = None) -> list[tuple[str, list]]:
+    """Setup: a CRM follow-up date on a lead, and optionally its last connected call."""
+    out = [("update private.lead set followup_on = %s where lead_id = %s", [on, lead_id])]
+    if connected is not None:
+        out.append(("update private.lead set last_connected_at = %s, last_attempt_at = %s where lead_id = %s",
+                    [connected, connected, lead_id]))
+    return out
+
+
+def test_crm_dates_count_for_fourteen_days_and_until_a_call_connects(conn, cl):
+    a = api(conn, cl, "pa_c1")
+
+    def row(lead_id, setup):
+        return by_id(a.call("call_list", p_all=True, rollback=True, setup=setup)).get(lead_id)
+
+    # the review's case: a 120-day-old follow-up date, and a call connected yesterday: not in the
+    # group (connected yesterday is not going cold either, so the lead is off the list)
+    assert row("T-CL-K5", followup("T-CL-K5", day(120), at(1))) is None
+    # the same old date without that call: still not a callback, the lead is simply going cold
+    assert row("T-CL-K5", followup("T-CL-K5", day(120)))["reason"] == "cold"
+    # with the last connected call 20 days ago: 13 days ago is in the group, 14 is the last day, 15
+    # falls through (and 20 days quiet is past going cold, so off the list)
+    assert row("T-CL-K5", followup("T-CL-K5", day(13), at(20)))["facts"] == {"on": str(day(13))}
+    assert row("T-CL-K5", followup("T-CL-K5", day(14), at(20)))["reason"] == "followup_date"
+    assert row("T-CL-K5", followup("T-CL-K5", day(15), at(20))) is None
+    # K5's own last call (4 days ago) came after a 13-day-old date: answered, so it is going cold
+    assert row("T-CL-K5", followup("T-CL-K5", day(13)))["reason"] == "cold"
+    # a call connected on the date itself answers it; one connected the day before does not
+    assert row("T-CL-P5", followup("T-CL-P5", day(5), at(5, 16)))["reason"] == "cold"  # answered: 5 days quiet
+    assert row("T-CL-P5", followup("T-CL-P5", day(5), at(6)))["reason"] == "followup_date"
+    # the same rules for a "call later" lead's re-contact date
+    later = "update private.lead set recontact_on = %s, last_connected_at = %s where lead_id = 'T-CL-C6'"
+    assert row("T-CL-C6", [(later, [day(13), at(20)])])["reason"] == "recontact_date"
+    assert row("T-CL-C6", [(later, [day(15), at(20)])]) is None  # "call later": never going cold
+    assert row("T-CL-C6", [(later, [day(3), at(3)])]) is None  # connected on the date
+    # inside the group the earliest date comes first
+    both = followup("T-CL-K5", day(12), at(20)) + followup("T-CL-K6", day(2))
+    out = a.call("call_list", p_all=True, rollback=True, setup=both)
+    callbacks = [r["lead_id"] for r in out["rows"] if r["group"] == "callback"]
+    assert callbacks.index("T-CL-K5") < callbacks.index("T-CL-C1") < callbacks.index("T-CL-K6")
 
 
 def test_the_cap_and_p_all(conn, cl):
@@ -394,57 +437,59 @@ def test_the_cap_and_p_all(conn, cl):
 
 def test_a_tick_takes_the_lead_off_at_once_and_back_the_next_day(conn, cl):
     a = api(conn, cl, "pa_c1")
-    marked = a.call("call_list_mark", p_lead_id="CL-K1", p_done=True)
-    assert marked == {"ok": True, "lead_id": "CL-K1", "done": True, "day": str(TODAY), "called_today": 2}
+    marked = a.call("call_list_mark", p_lead_id="T-CL-K1", p_done=True)
+    assert marked == {"ok": True, "lead_id": "T-CL-K1", "done": True, "day": str(TODAY), "called_today": 2}
     out = a.call("call_list", p_all=True)
-    assert "CL-K1" not in by_id(out) and out["called_today"] == 2 and out["total"] == len(ORDER) - 1
+    assert "T-CL-K1" not in by_id(out) and out["called_today"] == 2 and out["total"] == len(ORDER) - 1
     # ticking again changes nothing
-    assert a.call("call_list_mark", p_lead_id="CL-K1", p_done=True)["called_today"] == 2
+    assert a.call("call_list_mark", p_lead_id="T-CL-K1", p_done=True)["called_today"] == 2
     # the next IST day it is back, because the rules still put it there
     tomorrow = datetime.combine(day(-1), time(9, 0), IST).isoformat()
     nxt = a.call("call_list", p_all=True, rollback=True,
                  setup=[("update private.app_flag set value = %s where name = 'clock_override'", [Jsonb(tomorrow)])])
-    assert by_id(nxt)["CL-K1"]["facts"]["days"] == 4
+    assert by_id(nxt)["T-CL-K1"]["facts"]["days"] == 4
     # taking the tick back returns it today
-    assert a.call("call_list_mark", p_lead_id="CL-K1", p_done=False)["called_today"] == 1
-    assert "CL-K1" in by_id(a.call("call_list", p_all=True))
+    assert a.call("call_list_mark", p_lead_id="T-CL-K1", p_done=False)["called_today"] == 1
+    assert "T-CL-K1" in by_id(a.call("call_list", p_all=True))
 
 
 def test_ticks_follow_the_users_email_not_the_stored_person_link(conn, cl):
     a = api(conn, cl, "pa_c1")
-    a.call("call_list_mark", p_lead_id="CL-K1", p_done=True)
+    a.call("call_list_mark", p_lead_id="T-CL-K1", p_done=True)
     out = a.call("call_list", p_all=True, rollback=True,
                  setup=[("update private.app_user set person_id = null where user_id = %s", [uid("pa_c1")])])
-    assert "CL-K1" not in by_id(out) and out["called_today"] == 2
+    assert "T-CL-K1" not in by_id(out) and out["called_today"] == 2
 
 
-def test_a_manager_sees_the_advisors_ticks_and_their_own_do_not_change_that_list(conn, cl):
+def test_a_manager_sees_the_advisors_ticks_and_cannot_tick_their_leads(conn, cl, as_user):
     a = api(conn, cl, "pa_c1")
     mgr = api(conn, cl, "mgr_c")
     pa = cl["ids"]["pa_c1"]
-    a.call("call_list_mark", p_lead_id="CL-K1", p_done=True)
+    a.call("call_list_mark", p_lead_id="T-CL-K1", p_done=True)
     seen = mgr.call("call_list", p_pa=pa, p_all=True)
-    assert "CL-K1" not in by_id(seen) and seen["called_today"] == 2
-    # the manager's own tick is the manager's: the advisor's list keeps the lead
-    assert mgr.call("call_list_mark", p_lead_id="CL-K5", p_done=True)["called_today"] == 0
-    assert "CL-K5" in by_id(a.call("call_list", p_all=True))
-    assert "CL-K5" in by_id(mgr.call("call_list", p_pa=pa, p_all=True))
+    assert "T-CL-K1" not in by_id(seen) and seen["called_today"] == 2
+    # a tick is the owner's: anyone else, in scope or not, gets not_found and nothing is stored
+    for who in (mgr, as_user("leader"), as_user("admin")):
+        expect_error("not_found", who.call, "call_list_mark", p_lead_id="T-CL-K5", p_done=True)
+        expect_error("not_found", who.call, "call_list_mark", p_lead_id="T-CL-K1", p_done=False)
+    assert "T-CL-K5" in by_id(a.call("call_list", p_all=True))
+    assert "T-CL-K1" not in by_id(a.call("call_list", p_all=True))
 
 
 def test_mark_arguments_and_scope(conn, cl, as_user):
     a = api(conn, cl, "pa_c1")
     expect_error("invalid_argument", a.call, "call_list_mark", p_lead_id="bad id!", p_done=True)
-    expect_error("invalid_argument", a.call, "call_list_mark", p_lead_id="CL-K1", p_done=None)
-    expect_error("not_found", a.call, "call_list_mark", p_lead_id="CL-NONE", p_done=True)
-    expect_error("not_found", a.call, "call_list_mark", p_lead_id="CL-X7", p_done=True)  # removed
-    expect_error("not_found", as_user("pa_a1").call, "call_list_mark", p_lead_id="CL-K1", p_done=True)
-    expect_error("not_found", api(conn, cl, "pa_c2").call, "call_list_mark", p_lead_id="CL-K1", p_done=True)
+    expect_error("invalid_argument", a.call, "call_list_mark", p_lead_id="T-CL-K1", p_done=None)
+    expect_error("not_found", a.call, "call_list_mark", p_lead_id="T-CL-NONE", p_done=True)
+    expect_error("not_found", a.call, "call_list_mark", p_lead_id="T-CL-X7", p_done=True)  # removed
+    expect_error("not_found", as_user("pa_a1").call, "call_list_mark", p_lead_id="T-CL-K1", p_done=True)
+    expect_error("not_found", api(conn, cl, "pa_c2").call, "call_list_mark", p_lead_id="T-CL-K1", p_done=True)
 
 
 def test_mark_is_refused_in_maintenance(conn, cl):
     err = expect_error("maintenance", api(conn, cl, "pa_c1").call, "call_list_mark", rollback=True,
                        setup=[("update private.app_flag set value = 'true' where name = 'maintenance'", [])],
-                       p_lead_id="CL-K1", p_done=True)
+                       p_lead_id="T-CL-K1", p_done=True)
     assert err.sqlstate == "55000"
 
 
@@ -460,7 +505,7 @@ def test_who_may_open_whose_list(conn, cl, as_user, world):
     expect_error("not_found", a.call, "call_list", p_pa=ids["pa_c2"])
     mgr = api(conn, cl, "mgr_c")
     assert order(mgr.call("call_list", p_pa=ids["pa_c1"], p_all=True)) == ORDER
-    assert [r["lead_id"] for r in mgr.call("call_list", p_pa=ids["pa_c2"])["rows"]] == ["CL-B1"]
+    assert [r["lead_id"] for r in mgr.call("call_list", p_pa=ids["pa_c2"])["rows"]] == ["T-CL-B1"]
     expect_error("not_found", mgr.call, "call_list", p_pa=world.person_ids["pa_a1"])
     expect_error("not_found", as_user("mgr_a").call, "call_list", p_pa=ids["pa_c1"])
     leader = as_user("leader")
@@ -491,7 +536,7 @@ def test_the_team_table(conn, cl, as_user):
     assert team["totals"] == {"to_call": len(ORDER) + 1, "overdue_promises": 3, "buying_signals": 2,
                               "connected_today": 1, "called_today": 1}
     # a tick counts as called today
-    api(conn, cl, "pa_c2").call("call_list_mark", p_lead_id="CL-B1", p_done=True)
+    api(conn, cl, "pa_c2").call("call_list_mark", p_lead_id="T-CL-B1", p_done=True)
     again = mgr.call("call_list_team")
     assert again["rows"][1]["to_call"] == 0 and again["rows"][1]["top"] is None
     assert again["rows"][1]["called_today"] == 1 and again["totals"]["called_today"] == 2
@@ -563,13 +608,28 @@ def test_the_team_table_needs_a_pod_for_leadership_only(conn, cl, as_user):
     assert leader.call("call_list_team", p_pod="Pod Nowhere")["rows"] == []
 
 
+def test_a_pods_table_counts_only_that_pods_leads(conn, cl, as_user):
+    ids = cl["ids"]
+    moved = [("update private.lead set pod = 'Pod East' where lead_id in ('T-CL-K1', 'T-CL-X8')", [])]
+    leader = as_user("leader")
+    west = leader.call("call_list_team", p_pod=POD, rollback=True, setup=moved)
+    c1 = next(r for r in west["rows"] if r["person_id"] == ids["pa_c1"])
+    assert (c1["to_call"], c1["connected_today"], c1["called_today"]) == (len(ORDER) - 1, 0, 0)
+    east = leader.call("call_list_team", p_pod="Pod East", rollback=True, setup=moved)
+    assert [(r["person_id"], r["to_call"], r["connected_today"]) for r in east["rows"]] == [(ids["pa_c1"], 1, 1)]
+    assert east["rows"][0]["top"]["reason"] == "cold" and east["totals"]["to_call"] == 1
+    # a manager's table (no pod) still counts the advisor's whole list, as call_list(p_pa) does
+    mine = api(conn, cl, "mgr_c").call("call_list_team", rollback=True, setup=moved)
+    assert next(r for r in mine["rows"] if r["person_id"] == ids["pa_c1"])["to_call"] == len(ORDER)
+
+
 def test_a_lead_out_of_scope_is_not_found_in_the_brief(conn, cl, as_user):
-    expect_error("not_found", as_user("pa_a1").call, "lead_brief", p_lead_id="CL-BR")
-    expect_error("not_found", api(conn, cl, "pa_c2").call, "lead_brief", p_lead_id="CL-BR")
-    expect_error("not_found", api(conn, cl, "pa_c1").call, "lead_brief", p_lead_id="CL-X7")
-    expect_error("not_found", api(conn, cl, "pa_c1").call, "lead_brief", p_lead_id="CL-NONE")
+    expect_error("not_found", as_user("pa_a1").call, "lead_brief", p_lead_id="T-CL-BR")
+    expect_error("not_found", api(conn, cl, "pa_c2").call, "lead_brief", p_lead_id="T-CL-BR")
+    expect_error("not_found", api(conn, cl, "pa_c1").call, "lead_brief", p_lead_id="T-CL-X7")
+    expect_error("not_found", api(conn, cl, "pa_c1").call, "lead_brief", p_lead_id="T-CL-NONE")
     expect_error("invalid_argument", api(conn, cl, "pa_c1").call, "lead_brief", p_lead_id="bad id!")
-    assert api(conn, cl, "mgr_c").call("lead_brief", p_lead_id="CL-BR")["lead_id"] == "CL-BR"
+    assert api(conn, cl, "mgr_c").call("lead_brief", p_lead_id="T-CL-BR")["lead_id"] == "T-CL-BR"
 
 
 # ---------------------------------------------------------------------------
@@ -582,20 +642,74 @@ def last_log(su, user_id):
                       "where user_id = %s order by id desc limit 1", [user_id]).fetchone()
 
 
-def test_one_access_log_row_per_call(conn, cl, su):
+def logs(su, key):
+    return su.execute("select action, lead_id, filters, rows_returned from private.access_log "
+                      "where user_id = %s order by id", [uid(key)]).fetchall()
+
+
+@pytest.fixture
+def fresh_logs(su, cl):
+    """The module's users start each test with no access-log rows."""
+    su.execute("delete from private.access_log where user_id = any (%s)", [[uid(k) for k in cl["ids"]]])
+    yield
+    su.execute("delete from private.access_log where user_id = any (%s)", [[uid(k) for k in cl["ids"]]])
+
+
+def test_lists_log_once_a_day_per_target_and_lead_reads_every_time(conn, cl, su, as_user, fresh_logs):
     ids = cl["ids"]
     a = api(conn, cl, "pa_c1")
-    a.call("call_list")
-    assert last_log(su, uid("pa_c1")) == ("list", None, {"fn": "call_list", "pa": ids["pa_c1"], "all": False}, 12)
+    for _ in range(3):  # background re-reads, the capped list and the full one: one row
+        a.call("call_list")
+        a.call("call_list", p_all=True)
+    a.call("call_list", p_pa=ids["pa_c1"])  # the same target named explicitly
     a.call("call_list_team")
-    assert last_log(su, uid("pa_c1")) == ("list", None, {"fn": "call_list_team", "pod": None}, 1)
-    a.call("lead_brief", p_lead_id="CL-BR")
-    assert last_log(su, uid("pa_c1")) == ("open_lead", "CL-BR", {"view": "brief"}, 1)
-    a.call("call_list_mark", p_lead_id="CL-K1", p_done=True)
-    assert last_log(su, uid("pa_c1")) == ("list", "CL-K1", {"fn": "call_list_mark", "done": True}, 1)
+    a.call("call_list_team")
+    assert logs(su, "pa_c1") == [("list", None, {"fn": "call_list", "pa": ids["pa_c1"]}, 12),
+                                 ("list", None, {"fn": "call_list_team", "pod": None}, 1)]
+    # every brief and every tick is logged (each is about one lead)
+    a.call("lead_brief", p_lead_id="T-CL-BR")
+    a.call("lead_brief", p_lead_id="T-CL-BR")
+    a.call("call_list_mark", p_lead_id="T-CL-K1", p_done=True)
+    a.call("call_list_mark", p_lead_id="T-CL-K1", p_done=False)
+    assert logs(su, "pa_c1")[2:] == [("open_lead", "T-CL-BR", {"view": "brief"}, 1)] * 2 + [
+        ("list", "T-CL-K1", {"fn": "call_list_mark", "done": True}, 1),
+        ("list", "T-CL-K1", {"fn": "call_list_mark", "done": False}, 1)]
+    # the rate limit still counts every read
     counts = dict(su.execute("select action, sum(n) from private.rate_counter where user_id = %s group by action",
                              [uid("pa_c1")]).fetchall())
-    assert counts == {"list": 2, "open": 1, "mark": 1}
+    assert counts == {"list": 9, "open": 2, "mark": 2}
+    # each target its own row: a manager's own list, two advisors' lists
+    mgr = api(conn, cl, "mgr_c")
+    for _ in range(2):
+        mgr.call("call_list", p_pa=ids["pa_c1"])
+        mgr.call("call_list", p_pa=ids["pa_c2"])
+        mgr.call("call_list")
+    assert [f for _a, _l, f, _n in logs(su, "mgr_c")] == [
+        {"fn": "call_list", "pa": ids["pa_c1"]}, {"fn": "call_list", "pa": ids["pa_c2"]},
+        {"fn": "call_list", "pa": ids["mgr_c"]}]
+    # leadership: one row per pod
+    leader = as_user("leader")
+    su.execute("delete from private.access_log where user_id = %s and filters ->> 'fn' = 'call_list_team'",
+               [uid("leader")])
+    before = len(logs(su, "leader"))
+    leader.call("call_list_team", p_pod=POD)
+    leader.call("call_list_team", p_pod=POD)
+    leader.call("call_list_team", p_pod="Pod Nowhere")
+    assert [f for _a, _l, f, _n in logs(su, "leader")[before:]] == [
+        {"fn": "call_list_team", "pod": POD}, {"fn": "call_list_team", "pod": "Pod Nowhere"}]
+    su.execute("delete from private.access_log where user_id = %s and filters ->> 'fn' = 'call_list_team'",
+               [uid("leader")])
+
+
+def test_a_new_ist_day_logs_again(conn, cl, su, fresh_logs):
+    a = api(conn, cl, "pa_c1")
+    a.call("call_list")
+    # the row as if written before today's IST midnight (the fixture clock's today)
+    su.execute("update private.access_log set at = %s where user_id = %s",
+               [datetime.combine(TODAY, time(0, 0), IST) - timedelta(minutes=1), uid("pa_c1")])
+    a.call("call_list")
+    a.call("call_list")
+    assert len(logs(su, "pa_c1")) == 2
 
 
 def test_next_refresh_follows_the_recorded_schedule(conn, cl):
@@ -618,15 +732,21 @@ def test_next_refresh_follows_the_recorded_schedule(conn, cl):
 # ---------------------------------------------------------------------------
 
 
-def brief(conn, cl, setup=None):
-    return api(conn, cl, "pa_c1").call("lead_brief", p_lead_id="CL-BR", rollback=True, setup=setup)
+FLAG_ON = ("update private.app_flag set value = 'true' where name = 'brief_peer_replies'", [])
+
+
+def brief(conn, cl, setup=None, flag=True):
+    """The brief of T-CL-BR in a rolled-back call; with the reply summaries switched on unless
+    flag is False (the migration seeds them off)."""
+    return api(conn, cl, "pa_c1").call("lead_brief", p_lead_id="T-CL-BR", rollback=True,
+                                       setup=([FLAG_ON] if flag else []) + list(setup or []))
 
 
 def test_the_brief_lines(conn, cl):
     out = brief(conn, cl)
     assert set(out) == BRIEF_KEYS
     assert (out["today"], out["lead_id"], out["persona_code"], out["persona_suggested"]) == (
-        str(TODAY), "CL-BR", PERSONA, None)
+        str(TODAY), "T-CL-BR", PERSONA, None)
     assert (out["status_bucket"], out["lead_status"], out["analysed"]) == ("ni", "Synthetic status ni", True)
     last = out["last_call"]
     assert moment(last["at"]) == at(5) and last["duration_ms"] == 20 * 60000
@@ -646,45 +766,45 @@ def test_last_call_fallbacks(conn, cl):
     # the latest connected call is not analysed: the summary of the call before, with its time
     out = brief(conn, cl, setup=[(
         "insert into private.call (call_id, lead_id, started_at, duration_ms, connected) "
-        "values ('CL-BR-c3', 'CL-BR', %s, 60000, true)", [at(1)])])
+        "values ('T-CL-BR-c3', 'T-CL-BR', %s, 60000, true)", [at(1)])])
     assert moment(out["last_call"]["at"]) == at(1) and out["last_call"]["duration_ms"] == 60000
     assert out["last_call"]["summary"] == "Talked through fees and the weekend batch"
     assert moment(out["last_call"]["summary_at"]) == at(5)
     # no line in the lead card: the call's own analysis summary
-    out = brief(conn, cl, setup=[("delete from private.lead_insight where lead_id = 'CL-BR'", [])])
+    out = brief(conn, cl, setup=[("delete from private.lead_insight where lead_id = 'T-CL-BR'", [])])
     assert out["last_call"]["summary"] == "Analysis summary two"
     # a long summary is cut at a word to 140 characters
     long = "Went through " + "the fee plan and the weekend batch " * 8
-    out = brief(conn, cl, setup=[("update private.call_analysis set card = %s where call_id = 'CL-BR-c2'",
+    out = brief(conn, cl, setup=[("update private.call_analysis set card = %s where call_id = 'T-CL-BR-c2'",
                                   [Jsonb({"summary": long})]),
-                                 ("delete from private.lead_insight where lead_id = 'CL-BR'", [])])
+                                 ("delete from private.lead_insight where lead_id = 'T-CL-BR'", [])])
     summary = out["last_call"]["summary"]
     assert len(summary) <= 140 and summary.endswith(chr(8230))
     # no summary anywhere: the call without one
-    out = brief(conn, cl, setup=[("delete from private.lead_insight where lead_id = 'CL-BR'", []),
-                                 ("delete from private.call_analysis where lead_id = 'CL-BR'", [])])
+    out = brief(conn, cl, setup=[("delete from private.lead_insight where lead_id = 'T-CL-BR'", []),
+                                 ("delete from private.call_analysis where lead_id = 'T-CL-BR'", [])])
     assert out["last_call"]["summary"] is None and out["last_call"]["summary_at"] is None
     assert out["analysed"] is False
 
 
 def test_a_lead_with_nothing_yet_falls_back_on_every_line(conn, cl):
-    out = api(conn, cl, "pa_c1").call("lead_brief", p_lead_id="CL-N1")
+    out = api(conn, cl, "pa_c1").call("lead_brief", p_lead_id="T-CL-N1")
     assert out["analysed"] is False and out["last_call"] is None and out["promise"] is None
     assert out["words"] == [] and out["expect"] is None
-    assert out["worked"] == {"theme": None, "playbook": None, "summary": None, "counts": None}
+    assert out["worked"] == {"theme": None, "playbook": None, "counts": None}  # the flag is off
 
 
 def test_expect_falls_back_in_order(conn, cl):
-    no_pushback = ("update private.objection_exchange set outcome = 'advanced' where lead_id = 'CL-BR'", [])
+    no_pushback = ("update private.objection_exchange set outcome = 'advanced' where lead_id = 'T-CL-BR'", [])
     out = brief(conn, cl, setup=[(
-        "update private.objection_exchange set outcome = 'unanswered' where exchange_id = 'CL-BR-x2'", [])])
+        "update private.objection_exchange set outcome = 'unanswered' where exchange_id = 'T-CL-BR-x2'", [])])
     assert out["expect"]["theme"] == THEME2 and out["expect"]["basis"] == "no_answer"
     assert out["expect"]["quote"] == "Will the batch suit me?" and out["expect"]["label"] == "Fixture objection eight"
-    note = ("update private.lead_insight set not_enrolled = %s where lead_id = 'CL-BR'",
+    note = ("update private.lead_insight set not_enrolled = %s where lead_id = 'T-CL-BR'",
             [Jsonb({"side": "lead", "lead_reason": THEME2, "confidence": "medium"})])
     out = brief(conn, cl, setup=[no_pushback, note])
     assert out["expect"]["theme"] == THEME2 and out["expect"]["basis"] == "not_enrolled"
-    low = ("update private.lead_insight set not_enrolled = %s where lead_id = 'CL-BR'",
+    low = ("update private.lead_insight set not_enrolled = %s where lead_id = 'T-CL-BR'",
            [Jsonb({"side": "lead", "lead_reason": THEME2, "confidence": "low"})])
     out = brief(conn, cl, setup=[no_pushback, low])
     # most raised: two objection items and one exchange on THEME against one exchange on THEME2
@@ -704,16 +824,18 @@ def test_a_playbook_line_comes_first_and_the_summary_stays_under_it(conn, cl):
     assert brief(conn, cl, setup=[draft])["worked"]["playbook"] is None
 
 
-def test_flag_off_gives_counts_instead_of_a_summary(conn, cl):
-    off = ("update private.app_flag set value = 'false' where name = 'brief_peer_replies'", [])
-    out = brief(conn, cl, setup=[off])
-    # 12 of the 32 enrolled peers raised the theme
-    assert out["worked"] == {"theme": THEME, "playbook": None, "summary": None,
-                             "counts": {"raised": 12, "enrolled": 32}}
+def test_flag_off_gives_no_summary_key_and_counts_instead(conn, cl):
+    out = brief(conn, cl, flag=False)
+    # no summary key at all; 12 of the 32 enrolled peers raised the theme
+    assert out["worked"] == {"theme": THEME, "playbook": None, "counts": {"raised": 12, "enrolled": 32}}
+    other = ("update private.app_flag set value = '\"yes\"' where name = 'brief_peer_replies'", [])
+    assert "summary" not in brief(conn, cl, setup=[other], flag=False)["worked"]  # only JSON true switches it on
 
 
-def test_the_flag_is_seeded_on(su):
-    assert su.execute("select value from private.app_flag where name = 'brief_peer_replies'").fetchone()[0] is True
+def test_the_flag_is_seeded_off(su):
+    assert su.execute("select value from private.app_flag where name = 'brief_peer_replies'").fetchone()[0] is False
+    up = UP.read_text(encoding="utf-8")
+    assert "values ('brief_peer_replies', 'false'::jsonb)" in up
 
 
 def test_group_and_cell_minimums(conn, cl):
@@ -729,18 +851,46 @@ def test_group_and_cell_minimums(conn, cl):
     assert out["worked"]["summary"] == REPLY_OK
 
 
-def test_the_summary_filters(conn, cl, su):
-    ok = "select private.brief_summary_ok(%s)"
-    for bad in ("Offered a 10 point waiver", "A 5% waiver", "Fee in rupees", "Rs. off the plan", "Two lakh plan",
-                "A 2 crore team", "Priced in USD", chr(8377) + " plan", "Price in $", "Plan in " + chr(8364),
-                "", "   ", None):
-        assert su.execute(ok, [bad]).fetchone()[0] is not True, bad
-    for good in ("Walked through the weekend plan", "Set yours and hers side by side", "Across the course"):
-        assert su.execute(ok, [good]).fetchone()[0] is True, good
+REJECTED = {
+    "digits": ["Offered a 10 point waiver", "A 2 crore team", "Plan for " + chr(0x0967) + " month"],
+    "percent": ["A 5% waiver", "A fair percent off"],
+    "currency signs": [chr(8377) + " plan", "Price in $", "Plan in " + chr(8364), "Plan in " + chr(163)],
+    "currency and amount words": ["Fee in rupees", "Rs. off the plan", "Priced in USD", "Paid in INR",
+                                  "A small LPA bump", "Twenty thousand off the fee", "A hundred off"],
+    "spelled-out numbers": ["Two lakh plan", "Fifty percent of the fee can wait", "Gave them three options",
+                            "Twelve weeks of classes", "A plan for ninety learners"],
+    "ordinals": ["Their first batch", "The second instalment", "Twentieth of the month"],
+    "months": ["Told them the January batch suits their notice period", "Starts in Sept", "A Dec start",
+               "From march onwards"],
+    "weekdays": ["Agreed to speak again on Monday after their appraisal", "Call back on Thurs",
+                 "Weekend classes on Sat and Sun"],
+    "relative days": ["Will call back tomorrow", "Spoke yesterday", "Calling today"],
+    "at sign": ["Mailed the plan to the address @ their office", "Mailed the plan to someone@example.test"],
+    "links": ["See https://example.test/plan", "Shared www.example.test", "Shared example.com with them"],
+    "empty": ["", "   ", None],
+}
+
+
+@pytest.mark.parametrize("kind", sorted(REJECTED))
+def test_the_summary_filter_rejects(su, kind):
+    for text in REJECTED[kind]:
+        assert su.execute("select private.brief_summary_ok(%s)", [text]).fetchone()[0] is not True, text
+
+
+def test_the_summary_filter_keeps_plain_lines_and_the_chosen_reply_skips_rejected_ones(conn, cl, su):
+    for good in ("Walked through the weekend plan", "Set yours and hers side by side", "Across the course",
+                 REPLY_OK, "Explained how the plan fits a working week"):
+        assert su.execute("select private.brief_summary_ok(%s)", [good]).fetchone()[0] is True, good
     # only advanced exchanges: with the clean one set to pushback, the older clean one is chosen
     out = brief(conn, cl, setup=[(
         "update private.objection_exchange set outcome = 'pushback' where exchange_id = %s", [f"{PEERS[4]}-x"])])
     assert out["worked"]["summary"] == "An older clean reply that is never chosen"
+    # the review's example: a month and a weekday tied to another lead are never shown
+    example = "Told them the December batch starts after Diwali, on a Monday"
+    out = brief(conn, cl, setup=[("update private.objection_exchange set advisor_reply_summary = %s "
+                                  "where exchange_id = %s", [example, f"{PEERS[4]}-x"])])
+    assert out["worked"]["summary"] == "An older clean reply that is never chosen"
+    assert example not in json.dumps(out)
 
 
 def test_only_a_theme_the_lead_raised_gets_a_summary(su, cl):
@@ -750,11 +900,11 @@ def test_only_a_theme_the_lead_raised_gets_a_summary(su, cl):
                        "values (%s, %s, 'objection', 'OBJ_C09', 'Peer quote nine', 'fixture')", [f"{peer}-o9", peer])
         su.execute("update private.objection_exchange set objection_theme = 'OBJ_C09' where exchange_id = %s",
                    [f"{PEERS[4]}-x"])
-        reply = ("select private.brief_peer_reply('CL-BR', 'OBJ_C09', "
-                 "(select g.peers from private.brief_group('CL-BR', 30) as g))")
+        reply = ("select private.brief_peer_reply('T-CL-BR', 'OBJ_C09', "
+                 "(select g.peers from private.brief_group('T-CL-BR', 30) as g))")
         assert su.execute(reply).fetchone()[0] is None
         su.execute("insert into private.lead_item (item_id, lead_id, kind, category, quote, method) "
-                   "values ('CL-BR-o9', 'CL-BR', 'objection', 'OBJ_C09', 'My own words', 'fixture')")
+                   "values ('T-CL-BR-o9', 'T-CL-BR', 'objection', 'OBJ_C09', 'My own words', 'fixture')")
         assert su.execute(reply).fetchone()[0] == REPLY_OK
 
 
@@ -766,9 +916,9 @@ def test_the_group_is_the_chats_group(su, cl, world, p_min):
     with su.transaction(force_rollback=True):
         # a provisional lead (suggested persona), an erased peer, a prior customer, blank band
         su.execute("update private.lead_persona set persona_code = 'PROV', persona_suggested = %s "
-                   "where lead_id = 'CL-PEER-31'", [PERSONA])
-        su.execute("insert into private.erasure_suppression (lead_id, requested_by) values ('CL-PEER-30', 'test')")
-        su.execute("update private.lead set prior_customer = true where lead_id = 'CL-PEER-29'")
+                   "where lead_id = 'T-CL-PEER-31'", [PERSONA])
+        su.execute("insert into private.erasure_suppression (lead_id, requested_by) values ('T-CL-PEER-30', 'test')")
+        su.execute("update private.lead set prior_customer = true where lead_id = 'T-CL-PEER-29'")
         su.execute("update private.lead set experience_band = '  ' where lead_id = 'T-A1-002'")
         for lead_id in leads:
             basis = su.execute("select private.chat_basis(%s, %s)", [lead_id, p_min]).fetchone()[0]
@@ -796,13 +946,12 @@ def test_nothing_of_another_lead_but_the_one_summary(conn, cl):
     out = brief(conn, cl)
     text = json.dumps(out)
     assert REPLY_OK in text
-    for other in ("CL-PEER", "Peer quote", "Peer advisor turn", "2026-08", "Own advisor turn", "Own reply summary",
+    for other in ("T-CL-PEER", "Peer quote", "Peer advisor turn", "2026-08", "Own advisor turn", "Own reply summary",
                   *[reply for _o, reply in PEER_REPLIES if reply != REPLY_OK]):
         assert other not in text, other
-    # with the counts instead, still nothing of a peer
-    off = ("update private.app_flag set value = 'false' where name = 'brief_peer_replies'", [])
-    text = json.dumps(brief(conn, cl, setup=[off]))
-    assert "CL-PEER" not in text and "Peer" not in text and REPLY_OK not in text
+    # with the counts instead (the flag as seeded), still nothing of a peer
+    text = json.dumps(brief(conn, cl, flag=False))
+    assert "T-CL-PEER" not in text and "Peer" not in text and REPLY_OK not in text
 
 
 # ---------------------------------------------------------------------------
@@ -817,25 +966,25 @@ def signal(su, lead_id):
 
 def test_the_trigger_keeps_the_newest_call(su, cl):
     with su.transaction(force_rollback=True):
-        add_call(su, "CL-N2", "CL-T-1", at(6), card={"next_step": {"callback_on": str(day(2))},
+        add_call(su, "T-CL-N2", "T-CL-T-1", at(6), card={"next_step": {"callback_on": str(day(2))},
                                                      "price": {"discount_asks": [{"quote": "q"}]}})
-        assert signal(su, "CL-N2") == ("CL-T-1", day(2), True)
-        add_call(su, "CL-N2", "CL-T-2", at(4), card={"summary": "no keys"})  # newer call, no keys
-        assert signal(su, "CL-N2") == ("CL-T-2", None, False)
+        assert signal(su, "T-CL-N2") == ("T-CL-T-1", day(2), True)
+        add_call(su, "T-CL-N2", "T-CL-T-2", at(4), card={"summary": "no keys"})  # newer call, no keys
+        assert signal(su, "T-CL-N2") == ("T-CL-T-2", None, False)
         # re-analysing the older call never overwrites the newer one
         su.execute("insert into private.call_analysis (call_id, version, lead_id, card) values "
-                   "('CL-T-1', 2, 'CL-N2', %s)", [Jsonb({"price": {"discount_asks": [{"quote": "q"}]}})])
-        assert signal(su, "CL-N2") == ("CL-T-2", None, False)
+                   "('T-CL-T-1', 2, 'T-CL-N2', %s)", [Jsonb({"price": {"discount_asks": [{"quote": "q"}]}})])
+        assert signal(su, "T-CL-N2") == ("T-CL-T-2", None, False)
         # a new analysis of the newest call replaces it (update too)
-        su.execute("update private.call_analysis set card = %s where call_id = 'CL-T-2'",
+        su.execute("update private.call_analysis set card = %s where call_id = 'T-CL-T-2'",
                    [Jsonb({"next_step": {"callback_on": str(day(1))}})])
-        assert signal(su, "CL-N2") == ("CL-T-2", day(1), False)
+        assert signal(su, "T-CL-N2") == ("T-CL-T-2", day(1), False)
         # odd shapes give null and false, never an error
         for card in ({"next_step": "soon", "price": None}, {"next_step": {"callback_on": "2026-02-30"}},
                      {"next_step": {"callback_on": 20261201}, "price": {"discount_asks": "yes"}},
                      {"next_step": None, "price": {"discount_asks": []}}):
-            su.execute("update private.call_analysis set card = %s where call_id = 'CL-T-2'", [Jsonb(card)])
-            assert signal(su, "CL-N2") == ("CL-T-2", None, False), card
+            su.execute("update private.call_analysis set card = %s where call_id = 'T-CL-T-2'", [Jsonb(card)])
+            assert signal(su, "T-CL-N2") == ("T-CL-T-2", None, False), card
 
 
 def test_the_one_time_fill_matches_the_trigger(su, cl):
@@ -863,7 +1012,7 @@ def worker(su, statement):
 def test_prune_keeps_seven_days(su, cl):
     with su.transaction(force_rollback=True):
         for n in (8, 7, 0):
-            su.execute("insert into private.call_list_done (user_id, lead_id, day) values (%s, 'CL-K1', %s)",
+            su.execute("insert into private.call_list_done (user_id, lead_id, day) values (%s, 'T-CL-K1', %s)",
                        [uid("pa_c1"), day(n)])
         assert worker(su, "select worker.prune_call_list()") == {"call_list_done": 1}
         left = [r[0] for r in su.execute("select day from private.call_list_done order by day").fetchall()]
@@ -905,10 +1054,11 @@ def test_the_down_file_undoes_only_this_migration_and_the_up_file_restores_it(su
         assert su.execute("select count(*) from private.app_flag where name = 'brief_peer_replies'"
                           ).fetchone()[0] == 0
         after_down = shape()
-        assert after_down[0] == before[0] - 17 and after_down[1] == before[1] - 2 and after_down[2] == before[2] - 1
+        assert after_down[0] == before[0] - 18 and after_down[1] == before[1] - 2 and after_down[2] == before[2] - 1
         # the analyses stay, and a new one writes no signal
-        add_call(su, "CL-N2", "CL-T-9", at(1), card={"summary": "after down"})
+        add_call(su, "T-CL-N2", "T-CL-T-9", at(1), card={"summary": "after down"})
         su.execute(UP.read_text(encoding="utf-8"))
         assert shape() == before
-        assert signal(su, "CL-N2") == ("CL-T-9", None, False)  # the one-time fill picked it up
-        assert su.execute("select value from private.app_flag where name = 'brief_peer_replies'").fetchone()[0] is True
+        assert signal(su, "T-CL-N2") == ("T-CL-T-9", None, False)  # the one-time fill picked it up
+        assert su.execute("select value from private.app_flag where name = 'brief_peer_replies'").fetchone()[0] \
+            is False

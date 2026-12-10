@@ -3,10 +3,11 @@
  * read in 30 seconds. Last call, Open promise, Their words, Expect, What worked; then "Open lead"
  * (the one accent on Home), "Next lead" and "Called". Longer text sits behind "more"; the lead's
  * own quotes are never cut (the API picks only short ones). From other leads the brief shows only
- * what the API returns for "What worked": an approved playbook line, one summarised advisor
- * reply, or counts, each labelled. Escape closes it and focus returns to the row.
+ * what the API returns for "What worked": an approved playbook line, one summarised advisor reply
+ * (absent while that is switched off) and counts, each with its own label; any of them may be
+ * missing, and with none the line says so. Escape closes it and focus returns to the row.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useLeadBrief } from "../../api/callList";
 import { usePersonaNames, useTaxonomyLabels } from "../../api/queries";
@@ -20,7 +21,7 @@ import { BUCKET_LABEL } from "../../lib/labels";
 import { useWritesPaused } from "../../state/writeGate";
 import { leadHref } from "../leads/cells";
 
-/** Characters a line shows before "more" (design 3). */
+/** Characters a line shows before "more". */
 export const LIMITS = { last_call: 140, promise: 120, expect: 120, worked: 140 } as const;
 
 export const WORKED_NOTE = {
@@ -87,10 +88,32 @@ export function Clamp({ text, limit }: { text: string; limit: number }) {
   );
 }
 
+/**
+ * "What worked": the playbook line first, then one advisor reply summary, then the counts, each
+ * with its own label. Any of them may be missing; with none the line says there is not enough yet.
+ */
+function WorkedLine({ w, counts }: { w: LeadBriefWorked; counts: string | null }) {
+  const parts: { key: string; text: ReactNode; note: string }[] = [];
+  if (w.playbook) parts.push({ key: "p", text: <Clamp text={w.playbook} limit={LIMITS.worked} />, note: WORKED_NOTE.playbook });
+  if (w.summary) parts.push({ key: "s", text: <Clamp text={w.summary} limit={LIMITS.worked} />, note: WORKED_NOTE.summary });
+  if (counts) parts.push({ key: "c", text: counts, note: WORKED_NOTE.counts });
+  if (!parts.length) return <>Not enough enrolled leads like this one yet.</>;
+  return (
+    <>
+      {parts.map((p, i) => (
+        <div key={p.key} className={i ? "bf-sum" : undefined}>
+          {p.text}
+          <span className="cs">{p.note}</span>
+        </div>
+      ))}
+    </>
+  );
+}
+
 function BriefBody({ b }: { b: LeadBrief }) {
   const { labels } = useTaxonomyLabels();
   const ex = expectParts(b.expect, labels);
-  const w = b.worked;
+  const w: LeadBriefWorked = b.worked ?? { theme: null, playbook: null, counts: null };
   const counts = countsLine(w, labels);
   return (
     <dl className="kv" data-testid="brief-lines">
@@ -136,28 +159,7 @@ function BriefBody({ b }: { b: LeadBrief }) {
       <div>
         <dt>What worked</dt>
         <dd>
-          {w.playbook ? (
-            <>
-              <Clamp text={w.playbook} limit={LIMITS.worked} />
-              <span className="cs">{WORKED_NOTE.playbook}</span>
-            </>
-          ) : null}
-          {w.summary ? (
-            <div className={w.playbook ? "bf-sum" : undefined}>
-              <Clamp text={w.summary} limit={LIMITS.worked} />
-              <span className="cs">{WORKED_NOTE.summary}</span>
-            </div>
-          ) : null}
-          {!w.playbook && !w.summary ? (
-            counts ? (
-              <>
-                {counts}
-                <span className="cs">{WORKED_NOTE.counts}</span>
-              </>
-            ) : (
-              "Not enough enrolled leads like this one yet."
-            )
-          ) : null}
+          <WorkedLine w={w} counts={counts} />
         </dd>
       </div>
     </dl>

@@ -17,8 +17,9 @@ drop function private.brief_counts(text[], text);
 drop function private.brief_peer_reply(text, text, text[]);
 drop function private.brief_group(text, integer);
 drop function private.brief_raised(text[], text);
-drop function private.call_list_called(private.access_ctx, date, bigint[]);
-drop function private.call_list_rows(private.access_ctx, date, bigint[]);
+drop function private.call_list_called(private.access_ctx, date, bigint[], text);
+drop function private.call_list_rows(private.access_ctx, date, bigint[], text);
+drop function private.log_list_once(private.access_ctx, jsonb, integer);
 
 drop trigger call_analysis_lead_signal on private.call_analysis;
 drop function private.lead_signal_from_analysis();

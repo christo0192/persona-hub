@@ -1,10 +1,10 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { AppError } from "../../api/errors";
 import type { CallList } from "../../api/types";
 import { CL_BRIEF, CL_NONE, CL_PERSONAS, CL_ROWS, CL_TWO, clList, clListAll } from "../../test/callListFixtures";
 import { fakeApi, renderApp, type Handlers } from "../../test/fakes";
-import { groupRows, lastCallText, shownWords } from "./CallList";
+import { groupRows, lastCallText, refreshWords, shownWords } from "./CallList";
 import { wordCount } from "../../lib/callReasons";
 
 beforeAll(() => {
@@ -55,12 +55,12 @@ describe("today's call list", () => {
     const heads = Array.from(card().querySelectorAll("tr.grp th")).map((th) => th.textContent);
     expect(heads).toEqual(["Promises", "Asked to be called", "Buying signals", "New leads", "Going cold"]);
     expect(dataRows().map((r) => r.cells[0]?.textContent)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]);
-    expect(rowFor("104208317764")).toHaveTextContent("Your promise is overdue: send the fee breakup");
-    expect(rowFor("104208291530")).toHaveTextContent("They said they would decide by Monday, 7 Dec");
-    expect(rowFor("104208259871")).toHaveTextContent("Tried 11:40 today");
-    expect(rowFor("104208377410")).toHaveTextContent("Not analysed yet");
-    expect(rowFor("104208377410")).toHaveTextContent("No call yet");
-    expect(within(rowFor("104208317764")!).getByText("Pay-gap climber")).toBeInTheDocument();
+    expect(rowFor("SYN-000301")).toHaveTextContent("Your promise is overdue: send the fee breakup");
+    expect(rowFor("SYN-000302")).toHaveTextContent("They said they would decide by Monday, 7 Dec");
+    expect(rowFor("SYN-000312")).toHaveTextContent("Tried 11:40 today");
+    expect(rowFor("SYN-000307")).toHaveTextContent("Not analysed yet");
+    expect(rowFor("SYN-000307")).toHaveTextContent("No call yet");
+    expect(within(rowFor("SYN-000301")!).getByText("Pay-gap climber")).toBeInTheDocument();
     expect(within(card()).getAllByRole("columnheader").map((h) => h.textContent)).toEqual(["#Rank", "Lead ID", "Why call now", "Persona", "Last call", "Mark as called"]);
   });
 
@@ -106,18 +106,18 @@ describe("today's call list", () => {
       return mark(fn, a);
     };
     await loaded();
-    fireEvent.click(within(card()).getByRole("button", { name: "Mark lead 104208317764 as called today" }));
+    fireEvent.click(within(card()).getByRole("button", { name: "Mark lead SYN-000301 as called today" }));
     // gone before the database has answered
-    await waitFor(() => expect(rowFor("104208317764")).toBeNull());
+    await waitFor(() => expect(rowFor("SYN-000301")).toBeNull());
     expect(ticked.size).toBe(0);
     expect(screen.getByTestId("calls-today-foot")).toHaveTextContent("11 of 14 shown, in order. Called today: 5.");
-    expect(screen.getByTestId("calls-today-foot")).toHaveTextContent("Marked 104208317764 as called.");
+    expect(screen.getByTestId("calls-today-foot")).toHaveTextContent("Marked SYN-000301 as called.");
     await act(async () => release());
-    await waitFor(() => expect(ticked.has("104208317764")).toBe(true));
+    await waitFor(() => expect(ticked.has("SYN-000301")).toBe(true));
     const undo = within(card()).getByRole("button", { name: "Undo" });
     await waitFor(() => expect(undo).toBeEnabled());
     fireEvent.click(undo);
-    await waitFor(() => expect(rowFor("104208317764")).not.toBeNull());
+    await waitFor(() => expect(rowFor("SYN-000301")).not.toBeNull());
     expect(ticked.size).toBe(0);
     expect(api.calls.filter((c) => c === "call_list_mark")).toHaveLength(2);
   });
@@ -129,9 +129,9 @@ describe("today's call list", () => {
       },
     });
     await loaded();
-    fireEvent.click(within(card()).getByRole("button", { name: "Mark lead 104208291530 as called today" }));
-    expect(await within(card()).findByRole("alert")).toHaveTextContent("Not saved for 104208291530.");
-    expect(rowFor("104208291530")).not.toBeNull();
+    fireEvent.click(within(card()).getByRole("button", { name: "Mark lead SYN-000302 as called today" }));
+    expect(await within(card()).findByRole("alert")).toHaveTextContent("Not saved for SYN-000302.");
+    expect(rowFor("SYN-000302")).not.toBeNull();
     expect(dataRows()).toHaveLength(12);
   });
 
@@ -139,72 +139,154 @@ describe("today's call list", () => {
     home();
     await loaded();
     expect(screen.getByText("My persona mix")).toBeInTheDocument();
-    fireEvent.click(rowFor("104208355102")!.cells[2]!);
+    fireEvent.click(rowFor("SYN-000303")!.cells[2]!);
     const panel = await screen.findByTestId("brief-panel");
-    expect(within(panel).getByRole("heading", { level: 2 })).toHaveTextContent("Before you call 104208355102");
+    expect(within(panel).getByRole("heading", { level: 2 })).toHaveTextContent("Before you call SYN-000303");
     expect(screen.queryByText("My persona mix")).not.toBeInTheDocument();
-    expect(rowFor("104208355102")).toHaveClass("on");
-    expect(openButton("104208355102")).toHaveAttribute("aria-expanded", "true");
+    expect(rowFor("SYN-000303")).toHaveClass("on");
+    expect(openButton("SYN-000303")).toHaveAttribute("aria-expanded", "true");
     expect(document.activeElement).toBe(within(panel).getByRole("heading", { level: 2 }));
     fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => expect(screen.queryByTestId("brief-panel")).not.toBeInTheDocument());
-    expect(document.activeElement).toBe(openButton("104208355102"));
+    expect(document.activeElement).toBe(openButton("SYN-000303"));
     expect(screen.getByText("My persona mix")).toBeInTheDocument();
   });
 
   it("is usable by keyboard: each row's lead ID is a button that opens and closes the brief", async () => {
     home();
     await loaded();
-    const btn = openButton("104208340018");
+    const btn = openButton("SYN-000304");
     expect(btn.tagName).toBe("BUTTON");
     btn.focus();
     fireEvent.click(btn); // Enter or Space on a native button
-    expect(await screen.findByTestId("brief-panel")).toHaveTextContent("Before you call 104208340018");
+    expect(await screen.findByTestId("brief-panel")).toHaveTextContent("Before you call SYN-000304");
     fireEvent.click(within(screen.getByTestId("brief-panel")).getByRole("button", { name: "Close the brief" }));
     await waitFor(() => expect(screen.queryByTestId("brief-panel")).not.toBeInTheDocument());
-    expect(document.activeElement).toBe(openButton("104208340018"));
+    expect(document.activeElement).toBe(openButton("SYN-000304"));
   });
 
   it("'Next lead' moves down the list in rank order and stops at the end", async () => {
     const { api } = home({ call_list: () => clList(CL_ROWS.slice(0, 3)) });
     await loaded();
-    fireEvent.click(openButton("104208317764"));
+    fireEvent.click(openButton("SYN-000301"));
     const panel = await screen.findByTestId("brief-panel");
     const next = within(panel).getByRole("button", { name: "Next lead" });
     fireEvent.click(next);
-    await waitFor(() => expect(panel).toHaveTextContent("Before you call 104208291530"));
-    expect(rowFor("104208291530")).toHaveClass("on");
+    await waitFor(() => expect(panel).toHaveTextContent("Before you call SYN-000302"));
+    expect(rowFor("SYN-000302")).toHaveClass("on");
     fireEvent.click(next);
-    await waitFor(() => expect(panel).toHaveTextContent("Before you call 104208355102"));
+    await waitFor(() => expect(panel).toHaveTextContent("Before you call SYN-000303"));
     expect(next).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(next);
-    expect(panel).toHaveTextContent("Before you call 104208355102");
+    expect(panel).toHaveTextContent("Before you call SYN-000303");
     expect(api.calls.filter((c) => c === "lead_brief")).toHaveLength(3);
   });
 
   it("'Called' in the brief ticks the lead and moves to the next one", async () => {
     home();
     await loaded();
-    fireEvent.click(openButton("104208317764"));
+    fireEvent.click(openButton("SYN-000301"));
     const panel = await screen.findByTestId("brief-panel");
-    fireEvent.click(within(panel).getByRole("button", { name: "Mark lead 104208317764 as called today" }));
-    await waitFor(() => expect(panel).toHaveTextContent("Before you call 104208291530"));
-    await waitFor(() => expect(rowFor("104208317764")).toBeNull());
+    fireEvent.click(within(panel).getByRole("button", { name: "Mark lead SYN-000301 as called today" }));
+    await waitFor(() => expect(panel).toHaveTextContent("Before you call SYN-000302"));
+    await waitFor(() => expect(rowFor("SYN-000301")).toBeNull());
   });
 
-  it("shows loading, then an error with a working retry", async () => {
+  it("stays calm when the list cannot be read (an older database), with a working retry", async () => {
     let fail = true;
     home({
       call_list: () => {
-        if (fail) throw new AppError("network");
+        // PostgREST's answer for a function the database does not have
+        if (fail) throw new AppError("server", { code: "PGRST202", status: 404 });
         return clList();
       },
     });
-    expect(await within(await screen.findByTestId("calls-today")).findByText("Cannot reach Persona Hub")).toBeInTheDocument();
+    const c = await screen.findByTestId("calls-today");
+    expect(await within(c).findByText("The call list is not available right now")).toBeInTheDocument();
+    expect(c).not.toHaveTextContent("Something went wrong");
+    // the rest of Home still works, and the tile does not pass the older count off as the list's
+    expect(screen.getByText("My persona mix")).toBeInTheDocument();
+    const tile = screen.getByTestId("stat-calls-today");
+    await waitFor(() => expect(tile).toHaveTextContent("Leads with something due"));
+    expect(tile).not.toHaveTextContent("Calls to make today");
+    expect(tile).toHaveAttribute("href", expect.stringContaining("/leads"));
     fail = false;
     fireEvent.click(within(card()).getByRole("button", { name: "Try again" }));
     await loaded();
     expect(dataRows()).toHaveLength(12);
+    expect(screen.getByTestId("stat-calls-today")).toHaveTextContent("Calls to make today");
+  });
+
+  it("keeps a loaded list when a re-read fails, and says so quietly", async () => {
+    let fail = false;
+    home({
+      call_list: () => {
+        if (fail) throw new AppError("server", { status: 500 });
+        return clList();
+      },
+    });
+    await loaded();
+    fail = true;
+    fireEvent.click(within(card()).getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByTestId("calls-today-foot")).toHaveTextContent("Could not refresh; showing the list as last read."));
+    expect(dataRows()).toHaveLength(12);
+    expect(screen.getByTestId("stat-calls-today-value")).toHaveTextContent("15");
+  });
+
+  it("reads the list once per page load, never on a timer, and again on 'Refresh'", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { api } = home();
+      await loaded();
+      await waitFor(() => expect(screen.getByTestId("stat-calls-today-value")).toHaveTextContent("15"));
+      const reads = () => api.calls.filter((c) => c === "call_list").length;
+      expect(reads()).toBe(1);
+      await act(async () => {
+        vi.advanceTimersByTime(30 * 60_000);
+      });
+      expect(reads()).toBe(1);
+      fireEvent.click(within(card()).getByRole("button", { name: "Refresh" }));
+      await waitFor(() => expect(reads()).toBe(2));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows 'Called' only on the signed-in person's own leads", async () => {
+    home({ call_list: () => clList(CL_ROWS.map((r, i) => (i % 2 ? { ...r, owner_person_id: 99 } : r))) });
+    await loaded();
+    expect(within(rowFor("SYN-000301")!).getByRole("button", { name: /as called today/ })).toBeInTheDocument();
+    expect(within(rowFor("SYN-000302")!).queryByRole("button", { name: /as called today/ })).not.toBeInTheDocument();
+    expect(rowFor("SYN-000302")!.cells).toHaveLength(6);
+    fireEvent.click(openButton("SYN-000302"));
+    const panel = await screen.findByTestId("brief-panel");
+    expect(within(panel).queryByRole("button", { name: /as called today/ })).not.toBeInTheDocument();
+  });
+
+  it("says 'Showing the first 200' when the API returns its most and the list is longer", async () => {
+    const many = Array.from({ length: 250 }, (_, i) => ({ ...CL_ROWS[14]!, lead_id: `SYN-${String(400 + i).padStart(6, "0")}`, rank: i + 1 }));
+    home({
+      call_list: (a) => {
+        const all = (a as { p_all?: boolean }).p_all;
+        return { ...clList(many), rows: many.slice(0, all ? 200 : 12), shown: all ? 200 : 12, total: 250 };
+      },
+    });
+    await loaded();
+    fireEvent.click(within(card()).getByRole("button", { name: "Show 238 more" }));
+    await waitFor(() => expect(dataRows()).toHaveLength(200));
+    expect(screen.getByTestId("calls-today-foot")).toHaveTextContent("Showing the first 200 of 250, in order.");
+    expect(within(card()).queryByRole("button", { name: /more$/ })).not.toBeInTheDocument();
+    expect(within(card()).getByRole("button", { name: "Show the first 12" })).toBeInTheDocument();
+  });
+
+  it("links the Home figure to the list on the page and moves focus to it", async () => {
+    const { router } = home();
+    await loaded();
+    const tile = screen.getByTestId("stat-calls-today");
+    expect(tile).toHaveAttribute("href", "/#calls-today");
+    fireEvent.click(tile);
+    await waitFor(() => expect(router.state.location.hash).toBe("#calls-today"));
+    await waitFor(() => expect(document.activeElement).toBe(document.getElementById("calls-today")));
   });
 
   it("shows a placeholder while the list loads", async () => {
@@ -226,6 +308,7 @@ describe("today's call list", () => {
     home({ call_list: () => CL_NONE });
     expect(await screen.findByText("No calls due today")).toBeInTheDocument();
     expect(card()).toHaveTextContent("Called today: 11. New work arrives with the next data refresh at 13:00.");
+    expect(within(card()).getByRole("button", { name: "Refresh" })).toBeInTheDocument();
     expect(card().querySelector("table")).toBeNull();
   });
 
@@ -257,6 +340,13 @@ describe("list helpers", () => {
     expect(shownWords(2, 2)).toBe("Both shown.");
     expect(shownWords(1, 1)).toBe("The one lead shown.");
     expect(shownWords(15, 15)).toBe("All 15 shown, in order.");
+    expect(shownWords(200, 250, true)).toBe("Showing the first 200 of 250, in order.");
+  });
+  it("words the next refresh: today, tomorrow, a later day, unknown", () => {
+    expect(refreshWords("2026-12-09T13:00:00+05:30", "2026-12-09")).toBe("New work arrives with the next data refresh at 13:00.");
+    expect(refreshWords("2026-12-10T09:00:00+05:30", "2026-12-09")).toBe("New work arrives with the next data refresh, tomorrow at 09:00.");
+    expect(refreshWords("2026-12-14T09:00:00+05:30", "2026-12-11")).toBe("New work arrives with the next data refresh, on 14 Dec at 09:00.");
+    expect(refreshWords(null, "2026-12-09")).toBe("New work arrives with the next data refresh.");
   });
   it("words the last call", () => {
     expect(lastCallText(CL_ROWS[11]!, "2026-12-09")).toBe("Tried 11:40 today");

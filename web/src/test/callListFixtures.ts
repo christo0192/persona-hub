@@ -20,21 +20,21 @@ function row(rank: number, spec: RowSpec): CallListRow {
 
 /** Fifteen leads in rank order: three promises, one callback, two buying signals, two new, seven going cold. */
 export const CL_ROWS: CallListRow[] = [
-  row(1, { lead_id: "104208317764", group: "promise", reason: "promise_mine_overdue", facts: { what: "Send the fee breakup", due: "2026-12-07", made_by: "advisor", days: 2 }, persona_code: "P04", last_connected_at: "2026-12-03T10:20:00+05:30" }),
-  row(2, { lead_id: "104208291530", group: "promise", reason: "promise_theirs_due", facts: { what: "decide", due: "2026-12-07", made_by: "lead", days: 2 }, persona_code: "P02", last_connected_at: "2026-12-02T15:10:00+05:30" }),
-  row(3, { lead_id: "104208355102", group: "promise", reason: "promise_mine_today", facts: { what: "share batch dates", due: CL_TODAY, made_by: "advisor", days: 0 }, persona_code: "P01", last_connected_at: "2026-12-08T11:00:00+05:30" }),
-  row(4, { lead_id: "104208340018", group: "callback", reason: "callback_asked", facts: { on: CL_TODAY }, persona_code: "P06", last_connected_at: "2026-12-07T17:45:00+05:30" }),
-  row(5, { lead_id: "104208362297", group: "signal", reason: "discount_asked", persona_code: "P03", status_bucket: "int", last_connected_at: "2026-12-08T12:30:00+05:30" }),
-  row(6, { lead_id: "104208301145", group: "signal", reason: "ready_to_enrol", facts: { on: "2026-12-04" }, persona_code: "P07", status_bucket: "int", last_connected_at: "2026-12-04T09:40:00+05:30" }),
-  row(7, { lead_id: "104208377410", group: "new", reason: "new_lead", facts: { on: "2026-12-08" }, status_bucket: "dcd" }),
-  row(8, { lead_id: "104208378052", group: "new", reason: "new_lead", facts: { on: "2026-12-07" }, status_bucket: "dcd" }),
-  row(9, { lead_id: "104208288617", group: "cold", reason: "cold", facts: { days: 4 }, persona_code: "P02", status_bucket: "int", last_connected_at: "2026-12-05T16:00:00+05:30" }),
-  row(10, { lead_id: "104208270934", group: "cold", reason: "cold", facts: { days: 8 }, persona_code: "PROV", persona_suggested: "P04", status_bucket: "fu", last_connected_at: "2026-12-01T13:00:00+05:30" }),
-  row(11, { lead_id: "104208266408", group: "cold", reason: "cold", facts: { days: 6 }, persona_code: "P05", status_bucket: "fu", last_connected_at: "2026-12-03T14:00:00+05:30" }),
-  row(12, { lead_id: "104208259871", group: "cold", reason: "cold", facts: { days: 5, tried_at: "2026-12-09T11:40:00+05:30" }, persona_code: "P01", status_bucket: "dcd", last_connected_at: "2026-12-04T10:00:00+05:30" }),
-  row(13, { lead_id: "104208251120", group: "cold", reason: "cold", facts: { days: 7 }, persona_code: "P03", status_bucket: "dcd", last_connected_at: "2026-12-02T10:00:00+05:30" }),
-  row(14, { lead_id: "104208248833", group: "cold", reason: "cold", facts: { days: 9 }, persona_code: "NCP", status_bucket: "dcd", last_connected_at: "2026-11-30T10:00:00+05:30" }),
-  row(15, { lead_id: "104208240017", group: "cold", reason: "cold", facts: { days: 12 }, persona_code: "P06", status_bucket: "dcd", last_connected_at: "2026-11-27T10:00:00+05:30" }),
+  row(1, { lead_id: "SYN-000301", group: "promise", reason: "promise_mine_overdue", facts: { what: "Send the fee breakup", due: "2026-12-07", made_by: "advisor", days: 2 }, persona_code: "P04", last_connected_at: "2026-12-03T10:20:00+05:30" }),
+  row(2, { lead_id: "SYN-000302", group: "promise", reason: "promise_theirs_due", facts: { what: "decide", due: "2026-12-07", made_by: "lead", days: 2 }, persona_code: "P02", last_connected_at: "2026-12-02T15:10:00+05:30" }),
+  row(3, { lead_id: "SYN-000303", group: "promise", reason: "promise_mine_today", facts: { what: "share batch dates", due: CL_TODAY, made_by: "advisor", days: 0 }, persona_code: "P01", last_connected_at: "2026-12-08T11:00:00+05:30" }),
+  row(4, { lead_id: "SYN-000304", group: "callback", reason: "callback_asked", facts: { on: CL_TODAY }, persona_code: "P06", last_connected_at: "2026-12-07T17:45:00+05:30" }),
+  row(5, { lead_id: "SYN-000305", group: "signal", reason: "discount_asked", persona_code: "P03", status_bucket: "int", last_connected_at: "2026-12-08T12:30:00+05:30" }),
+  row(6, { lead_id: "SYN-000306", group: "signal", reason: "ready_to_enrol", facts: { on: "2026-12-04" }, persona_code: "P07", status_bucket: "int", last_connected_at: "2026-12-04T09:40:00+05:30" }),
+  row(7, { lead_id: "SYN-000307", group: "new", reason: "new_lead", facts: { on: "2026-12-08" }, status_bucket: "dcd" }),
+  row(8, { lead_id: "SYN-000308", group: "new", reason: "new_lead", facts: { on: "2026-12-07" }, status_bucket: "dcd" }),
+  row(9, { lead_id: "SYN-000309", group: "cold", reason: "cold", facts: { days: 4 }, persona_code: "P02", status_bucket: "int", last_connected_at: "2026-12-05T16:00:00+05:30" }),
+  row(10, { lead_id: "SYN-000310", group: "cold", reason: "cold", facts: { days: 8 }, persona_code: "PROV", persona_suggested: "P04", status_bucket: "fu", last_connected_at: "2026-12-01T13:00:00+05:30" }),
+  row(11, { lead_id: "SYN-000311", group: "cold", reason: "cold", facts: { days: 6 }, persona_code: "P05", status_bucket: "fu", last_connected_at: "2026-12-03T14:00:00+05:30" }),
+  row(12, { lead_id: "SYN-000312", group: "cold", reason: "cold", facts: { days: 5, tried_at: "2026-12-09T11:40:00+05:30" }, persona_code: "P01", status_bucket: "dcd", last_connected_at: "2026-12-04T10:00:00+05:30" }),
+  row(13, { lead_id: "SYN-000313", group: "cold", reason: "cold", facts: { days: 7 }, persona_code: "P03", status_bucket: "dcd", last_connected_at: "2026-12-02T10:00:00+05:30" }),
+  row(14, { lead_id: "SYN-000314", group: "cold", reason: "cold", facts: { days: 9 }, persona_code: "NCP", status_bucket: "dcd", last_connected_at: "2026-11-30T10:00:00+05:30" }),
+  row(15, { lead_id: "SYN-000315", group: "cold", reason: "cold", facts: { days: 12 }, persona_code: "P06", status_bucket: "dcd", last_connected_at: "2026-11-27T10:00:00+05:30" }),
 ];
 
 export function clList(rows: CallListRow[] = CL_ROWS, over: Partial<CallList> = {}): CallList {
@@ -67,7 +67,7 @@ export const CL_TEAM: CallListTeam = {
 
 export const CL_BRIEF: LeadBrief = {
   today: CL_TODAY,
-  lead_id: "104208317764",
+  lead_id: "SYN-000301",
   persona_code: "P04",
   persona_suggested: null,
   status_bucket: "fu",
@@ -82,13 +82,14 @@ export const CL_BRIEF: LeadBrief = {
   promise: { made_by: "advisor", what: "send the fee breakup in writing", due: "2026-12-07", days_overdue: 2, more: 0 },
   words: ["Four years in the same pay band, I can't do a fifth.", "Weekends are the only time I have."],
   expect: { theme: "OBJ_C01", label: "Fees", quote: "It is a big amount to pay at one go.", basis: "pushback" },
-  worked: { theme: "OBJ_C01", playbook: "Show the monthly plan beside the raise they are aiming for.", summary: null, counts: null },
+  // the peer reply summary is absent while that is switched off (the default)
+  worked: { theme: "OBJ_C01", playbook: "Show the monthly plan beside the raise they are aiming for.", counts: null },
 };
 
 /** Nothing known yet: every line falls back. */
 export const CL_BRIEF_EMPTY: LeadBrief = {
   ...CL_BRIEF,
-  lead_id: "104208377410",
+  lead_id: "SYN-000307",
   persona_code: null,
   lead_status: null,
   status_bucket: "dcd",
@@ -97,7 +98,7 @@ export const CL_BRIEF_EMPTY: LeadBrief = {
   promise: null,
   words: [],
   expect: null,
-  worked: { theme: null, playbook: null, summary: null, counts: null },
+  worked: { theme: null, playbook: null, counts: null },
 };
 
 export const CL_PERSONAS: PersonasResult = {

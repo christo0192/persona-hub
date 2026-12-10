@@ -119,7 +119,7 @@ def test_a_failing_chat_step_never_fails_or_skips_the_nightly_prune(
 
 @pytest.mark.parametrize("chat", ["off", "on"])
 def test_the_call_list_prune_runs_last_on_its_own_whatever_the_chat_says(
-    monkeypatch: pytest.MonkeyPatch, chat: str
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, chat: str
 ) -> None:
     s = service({**BASE, "HUB_CHAT": chat, "HUB_MODEL_WEEKLY_MIN_LEFT_PCT": "33"},
                 chat_model=FakeModel(ok_result(answer())))  # fmt: skip
@@ -140,8 +140,11 @@ def test_the_call_list_prune_runs_last_on_its_own_whatever_the_chat_says(
         raise pg_errors.UndefinedFunction("worker.prune_call_list")
 
     monkeypatch.setattr(s, "prune_call_list", absent)
-    out = s.prune()
+    with caplog.at_level(logging.INFO):
+        out = s.prune()
     assert out["call_list_prune"] == "absent" and out["call_list_done"] == 0 and out["access_log"] == 3
+    assert "call list prune: skipped, worker.prune_call_list is not installed" in caplog.text
+    assert "call list prune: skipped, the chat functions" not in caplog.text
 
     def broken(conn: Any) -> dict[str, Any]:
         raise psycopg.OperationalError("the pooler went away")

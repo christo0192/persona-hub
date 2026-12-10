@@ -1208,8 +1208,11 @@ export interface LeadBriefWorked {
   theme: string | null;
   /** an active approved playbook line for this persona and theme */
   playbook: string | null;
-  /** one advisor reply summary from a similar enrolled lead (flag brief_peer_replies), no digits or amounts */
-  summary: string | null;
+  /**
+   * one advisor reply summary from a similar enrolled lead; the key is absent while the flag
+   * brief_peer_replies is off (as seeded); no digits, amounts, dates or links
+   */
+  summary?: string | null;
   /** counts when there is no playbook line and no summary: `raised` of `enrolled` enrolled leads like this one raised the theme */
   counts: { raised: number; enrolled: number } | null;
 }

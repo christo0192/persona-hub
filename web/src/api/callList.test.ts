@@ -3,7 +3,17 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { CL_ROWS, clList, clListAll } from "../test/callListFixtures";
-import { callListKeys, useCallList, useCallListTeam, useLeadBrief, useMarkCalled, withoutLead } from "./callList";
+import {
+  FOCUS_AFTER_MS,
+  callListKeys,
+  focusRefetch,
+  useCallList,
+  useCallListTeam,
+  useLeadBrief,
+  useMarkCalled,
+  useRefreshCallLists,
+  withoutLead,
+} from "./callList";
 import { setApiClient, type ApiClient } from "./client";
 import { AppError } from "./errors";
 import type { CallList } from "./types";
@@ -25,15 +35,47 @@ describe("query keys", () => {
     expect(callListKeys.list(12, true)).toEqual(["call_list", 12, "all"]);
     expect(callListKeys.list(12, true).slice(0, 2)).toEqual(callListKeys.person(12));
     expect(callListKeys.team(null)).toEqual(["call_list_team", "mine"]);
-    expect(callListKeys.brief("104208317764")).toEqual(["lead_brief", "104208317764"]);
+    expect(callListKeys.brief("SYN-000301")).toEqual(["lead_brief", "SYN-000301"]);
+  });
+});
+
+describe("no timer", () => {
+  it("re-reads on window focus only when the data is older than five minutes", () => {
+    const now = 10 * 60_000 + 1;
+    expect(focusRefetch({ state: { dataUpdatedAt: now - FOCUS_AFTER_MS - 1 } } as never, now)).toBe(true);
+    expect(focusRefetch({ state: { dataUpdatedAt: now - 60_000 } } as never, now)).toBe(false);
+    expect(focusRefetch({ state: { dataUpdatedAt: 0 } } as never, now)).toBe(false);
+  });
+
+  it("has no refetch interval on the list or the team table", async () => {
+    const { qc, wrapper } = setup((fn) => (fn === "call_list" ? clList() : { today: "2026-12-09", pod: null, totals: {}, rows: [] }));
+    const a = renderHook(() => useCallList(null), { wrapper });
+    const b = renderHook(() => useCallListTeam(null), { wrapper });
+    await waitFor(() => expect(a.result.current.isSuccess && b.result.current.isSuccess).toBe(true));
+    for (const q of qc.getQueryCache().getAll()) {
+      const opts = q.options as { refetchInterval?: unknown };
+      expect(opts.refetchInterval ?? false, JSON.stringify(q.queryKey)).toBe(false);
+    }
+  });
+
+  it("'Refresh' re-reads every list on screen; a brief opening re-reads only stale ones", async () => {
+    const { spy, wrapper } = setup(() => clList());
+    const list = renderHook(() => useCallList(null), { wrapper });
+    await waitFor(() => expect(list.result.current.isSuccess).toBe(true));
+    const r = renderHook(() => useRefreshCallLists(), { wrapper });
+    spy.mockClear();
+    await act(async () => r.result.current(true));
+    expect(spy).not.toHaveBeenCalled();
+    await act(async () => r.result.current(false));
+    await waitFor(() => expect(spy).toHaveBeenCalledWith("call_list", { p_pa: null, p_all: false }, expect.anything()));
   });
 });
 
 describe("withoutLead", () => {
   it("drops the row, moves the totals by one, and leaves other rows alone", () => {
     const before = clList();
-    const after = withoutLead(before, "104208291530");
-    expect(after.rows.map((r) => r.lead_id)).not.toContain("104208291530");
+    const after = withoutLead(before, "SYN-000302");
+    expect(after.rows.map((r) => r.lead_id)).not.toContain("SYN-000302");
     expect(after.rows).toHaveLength(11);
     expect(after.total).toBe(14);
     expect(after.shown).toBe(11);
@@ -67,9 +109,9 @@ describe("read hooks", () => {
     const { spy, wrapper } = setup(() => ({}));
     const { rerender, result } = renderHook(({ id }) => useLeadBrief(id), { wrapper, initialProps: { id: null as string | null } });
     expect(spy).not.toHaveBeenCalled();
-    rerender({ id: "104208317764" });
+    rerender({ id: "SYN-000301" });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(spy).toHaveBeenCalledWith("lead_brief", { p_lead_id: "104208317764" }, expect.anything());
+    expect(spy).toHaveBeenCalledWith("lead_brief", { p_lead_id: "SYN-000301" }, expect.anything());
   });
 });
 
