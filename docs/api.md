@@ -64,9 +64,38 @@ A refused call writes nothing: no rate count, no log row, no change.
 ## Scope
 
 Which leads a caller sees (design 5.2): a PA the leads they own; a manager the leads they own
-and the leads owned by their direct reports; leadership and admin every lead. A lead whose owner
-matches nobody in HR is leadership and admin only. A lead the facts sync removed is seen by
-nobody. Every count, list and page below is computed inside that scope.
+and the leads of their team; leadership and admin every lead. A lead whose owner matches nobody
+in HR is leadership and admin only. A lead the facts sync removed is seen by nobody. Every count,
+list and page below is computed inside that scope.
+
+### Who sees which lead
+
+The rule reads only the lead row: a lead is seen by its owner, by the person in its
+`manager_person_id`, and by leadership and admin. What fills `manager_person_id` depends on
+where teams come from, the switch `team_source` (Admin, Teams and pods):
+
+- `hr` (as deployed): the owner's HR manager (the person whose email is the owner's HR
+  `manager_email`). This is the rule from before the pod mapping, unchanged.
+- `pod`: the confirmed leader of the owner's team pod. The team pod is the pod the pod mapping
+  gives the owner, else the owner's HR pod. A pod's leader is decided by an admin.
+
+| Lead owner | Owner's team pod | Pod decision | `manager_person_id` | Who sees the lead |
+|---|---|---|---|---|
+| matches nobody | | | null | leadership, admin |
+| P | X | leader L, L active and a manager, leadership or admin, L is not P | L | P, L, leadership, admin |
+| P | X | leader L, L no longer active or no longer a manager | null | P, leadership, admin |
+| P | X | leader is P | null | P, leadership, admin |
+| P | X | no leader | null | P, leadership, admin |
+| P | X | not decided | null | P, leadership, admin |
+| P | none (no mapped pod, no HR pod) | | null | P, leadership, admin |
+
+"P sees" holds only while P can sign in, as before. So in pod mode a manager sees the leads owned
+by the people of every pod they lead, plus their own leads. Every unknown resolves to "no
+manager", never to a guess that grants access.
+
+The switch takes effect at once for people and, lead by lead, in batches (see Teams and pods
+below); the lead's pod (`lead.pod`, the pod filter and the home pods table) follows the owner's
+team pod at the next data refresh in pod mode, and is the CRM pod in HR mode.
 
 ## Codes
 
@@ -100,12 +129,18 @@ The signed-in user, for the sidebar profile block. Not logged.
   "scope": "own",
   "leads_in_scope": 42,
   "maintenance": false,
-  "today": "2026-12-02"
+  "today": "2026-12-02",
+  "team_source": "hr",
+  "leads_pods": []
 }
 ```
 
 `scope` is `own` (pa), `team` (manager) or `all`. `name`, `person_id`, `pod` and `manager` are
 null for a leadership or admin account with no HR row. `reports` counts active direct reports.
+`team_source` is `hr` or `pod` (20261215002200). In HR mode `pod`, `manager` and `reports` come
+from HR and `leads_pods` is `[]`. In pod mode `pod` is the person's team pod (else the HR pod),
+`manager` their pod's leader, `reports` the active people whose team manager they are, and
+`leads_pods` the labels of the pods they are the confirmed leader of, sorted.
 
 ### `data_freshness()`
 
@@ -181,6 +216,8 @@ Every choice the leads list offers, with counts that match `list_leads` exactly.
 - `people_filters`: `none` (pa: no PA or pod control), `pa` (manager: one PA dropdown),
   `pod_and_pa` (leadership and admin: two dropdowns). `pods` is null unless `pod_and_pa`;
   `pas` is null for a PA.
+  A PA's `pod` here and in `home_breakdown.by_owner` is their team pod (20261215002200): the HR pod
+  in HR mode, the pod mapping's pod (else the HR pod) in pod mode.
 - `p_pod` (leadership and admin only, else `invalid_argument`) narrows `pas` to owners of leads
   in that pod, so choosing a pod narrows the PA dropdown.
 
@@ -863,7 +900,10 @@ name, app_role, action, lead_id, filters, rows_returned`. Reading the log is its
 - `admin_list_people(p_q default null, p_cursor default null)` → `{rows, next_cursor}`, 100 a page
   by name. People in HR: `person_id, name, email, level, role_hr, role (as resolved now; none
   when inactive), pod, manager_email, manager_name, is_active, hr_synced_at, leads, signed_in,
-  disabled`. Also the person picker for owner aliases.
+  disabled`, and since 20261215002200 `team_pod, team_manager_id, team_manager_name, team_from
+  (hr | mapping | hr_fallback | none), mapped_pod, map_state` (the person's team for the current
+  source, and how the pod mapping placed them). Also the person picker for owner aliases and pod
+  leaders.
 - `admin_unmatched_owners()` → `{unmatched: [{owner_name_raw, leads}], no_manager: [{person_id,
   name, email, leads}]}`.
 - `admin_add_owner_alias(p_alias, p_person_id)` → `{ok, alias, person_id}`; leads move at the
@@ -894,6 +934,8 @@ name, app_role, action, lead_id, filters, rows_returned`. Reading the log is its
   The row `facts` / `schedule` (no watermark) is the worker's facts schedule, written at start-up
   and whenever the stored copy differs: `detail` = `{facts_max_age_s, times}` (the `facts_stale`
   limit in seconds and the IST times `HH:MM`); `data_freshness` reads its limit.
+  The row `facts` / `pod_mapping` (no watermark) is the pod mapping's health, written by every
+  facts run when the mapping is configured; `admin_teams` reads it (see Teams and pods).
 - `model`: `paused`, `paused_until` (null when not paused or paused with no end),
   `health` (`{last_ok_at, updated_at, detail}` of the model health check, or null)
 - `queue`: `by_state` (queued, running, delayed, done, failed, skipped),
@@ -907,6 +949,109 @@ name, app_role, action, lead_id, filters, rows_returned`. Reading the log is its
 
 `admin_resume_queue()` → `{ok, was_paused_until, released}`: "Resume queue" (design 7.9). Clears
 the model pause and puts delayed jobs back in the queue.
+
+### Teams and pods (admin)
+
+Admin only (not leadership); rate action `admin`; every call is logged as `admin` with `fn`.
+A pod is keyed by its label in lower case with single spaces (`pod_key`).
+
+`admin_teams()` → the whole section:
+
+```json
+{"team_source": "hr",
+ "mapping": {"configured": true, "status": "ok", "reason": null, "read_at": "...",
+             "last_good_at": "...", "spellings": 70, "with_pod": 69, "empty": 1,
+             "conflicts": 0, "labels": 9},
+ "people": {"active": 70, "placed_by_pa_name": 64, "placed_by_alias": 1, "no_row": 3,
+            "empty_pod": 1, "conflict": 0, "ambiguous": 0, "not_loaded": 0,
+            "pod_differs_from_hr": 50},
+ "pods": [{"pod": "Pod Alpha", "pod_key": "pod alpha", "in_use": true, "active_members": 9,
+           "owned_leads": 610, "decision": "undecided", "leader": null, "decided_by": null,
+           "decided_at": null,
+           "proposal": {"kind": "leader", "person_id": 41, "name": "...", "note": "name_in_managers_pod"},
+           "warnings": ["undecided"]}],
+ "unmapped_people": [{"person_id": 77, "name": "...", "map_state": "no_row", "hr_pod": "Pod Beta"}],
+ "unmatched_spellings": [{"pa_name": "...", "pod": "Pod Beta", "match_state": "none"}],
+ "warnings": {"pods_undecided": 2, "leaders_inactive": 0, "leaders_not_manager": 0,
+              "people_unplaced": 4, "spellings_ambiguous": 0, "out_of_step": 0,
+              "mapping_held": false},
+ "apply": {"pending": false, "since": null, "remaining": 0},
+ "preview": {"to": "pod", "leads_checked": 4000, "leads_changing": 312,
+             "leads_gain_manager": 40, "leads_lose_manager": 25, "leads_move": 247,
+             "leads_pod_changing": 1800, "people_changing": 11,
+             "managers": [{"person_id": 41, "name": "...", "is_active": true, "signed_in": true,
+                           "leads_now": 2100, "leads_after": 2290, "leads_in": 210, "leads_out": 20}]}}
+```
+
+- `mapping`: from the facts run's health row; `configured` false and `status` `off` when there is
+  none. `status` `held` (the last read was empty, shrank or had too many pods) or `error` (it
+  could not be read, or the row is damaged) means the stored mapping of `last_good_at` is still
+  used. Damaged numbers or times are null, never an error.
+- `pods`: every pod in use (the team pod of an active person or of the owner of a lead that is
+  not removed) and every decided pod (`in_use` false when nobody is in it now), by `pod_key`.
+  `decision` is `leader`, `no_leader` or `undecided`; `leader` is `{person_id, name, is_active,
+  role}` with the role as resolved now. A leader who is no longer active, or no longer a manager,
+  leadership or admin, manages nobody (warnings `leader_inactive`, `leader_not_manager`). `warnings`: `undecided` (in use, no decision),
+  `leader_inactive`, `leader_not_manager`.
+- `proposal` (never adopted by itself): `no_leader` with note `configured_no_leader` for the pods
+  the worker's source file lists as leaderless; else `leader` with note `name_in_managers_pod`
+  when exactly one active person of the managers' pod (anyone active when it is not set) has the
+  pod's label as a whole word of their HR name or PA name; else `none` with `no_candidate` or
+  `several_candidates`.
+- `unmapped_people`: active people the mapping does not place (`map_state` `no_row`,
+  `empty_pod`, `conflict`, `ambiguous`, or `not_loaded`), at most 200, by name; empty while the
+  mapping is not configured. Their HR pod is used. `unmatched_spellings`: names in the mapping with
+  a pod that match nobody or more than one person, at most 200.
+- `preview`: towards the other source: every lead that is not removed, its manager now against
+  the manager it would have. `managers`: at most 100, most changed first; `leads_now` and
+  `leads_after` count leads they manage (never their own). `leads_pod_changing` is null towards
+  HR. `warnings.out_of_step` is the same comparison for the current source: 0 unless an apply is
+  under way (`apply.pending`), else a fault to report.
+
+`admin_decide_pod(p_pod text, p_decision text, p_person_id bigint default null)` →
+`{ok, pod, decision, person_id, team_source, people_changed, leads_changed, applied, remaining}`.
+`p_decision` is `leader` (then `p_person_id` is required: active in HR and a manager, leadership
+or admin, else `invalid_argument` detail `leader_not_manager`; unknown: `not_found`),
+`no_leader` or `undecided` (the decision is removed). Other refusals (`invalid_argument`): detail
+`pod` (empty, or over 100 characters once spaces are single), `decision`, `person_id` (given when
+not `leader`, or missing for `leader`). In HR mode no lead ever changes (`applied` and
+`leads_changed` 0); `remaining` is how many leads are out of step and would move with an explicit
+`admin_apply_teams` (0 in a healthy state). In pod mode the pod's people get their new manager at
+once and the first 5,000 leads move in this call; `remaining` leads move with `admin_apply_teams`.
+
+`admin_set_team_source(p_source text, p_expect_leads integer, p_batch integer default 5000)` →
+`{ok, changed, from, source, team_source, people_changed, leads_changing, applied, remaining}`.
+`p_source` is `hr` or `pod`; `p_expect_leads` is the preview's `leads_changing` the admin read;
+`p_batch` is clamped to 500 to 20,000. The same source again returns `changed: false` and writes
+nothing. Refused with `invalid_state` and a detail:
+
+| detail | when |
+|---|---|
+| `mapping_not_loaded` | to `pod`: no good mapping has been read yet |
+| `pods_undecided` | to `pod`: a pod in use has no decision |
+| `preview_stale` | the preview no longer gives `p_expect_leads` |
+| `admin_busy` | another admin's team change is running (also for the other two writes) |
+| `sync_running` | a facts run holds the teams lock, for its whole write transaction (also for the other two writes) |
+| `preview_mismatch` | after the people's teams, the leads to move differ from the preview (rolled back; never expected) |
+
+In one transaction: the switch, every person's team, and the first batch of leads.
+
+`admin_apply_teams(p_batch integer default 5000)` → `{ok, team_source, people_changed, applied,
+remaining}`: moves the next batch of leads, in `lead_id` order, to their team manager. Idempotent;
+the Admin page calls it until `remaining` is 0 after a flip or a pod-mode decision, continues after
+a reload while `apply.pending` is true (an admin call moved a batch in the last 30 minutes), and
+otherwise only when an admin presses "Apply now". Each call reads the leads once; on 76,000 invented
+leads every team call took under 0.7 s.
+
+For the worker (not callable by the app): `worker.lock_teams()` (the facts run's first statement
+in its write transaction: waits for the teams lock, so an admin change never runs beside a run;
+admin calls only try it and answer `sync_running`) and `worker.apply_person_teams()` →
+`{team_source, people_changed}` (every person's `team_pod`, `team_manager_id` and `team_from` for
+the current switch; the run then writes each lead's manager as its owner's `team_manager_id`).
+The worker writes the stored mapping through `worker.pod_member` and `worker.person.mapped_pod`
+and `map_state`; it has no view on the pod decisions or on the switch. In pod mode a trigger on
+the lead table gives any lead written with another manager its owner's team manager. The nightly
+`worker.access_check()` writes the pod rule out again in pod mode.
 
 ## Not built yet
 
