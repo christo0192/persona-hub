@@ -13,7 +13,6 @@ export interface NavItem {
 
 export const MAIN_NAV: NavItem[] = [
   { to: "/", label: "Home", icon: "home", match: [] },
-  { to: "/my-leads", label: "My leads", icon: "clip", match: [] },
   { to: "/leads", label: "Leads", icon: "users", match: ["/leads/"] },
   { to: "/personas", label: "Personas", icon: "contact", match: ["/personas/"] },
   { to: "/calls", label: "Recent calls", icon: "phone", match: ["/calls/"] },

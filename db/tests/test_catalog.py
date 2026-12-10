@@ -180,6 +180,29 @@ def test_private_functions_are_not_executable_by_api_roles(su):
         assert auth_admin is (signature in hooks), signature
 
 
+# 20261218002500_formatted_date_filter: the formatted-date helpers. A helper that raises is stable,
+# never immutable; only the pure window arithmetic is immutable.
+FORMATTED_DATE_HELPERS = {
+    "private.iso_date_filter(text,text)": "s",
+    "private.entry_filter(jsonb)": "s",
+    "private.entry_window(text,date,date,date)": "i",
+    "private.cursor_month_base(jsonb,date)": "s",
+}
+
+
+def test_formatted_date_helpers_are_declared_as_designed(su):
+    rows = su.execute(
+        """select p.oid::regprocedure::text, p.provolatile, p.prosecdef, p.proconfig, pg_get_userbyid(p.proowner)
+           from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+           where n.nspname = 'private'
+             and p.proname in ('iso_date_filter', 'entry_filter', 'entry_window', 'cursor_month_base')"""
+    ).fetchall()
+    got = {sig.replace(", ", ","): (vol, secdef, config, owner) for sig, vol, secdef, config, owner in rows}
+    assert {k: v[0] for k, v in got.items()} == FORMATTED_DATE_HELPERS
+    for signature, (_vol, secdef, config, owner) in got.items():
+        assert secdef is False and config == ['search_path=""'] and owner == "hub_api", signature
+
+
 WORKER_FUNCTIONS = {
     # 20261202000600: the retention prune; 20261205001100: the access-log days as its one argument
     # (the zero-argument function is gone, not kept beside it)

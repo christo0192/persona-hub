@@ -1,8 +1,9 @@
-/** Table cells shared by the Leads, My leads, Search and persona Leads screens. */
+/** Table cells shared by the Leads, Search and persona Leads screens. */
 import { Link } from "react-router-dom";
-import type { LeadRow, PersonaCode } from "../../api/types";
+import type { IsoDate, LeadRow, PersonaCode } from "../../api/types";
 import { GROUP_NAMES, PersonaChip, personaLabel, personaSlot } from "../../components/PersonaMark";
 import { StatusDot } from "../../components/StatusDot";
+import { ENTRY_LABEL, dayMonYear, monthBucket } from "../../lib/entryDate";
 import { fmt, pl, shortDay, shortDayOf } from "../../lib/format";
 import { BUCKET_LABEL, TODO_STATE } from "../../lib/labels";
 
@@ -74,6 +75,17 @@ export function LastCallCell({ row }: { row: LeadRow }) {
       <span className="cs">
         {fmt(row.calls)} {pl(row.calls, "call")}, {fmt(row.connected_calls)} connected
       </span>
+    </>
+  );
+}
+
+/** The formatted date ("12 Nov 2026") with its month bucket under it ("M-1"), counted from the server's `today`. */
+export function EntryDateCell({ date, today }: { date: IsoDate | null; today: IsoDate }) {
+  if (!date) return <span className="muted">No date</span>;
+  return (
+    <>
+      <span className="nw">{dayMonYear(date)}</span>
+      <span className="cs">{ENTRY_LABEL[monthBucket(date, today)]}</span>
     </>
   );
 }

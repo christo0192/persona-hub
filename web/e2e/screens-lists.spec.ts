@@ -1,5 +1,6 @@
 /**
- * Screenshots for a person to look at (not assertions): Leads, My leads, Search, Recent calls with
+ * Screenshots for a person to look at (not assertions): Leads (also cut to last month by the
+ * formatted date, and the working statuses Home links to), Search, Recent calls with
  * the call panel, Personas and a persona page, for each role, both looks, at the widths the app
  * must handle. Runs only with SCREENS=1; files go to test-results/screens/.
  *   SCREENS=1 npx playwright test screens-lists
@@ -22,7 +23,8 @@ for (const role of ROLES) {
     const calls = await rpcAs<{ rows: { call_id: string }[] }>(USERS[role], "recent_calls");
     const routes: [string, string][] = [
       ["leads", "/leads"],
-      ["my-leads", "/my-leads"],
+      ["leads-month", "/leads?entry_month=m1&sort=entry_date"],
+      ["leads-working", "/leads?buckets=dcd&buckets=fu&buckets=int&buckets=ni"],
       ["search", "/search?q=synthetic"],
       ["calls", calls.rows[0] ? `/calls/${calls.rows[0].call_id}` : "/calls"],
       ["personas", "/personas"],

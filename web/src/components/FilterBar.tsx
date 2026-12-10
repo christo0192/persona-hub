@@ -7,8 +7,9 @@
  *   </FilterBar>
  * Every control is labelled; values are plain strings so they map to URL search params.
  */
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import { fmt } from "../lib/format";
+import { useDisclosure } from "./disclosure";
 import { Icon } from "./Icon";
 
 export function FilterBar({ label, children }: { label: string; children: ReactNode }) {
@@ -100,15 +101,26 @@ export function treeLeaves(groups: TreeGroup[]): string[] {
   return groups.flatMap((g) => (g.children?.length ? g.children.map((c) => c.id) : [g.id]));
 }
 
+/** A named selection offered as a quick button in the panel, e.g. "Working statuses". */
+export interface TreePreset {
+  label: string;
+  ids: string[];
+}
+
 /**
- * What the button says is checked, in words: "All", "None", the name of the one choice when
- * exactly one group (all of it) or one single box is checked ("Not interested"), else "2 of 5".
+ * What the button says is checked, in words: "All", "None", a preset's name when the selection is
+ * exactly that preset ("Working statuses"), the name of the one choice when exactly one group (all
+ * of it) or one single box is checked ("Not interested"), else "2 of 5".
  */
-export function treeSummary(groups: TreeGroup[], selected: Set<string>): string {
+export function treeSummary(groups: TreeGroup[], selected: Set<string>, presets: TreePreset[] = []): string {
   const leaves = treeLeaves(groups);
   const on = leaves.filter((id) => selected.has(id));
   if (!on.length) return "None";
   if (on.length === leaves.length) return "All";
+  for (const p of presets) {
+    const ids = new Set(p.ids.filter((id) => leaves.includes(id)));
+    if (ids.size === on.length && on.every((id) => ids.has(id))) return p.label;
+  }
   for (const g of groups) {
     const ids = g.children?.length ? g.children.map((c) => c.id) : [g.id];
     if (ids.length === on.length && ids.every((id) => selected.has(id))) return g.label;
@@ -121,7 +133,7 @@ export function treeSummary(groups: TreeGroup[], selected: Set<string>): string 
 }
 
 /**
- * A disclosure button that opens a panel of checkboxes with "Check all" and "Clear"
+ * A disclosure button that opens a panel of checkboxes with "Check all", "Clear" and any presets
  * (the "Lead status" filter). Selection is a set of leaf ids.
  */
 export function CheckboxTreeFilter({
@@ -129,37 +141,18 @@ export function CheckboxTreeFilter({
   groups,
   selected,
   onChange,
+  presets = [],
 }: {
   label: string;
   groups: TreeGroup[];
   selected: Set<string>;
   onChange: (next: Set<string>) => void;
+  presets?: TreePreset[];
 }) {
-  const [open, setOpen] = useState(false);
+  const { open, toggle: toggleOpen, wrap, button } = useDisclosure<HTMLDivElement, HTMLButtonElement>();
   const panelId = useId();
-  const wrap = useRef<HTMLDivElement>(null);
-  const button = useRef<HTMLButtonElement>(null);
   const leaves = treeLeaves(groups);
-  const summary = treeSummary(groups, selected);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: PointerEvent) => {
-      if (wrap.current && !wrap.current.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setOpen(false);
-        button.current?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
+  const summary = treeSummary(groups, selected, presets);
 
   const toggle = (ids: string[], on: boolean) => {
     const next = new Set(selected);
@@ -175,7 +168,7 @@ export function CheckboxTreeFilter({
         className="btn lsb"
         aria-expanded={open}
         aria-controls={panelId}
-        onClick={() => setOpen((o) => !o)}
+        onClick={toggleOpen}
       >
         <span>
           {label}: {summary}
@@ -190,6 +183,11 @@ export function CheckboxTreeFilter({
           <button type="button" className="btn btn-sm btn-ghost" onClick={() => onChange(new Set())}>
             Clear
           </button>
+          {presets.map((p) => (
+            <button key={p.label} type="button" className="btn btn-sm btn-ghost" onClick={() => onChange(new Set(p.ids.filter((id) => leaves.includes(id))))}>
+              {p.label}
+            </button>
+          ))}
         </div>
         {groups.map((g) => {
           const kids = g.children ?? [];

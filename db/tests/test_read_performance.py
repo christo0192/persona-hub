@@ -11,6 +11,10 @@ Proof in three parts:
     identical. Lists are walked to the last page in every sort and a spread of filters, and
     recent calls page by page, with many calls sharing one start time so ties in the sort key
     fall on page boundaries. This runs on data from the load-test generator and on the dev seed.
+
+The same before-and-after snapshot also checks 20261218002500_formatted_date_filter on the dev
+seed: with no date filter every read is identical, apart from the two keys it adds to
+lead_filter_options.
 """
 
 from __future__ import annotations
@@ -192,14 +196,15 @@ def add_ties(conn: psycopg.Connection) -> None:
                 [f"TIE-{k:03d}-{j}", lead_id, owner, tie])
 
 
-def before_after(server: str, name: str, fill) -> tuple[dict, dict]:
+def before_after(server: str, name: str, fill, migration: str = PERF) -> tuple[dict, dict]:
+    """Every read before and after one migration, on one database migrated up to just before it."""
     files = pgtest.migration_files()
-    perf = [p for p in files if p.name == PERF]
-    assert perf, f"{PERF} is missing"
+    perf = [p for p in files if p.name == migration]
+    assert perf, f"{migration} is missing"
     url = pgtest.create_database(server, name)
     try:
         pgtest.bootstrap(url)
-        pgtest.apply_files(url, [p for p in files if p.name < PERF])
+        pgtest.apply_files(url, [p for p in files if p.name < migration])
         meta = fill(url)
         with psycopg.connect(url) as conn:
             add_ties(conn)
@@ -279,6 +284,30 @@ def test_every_read_is_the_same_on_generated_data(generated):
 
 def test_every_read_is_the_same_on_the_seed(seeded):
     before, after = seeded
+    assert_same(before, after)
+    assert len(before) > 200
+    assert rows_walked(before, " list pages ") > 5_000
+
+
+# 20261218002500_formatted_date_filter: without a date filter every read is the same as before; the
+# only change is the two new keys of lead_filter_options.
+FORMATTED = "20261218002500_formatted_date_filter.sql"
+NEW_OPTION_KEYS = {"entry_months", "entry_dates"}
+
+
+@pytest.fixture(scope="module")
+def seeded_formatted(server):
+    return before_after(server, f"hub_test_{os.getpid()}_perf_fdate", fill_seed, FORMATTED)
+
+
+def test_formatted_date_changes_no_read_on_the_seed(seeded_formatted):
+    before, after = seeded_formatted
+    options = [k for k in after if "lead_filter_options" in k]
+    assert len(options) >= 6
+    for k in options:
+        assert set(after[k]) - set(before[k]) == NEW_OPTION_KEYS, k
+        assert sum(m["leads"] for m in after[k]["entry_months"]) == after[k]["total"], k
+        after = {**after, k: {f: v for f, v in after[k].items() if f not in NEW_OPTION_KEYS}}
     assert_same(before, after)
     assert len(before) > 200
     assert rows_walked(before, " list pages ") > 5_000

@@ -1,8 +1,8 @@
 /**
- * The leads table with its filters, used by Leads (/leads, every status) and My leads (/my-leads,
- * the owner's rule: the API's default buckets). Filtering, sorting and paging all happen on the
- * server (api.list_leads, keyset "Load more"); the choices and their counts come from
- * api.lead_filter_options. Every filter lives in the URL (lib/leadsLink.ts format).
+ * The leads table with its filters, on Leads (/leads). Filtering, sorting and paging all happen on
+ * the server (api.list_leads, keyset "Load more"); the choices and their counts come from
+ * api.lead_filter_options. Every filter lives in the URL (lib/leadsLink.ts format). The working
+ * leads Home counts are this list with the four working statuses checked ("Working statuses").
  */
 import { useEffect, useMemo, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
@@ -11,19 +11,21 @@ import type { AppError } from "../../api/errors";
 import { api } from "../../api/functions";
 import { useKeysetList } from "../../api/keyset";
 import { usePersonaNames } from "../../api/queries";
-import type { LeadFilterOptions, LeadFilters, LeadRow, LeadSort, Me, TodoState } from "../../api/types";
+import type { IsoDate, LeadFilterOptions, LeadFilters, LeadRow, LeadSort, Me, TodoState } from "../../api/types";
 import { Card } from "../../components/Card";
 import { DataTable, type Column } from "../../components/DataTable";
-import { CheckboxTreeFilter, FilterBar, SelectFilter, type SelectOption } from "../../components/FilterBar";
+import { DateRangeFilter, type EntryFilter } from "../../components/DateRangeFilter";
+import { CheckboxTreeFilter, FilterBar, SelectFilter, type SelectOption, type TreePreset } from "../../components/FilterBar";
 import { GROUP_NAMES } from "../../components/PersonaMark";
 import { EmptyState, ErrorBlock, LoadingBlock } from "../../components/States";
 import { fmt, pl } from "../../lib/format";
+import { ENTRY_HELP } from "../../lib/entryDate";
 import { TODO_STATE } from "../../lib/labels";
-import { LastCallCell, LeadLink, PersonaCell, RoleCell, StageCell, StatusCell, leadHref } from "./cells";
+import { WORKING_BUCKETS } from "../../lib/leadsLink";
+import { EntryDateCell, LastCallCell, LeadLink, PersonaCell, RoleCell, StageCell, StatusCell, leadHref } from "./cells";
 import {
-  BASE_PATH,
-  MY_LEADS_BUCKETS,
   SORT_DIR,
+  bucketLeaves,
   buildStatusTree,
   filtersFromSelection,
   hasActiveFilters,
@@ -31,11 +33,10 @@ import {
   provisionalPas,
   readListState,
   reconcilePa,
-  requestFilters,
   selectionFromFilters,
   statusWords,
+  withEntryFilter,
   withStatusSelection,
-  type ListMode,
 } from "./leadsFilters";
 
 export const PAGE_SIZE = 50;
@@ -53,7 +54,7 @@ export function useFilterOptions(pod: string | undefined, enabled = true) {
 const SORT_WORDS: Record<LeadSort, string> = {
   priority: "most urgent first",
   last_call: "latest call first",
-  entry_date: "newest first",
+  entry_date: "newest formatted date first",
   lead_id: "by lead ID",
 };
 
@@ -61,37 +62,33 @@ export function sortWords(sort: LeadSort): string {
   return SORT_WORDS[sort];
 }
 
-export function LeadsList({ me, mode }: { me: Me; mode: ListMode }) {
+export function LeadsList({ me }: { me: Me }) {
   const location = useLocation();
   const navigate = useNavigate();
   const parsed = useMemo(() => readListState(location.search, me.role), [location.search, me.role]);
   const { sort } = parsed;
   const options = useFilterOptions(parsed.filters.pod);
   const opts = options.data;
-  const defaults = opts?.default_buckets ?? MY_LEADS_BUCKETS;
+  const defaults = opts?.default_buckets ?? WORKING_BUCKETS;
+  // An older server has no formatted-date options and refuses the keys: the filter is then left out.
+  const filters = useMemo<LeadFilters>(
+    () => (opts && !opts.entry_months ? withEntryFilter(parsed.filters, {}) : parsed.filters),
+    [opts, parsed.filters],
+  );
 
-  // My leads only offers the default buckets; anything else in the URL is ignored there.
-  const filters = useMemo<LeadFilters>(() => {
-    if (mode === "all" || !parsed.filters.buckets) return parsed.filters;
-    const kept = parsed.filters.buckets.filter((b) => defaults.includes(b));
-    const out = { ...parsed.filters };
-    if (kept.length) out.buckets = kept;
-    else delete out.buckets;
-    return out;
-  }, [mode, parsed.filters, defaults]);
-
-  const go = (next: LeadFilters, nextSort: LeadSort = sort) => navigate(listHref(mode, next, nextSort), { replace: true });
+  const go = (next: LeadFilters, nextSort: LeadSort = sort) => navigate(listHref(next, nextSort), { replace: true });
 
   // A PA the chosen pod does not offer is dropped once the narrowed options arrive.
   const loaded = options.isPlaceholderData ? undefined : opts;
   useEffect(() => {
     const next = reconcilePa(filters, loaded);
-    if (next !== filters) navigate(listHref(mode, next, sort), { replace: true });
-  }, [filters, loaded, mode, sort, navigate]);
+    if (next !== filters) navigate(listHref(next, sort), { replace: true });
+  }, [filters, loaded, sort, navigate]);
 
-  const tree = useMemo(
-    () => (opts ? buildStatusTree(opts.buckets, mode === "mine" ? defaults : undefined) : null),
-    [opts, mode, defaults],
+  const tree = useMemo(() => (opts ? buildStatusTree(opts.buckets) : null), [opts]);
+  const presets = useMemo<TreePreset[]>(
+    () => (tree ? [{ label: "Working statuses", ids: bucketLeaves(tree, defaults) }] : []),
+    [tree, defaults],
   );
   // "Clear" in the Lead status panel checks nothing; the API cannot list "no status", so that
   // state stays on this page (for this URL) and the screen says so instead of calling the API.
@@ -102,38 +99,33 @@ export function LeadsList({ me, mode }: { me: Me; mode: ListMode }) {
     [noneChecked, tree, filters],
   );
 
-  const reqFilters = requestFilters(mode, filters, defaults);
   const list = useKeysetList<LeadRow>(
-    ["list_leads", "pages", reqFilters, sort],
-    (cursor, signal) => api.list_leads({ p_filters: reqFilters, p_sort: sort, p_cursor: cursor, p_size: PAGE_SIZE }, { signal }),
+    ["list_leads", "pages", filters, sort],
+    (cursor, signal) => api.list_leads({ p_filters: filters, p_sort: sort, p_cursor: cursor, p_size: PAGE_SIZE }, { signal }),
     { enabled: !noneChecked },
   );
 
   const active = hasActiveFilters(filters) || noneChecked;
   const clear = () => {
     setNoneFor(null);
-    navigate(BASE_PATH[mode] + (sort !== "priority" ? `?sort=${sort}` : ""), { replace: true });
+    navigate(listHref({}, sort), { replace: true });
   };
 
-  const scopeCount = opts
-    ? mode === "all"
-      ? opts.total
-      : opts.buckets.filter((b) => defaults.includes(b.bucket)).reduce((a, b) => a + b.leads, 0)
-    : null;
+  const scopeCount = opts ? opts.total : null;
 
   return (
     <Card
-      title={scopeCount != null ? `${fmt(scopeCount)} ${pl(scopeCount, "lead")}` : mode === "all" ? "Leads" : "My leads"}
+      title={scopeCount != null ? `${fmt(scopeCount)} ${pl(scopeCount, "lead")}` : "Leads"}
       flush
       className="leads"
       testId="leads-card"
     >
       <Toolbar
         me={me}
-        mode={mode}
         options={options}
         filters={filters}
         tree={tree}
+        presets={presets}
         selected={selected}
         active={active}
         onStatus={(sel) => {
@@ -157,6 +149,7 @@ export function LeadsList({ me, mode }: { me: Me; mode: ListMode }) {
         me={me}
         list={list}
         sort={sort}
+        today={list.today ?? me.today}
         noneChecked={noneChecked}
         status={statusWords(filters)}
         othersActive={hasActiveFilters(withStatusSelection(filters, {}))}
@@ -192,10 +185,10 @@ function MatchLine({ list, noneChecked, active }: { list: ListQuery; noneChecked
 
 function Toolbar({
   me,
-  mode,
   options,
   filters,
   tree,
+  presets,
   selected,
   active,
   onStatus,
@@ -203,10 +196,10 @@ function Toolbar({
   onClear,
 }: {
   me: Me;
-  mode: ListMode;
   options: ReturnType<typeof useFilterOptions>;
   filters: LeadFilters;
   tree: ReturnType<typeof buildStatusTree> | null;
+  presets: TreePreset[];
   selected: Set<string>;
   active: boolean;
   onStatus: (sel: Set<string>) => void;
@@ -263,14 +256,22 @@ function Toolbar({
   const people = o?.people_filters ?? (me.role === "pa" ? "none" : me.role === "manager" ? "pa" : "pod_and_pa");
 
   return (
-    <FilterBar label={mode === "all" ? "Filter leads" : "Filter my leads"}>
+    <FilterBar label="Filter leads">
       {tree ? (
-        <CheckboxTreeFilter label="Lead status" groups={tree.groups} selected={selected} onChange={onStatus} />
+        <CheckboxTreeFilter label="Lead status" groups={tree.groups} selected={selected} onChange={onStatus} presets={presets} />
       ) : (
         <button type="button" className="btn lsb" disabled aria-busy="true">
           Lead status
         </button>
       )}
+      {o?.entry_months ? (
+        <DateRangeFilter
+          options={o.entry_months}
+          dates={o.entry_dates}
+          value={entryOf(filters)}
+          onChange={(next) => onChange(withEntryFilter(filters, next))}
+        />
+      ) : null}
       <SelectFilter
         label="Stage"
         allLabel="All stages"
@@ -350,8 +351,22 @@ function Toolbar({
 // The table
 // ---------------------------------------------------------------------------
 
-export function leadColumns(me: Me, names: Map<string, string>, opts: { sortable?: boolean } = {}): Column<LeadRow>[] {
+/** The date part of the filters, for the "Formatted date" control. */
+function entryOf(f: LeadFilters): EntryFilter {
+  const out: EntryFilter = {};
+  if (f.entry_month) out.entry_month = f.entry_month;
+  if (f.entry_from) out.entry_from = f.entry_from;
+  if (f.entry_to) out.entry_to = f.entry_to;
+  return out;
+}
+
+/**
+ * The leads table's columns. `today` is the server's IST date the month bucket under the formatted
+ * date is counted from (list_leads.today; the person's `me.today` when not given).
+ */
+export function leadColumns(me: Me, names: Map<string, string>, opts: { sortable?: boolean; today?: IsoDate } = {}): Column<LeadRow>[] {
   const s = opts.sortable ?? true;
+  const today = opts.today ?? me.today;
   const cols: Column<LeadRow>[] = [
     { id: "lead", header: "Lead ID", cell: (r) => <LeadLink id={r.lead_id} />, sortKey: s ? "lead_id" : undefined },
     { id: "role", header: "Role", cell: (r) => <RoleCell row={r} /> },
@@ -362,6 +377,15 @@ export function leadColumns(me: Me, names: Map<string, string>, opts: { sortable
       cell: (r) => <StatusCell status={r.lead_status} bucket={r.status_bucket} enrolled={r.enrolled} prior={r.prior_customer} />,
     },
     { id: "stage", header: "Stage", cell: (r) => <StageCell row={r} />, sortKey: s ? "priority" : undefined },
+    {
+      id: "entry",
+      header: "Formatted date",
+      title: ENTRY_HELP,
+      // the header may take two lines on narrow desktops (lists.css), so the table fits at 1024px
+      className: "c-entry",
+      cell: (r) => <EntryDateCell date={r.entry_date} today={today} />,
+      sortKey: s ? "entry_date" : undefined,
+    },
     { id: "last", header: "Last call", cell: (r) => <LastCallCell row={r} />, sortKey: s ? "last_call" : undefined },
   ];
   if (me.role !== "pa") cols.push({ id: "pa", header: "PA", cell: (r) => r.owner_name ?? <span className="muted">Not matched</span> });
@@ -375,6 +399,7 @@ function Results({
   me,
   list,
   sort,
+  today,
   noneChecked,
   status,
   othersActive,
@@ -385,6 +410,8 @@ function Results({
   me: Me;
   list: ListQuery;
   sort: LeadSort;
+  /** The server's IST date of the list (list_leads.today). */
+  today: IsoDate;
   noneChecked: boolean;
   /** The chosen lead status in words, null when every status is shown. */
   status: string | null;
@@ -395,7 +422,7 @@ function Results({
   onCheckAll: () => void;
 }) {
   const { names } = usePersonaNames();
-  const columns = useMemo(() => leadColumns(me, names), [me, names]);
+  const columns = useMemo(() => leadColumns(me, names, { today }), [me, names, today]);
 
   if (noneChecked) {
     return (

@@ -35,7 +35,7 @@ interface TeamCalls {
   rows: unknown[];
 }
 
-const NAV_MAIN = ["Home", "My leads", "Leads", "Personas", "Recent calls"];
+const NAV_MAIN = ["Home", "Leads", "Personas", "Recent calls"];
 
 async function navLinks(page: Page): Promise<string[]> {
   return page.getByRole("navigation", { name: "Main" }).getByRole("link").allTextContents();
@@ -206,10 +206,9 @@ test.describe("no clipped labels", () => {
     });
   }
 
-  // Leads, My leads, Search, Recent calls (with the call panel) and Personas, for every role.
+  // Leads, Search, Recent calls (with the call panel) and Personas, for every role.
   const LIST_SCREENS = [
     "/leads",
-    "/my-leads",
     "/search?q=synthetic",
     "/calls",
     "call panel",
@@ -242,6 +241,55 @@ test.describe("no clipped labels", () => {
         }
       });
     }
+  }
+
+  // The Leads toolbar at its longest (every filter on, a custom formatted-date range spanning two
+  // years) and the Formatted date panel open with its date fields, for an advisor and for leadership
+  // (the most filters and table columns), at every desktop width the app supports.
+  for (const role of ["pa", "leadership"] as const) {
+    test(`Leads with the formatted-date filter for ${role}: panel closed and open, 1024 to 1920 wide, both looks`, async ({ page }) => {
+      const opts = await rpcAs<{ pods: { pod: string }[] | null; pas: { person_id: number }[] | null }>(USERS[role], "lead_filter_options");
+      const people = role === "leadership" ? `&pod=${encodeURIComponent(opts.pods?.[0]?.pod ?? "")}&pa=${opts.pas?.[0]?.person_id ?? ""}` : "";
+      const longest =
+        "/leads?buckets=dcd&buckets=fu&buckets=int&buckets=ni&stages=going_quiet&todo=today&enrolled=false&prior_customer=false" +
+        `&entry_from=2026-12-12&entry_to=2027-01-30${people}`;
+      // the longest toolbar (its list may well be empty), then every lead (the table with all its rows)
+      await signIn(page, USERS[role], longest);
+      for (const path of [longest, "/leads"]) {
+        if (path !== longest) await page.goto(path);
+        await expect(page.locator("main h1")).toBeVisible();
+        await expect(page.getByTestId("profile")).toBeVisible();
+        await expect(page.locator(".sk")).toHaveCount(0, { timeout: 30_000 });
+        const button = page.getByRole("button", { name: /^Formatted date:/ });
+        await expect(button).toHaveText(path === longest ? "Formatted date: 12 Dec 2026 to 30 Jan 2027" : "Formatted date: All");
+        for (const look of ["Dark", "Bold"] as const) {
+          await page.getByRole("radio", { name: look }).click();
+          for (const open of [false, true]) {
+            if ((await button.getAttribute("aria-expanded")) !== String(open)) await button.click();
+            if (open) {
+              // show the date fields too: the panel at its tallest
+              if (path !== longest) await page.getByRole("radio", { name: "Custom range" }).check();
+              await expect(page.getByLabel("From", { exact: true })).toBeVisible();
+            }
+            for (const width of [1024, 1280, 1357, 1440, 1920]) {
+              await page.setViewportSize({ width, height: 900 });
+              await page.waitForTimeout(150);
+              await expect(page.locator(".loading")).toHaveCount(0);
+              const label = `${role} ${path === longest ? "longest" : "all"} ${look} panel ${open ? "open" : "closed"} ${width}`;
+              expect(await clippedText(page), label).toEqual([]);
+              // the table fits its card: no column hides behind a sideways scroll
+              const table = page.getByTestId("leads-table");
+              if (await table.count()) {
+                const [sw, cw] = await table.evaluate((t) => [t.scrollWidth, t.clientWidth]);
+                expect(sw, `${label}: table width`).toBeLessThanOrEqual((cw ?? 0) + 1);
+              }
+            }
+          }
+          await page.keyboard.press("Escape");
+          await expect(button).toHaveAttribute("aria-expanded", "false");
+        }
+      }
+    });
   }
 
   // The lead page (both tabs) for every role, Admin (every section the role sees) and Ops.

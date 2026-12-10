@@ -117,6 +117,25 @@ def test_role_matrix(as_user, world, fn, key):
         assert info.value.sqlstate == "42501"
 
 
+# 20261218002500_formatted_date_filter: the date filter keys change nothing about who may call
+DATE_FILTERS = [{"entry_month": "m1"}, {"entry_month": "none"},
+                {"entry_from": "2026-10-01", "entry_to": "2026-10-31"}, {"entry_to": "2026-10-02"}]
+
+
+@pytest.mark.parametrize("filters", DATE_FILTERS)
+@pytest.mark.parametrize("key", ACTIVE + DENIED)
+def test_role_matrix_with_a_date_filter(as_user, world, key, filters):
+    user = world.users[key]
+    api = as_user(key)
+    if user.role == "denied":
+        with pytest.raises(ApiError) as info:
+            api.call("list_leads", rollback=True, p_filters=filters)
+        assert info.value.message == "not_authorised" and info.value.sqlstate == "42501"
+    else:
+        page = api.call("list_leads", rollback=True, p_filters=filters)
+        assert {r["lead_id"] for r in page["rows"]} <= world.scope[key]
+
+
 @pytest.mark.parametrize("fn", ALL_FUNCTIONS)
 def test_anon_cannot_call_anything(as_user, world, fn):
     api = as_user(None)

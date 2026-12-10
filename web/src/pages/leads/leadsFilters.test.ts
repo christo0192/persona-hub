@@ -11,10 +11,11 @@ import {
   provisionalPas,
   readListState,
   reconcilePa,
-  requestFilters,
   selectionFromFilters,
   statusLeaf,
+  bucketLeaves,
   statusWords,
+  withEntryFilter,
   withStatusSelection,
 } from "./leadsFilters";
 
@@ -39,17 +40,30 @@ describe("filters in the URL", () => {
       prior_customer: true,
       pa: 7,
       pod: "Pod North",
+      entry_month: "m1" as const,
     };
-    const href = listHref("all", { ...filters, buckets: [...filters.buckets], stages: [...filters.stages] }, "last_call");
+    const href = listHref({ ...filters, buckets: [...filters.buckets], stages: [...filters.stages] }, "last_call");
     expect(href.startsWith("/leads?")).toBe(true);
     const back = parseLeadsSearch(href.slice("/leads".length));
     expect(back.sort).toBe("last_call");
     expect(back.filters).toEqual({ ...filters, buckets: ["fu", "int"], stages: ["going_quiet"] });
   });
 
-  it("writes My leads URLs under /my-leads and leaves the default sort out", () => {
-    expect(listHref("mine", {}, "priority")).toBe("/my-leads");
-    expect(listHref("mine", { buckets: ["fu"] }, "priority")).toBe("/my-leads?buckets=fu");
+  it("leaves the default sort out", () => {
+    expect(listHref({}, "priority")).toBe("/leads");
+    expect(listHref({ buckets: ["fu"] }, "priority")).toBe("/leads?buckets=fu");
+  });
+
+  it("replaces the formatted-date part and keeps the rest; a month never travels with dates", () => {
+    expect(withEntryFilter({ pa: 7, entry_from: "2026-11-01" }, { entry_month: "m0" })).toEqual({ pa: 7, entry_month: "m0" });
+    expect(withEntryFilter({ entry_month: "m1", todo: "today" }, { entry_from: "2026-11-01", entry_to: "2026-11-15" })).toEqual({
+      todo: "today",
+      entry_from: "2026-11-01",
+      entry_to: "2026-11-15",
+    });
+    expect(withEntryFilter({ entry_month: "m2", pod: "Pod North" }, {})).toEqual({ pod: "Pod North" });
+    expect(withEntryFilter({}, { entry_month: "m1", entry_from: "2026-11-01" })).toEqual({ entry_month: "m1" });
+    expect(hasActiveFilters({ entry_to: "2026-11-15" })).toBe(true);
   });
 
   it("keeps Home's links working", () => {
@@ -89,8 +103,17 @@ describe("the Lead status tree", () => {
     expect(tree.groups[0]?.label).toBe("Discovery call done");
   });
 
-  it("My leads offers only the default buckets", () => {
-    expect(buildStatusTree(BUCKETS, ["dcd", "fu", "int", "ni"]).groups.map((g) => g.id)).toEqual(["b:dcd", "b:fu", "b:int", "b:ni"]);
+  it("the Working statuses shortcut covers every box of the four working buckets, and only those", () => {
+    const ids = bucketLeaves(tree, ["dcd", "fu", "int", "ni"]);
+    expect(ids).toEqual([
+      bucketLeaf("dcd"),
+      statusLeaf("fu", "Status B1"),
+      statusLeaf("fu", "Status B2"),
+      statusLeaf("int", "Status C1"),
+      statusLeaf("int", "Status C2"),
+      bucketLeaf("ni"),
+    ]);
+    expect(filtersFromSelection(tree, new Set(ids))).toEqual({ buckets: ["dcd", "fu", "int", "ni"] });
   });
 
   it("checks every box when the URL has no status filter", () => {
@@ -140,21 +163,6 @@ describe("the Lead status tree", () => {
   it("replaces the status part of the filters and keeps the rest", () => {
     expect(withStatusSelection({ buckets: ["dcd"], pa: 7 }, { statuses: ["Status A"] })).toEqual({ statuses: ["Status A"], pa: 7 });
     expect(withStatusSelection({ statuses: ["Status A"], todo: "today" }, {})).toEqual({ todo: "today" });
-  });
-});
-
-describe("the My leads rule", () => {
-  const defaults = ["dcd", "fu", "int", "ni"] as const;
-  it("always sends the default buckets on My leads", () => {
-    expect(requestFilters("mine", {}, [...defaults])).toEqual({ buckets: ["dcd", "fu", "int", "ni"] });
-    expect(requestFilters("mine", { buckets: ["fu", "other"], pa: 7 }, [...defaults])).toEqual({ buckets: ["fu"], pa: 7 });
-    expect(requestFilters("mine", { statuses: ["Status C1"] }, [...defaults])).toEqual({
-      statuses: ["Status C1"],
-      buckets: ["dcd", "fu", "int", "ni"],
-    });
-  });
-  it("leaves Leads alone", () => {
-    expect(requestFilters("all", { buckets: ["other"] }, [...defaults])).toEqual({ buckets: ["other"] });
   });
 });
 

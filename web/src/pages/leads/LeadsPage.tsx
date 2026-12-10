@@ -13,7 +13,7 @@ export function LeadsPage() {
   return (
     <div data-testid="leads-page">
       <PageHeader title="Leads" sub={`${whose}, ${sortWords(sort)}`} />
-      <LeadsList me={me} mode="all" />
+      <LeadsList me={me} />
     </div>
   );
 }

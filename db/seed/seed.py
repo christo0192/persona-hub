@@ -40,6 +40,13 @@ nobody, the mapping's health row (sync_state facts / pod_mapping), and leaders d
 pods and the three special pods, two left undecided. Teams still come from HR (the flag is set
 back to "hr"); every person's stored team is filled for it. No random numbers, so nothing else
 changes.
+
+Formatted dates: the leads already have formatted dates from 1 to 120 days back; besides that, 13
+leads (the highest ids not owned by the first two advisors and without chat turns, so the call
+list and the chat stay as they were) get fixed ones relative to the seed day, so every bucket of
+the Leads page's "Formatted date" filter has leads whatever the day: two in this month (its first
+day and the seed day), one future-dated (seed day + 7), the first and last day of each of the three
+months before, one in the month before those, and three with no formatted date. No random numbers.
 """
 
 from __future__ import annotations
@@ -448,10 +455,39 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
     reference.update(seed_chat(conn, n_leads, today, leads, insights, calls, ids, domain))
     reference.update(seed_pods(conn, people, ids, domain))
     reference.update(seed_call_list(conn, n_leads, today, ids, domain))
+    reference.update(seed_entry_dates(conn, today, ids, domain))
     return {"people": len(people), "leads": len(leads), "calls": len(calls), "dials": sum(len(d[3]) for d in dials),
             "items": len(items),
             "promises": len(promises), "events": len(events), "insights": len(insights),
             "stories": stories["fresh"], "stale_stories": stories["stale"], **reference}
+
+
+def month_start(day, back: int):
+    """The first day of the calendar month `back` months before the month of `day`."""
+    months = day.year * 12 + day.month - 1 - back
+    return day.replace(year=months // 12, month=months % 12 + 1, day=1)
+
+
+def seed_entry_dates(conn, today, ids, domain) -> dict[str, int]:
+    """Fixed formatted dates on 13 leads, so every "Formatted date" bucket (M0, M-1, M-2, M-3 and
+    older, no date) has leads whatever the seed day; see the module docstring."""
+    dates = [month_start(today, 0), today, today + timedelta(days=7)]
+    for back in (1, 2, 3):
+        dates += [month_start(today, back), month_start(today, back - 1) - timedelta(days=1)]
+    dates += [month_start(today, 4) + timedelta(days=14), None, None, None]
+    keep = [ids[f"synthetic.advisor{n:03d}@{domain}"] for n in (1, 2)]
+    query = """select l.lead_id from private.lead l
+                where l.lead_id like %s and coalesce(l.owner_person_id, 0) <> all (%s)
+                order by l.lead_id desc limit %s"""
+    if conn.execute("select to_regclass('private.chat_request') is not null").fetchone()[0]:
+        query = """select l.lead_id from private.lead l
+                    where l.lead_id like %s and coalesce(l.owner_person_id, 0) <> all (%s)
+                      and not exists (select 1 from private.chat_request r where r.lead_id = l.lead_id)
+                    order by l.lead_id desc limit %s"""
+    leads = [r[0] for r in conn.execute(query, [PREFIX + "%", keep, len(dates)]).fetchall()]
+    for lead_id, day in zip(leads, dates, strict=False):
+        conn.execute("update private.lead set entry_date = %s where lead_id = %s", [day, lead_id])
+    return {"entry_date_leads": len(leads)}
 
 
 def devstack_user_id(email: str) -> uuid.UUID:

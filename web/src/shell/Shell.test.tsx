@@ -19,22 +19,22 @@ afterEach(() => writeGate.set(false));
 
 describe("the shell", () => {
   it("shows a PA the navigation, the profile block and the data age", async () => {
-    renderApp("/my-leads");
+    renderApp("/leads");
     const profile = await screen.findByTestId("profile");
     expect(within(profile).getByText("Synthetic Advisor 001")).toBeInTheDocument();
     expect(within(profile).getByText("PA, Pod Alpha, reports to Synthetic Manager 01")).toBeInTheDocument();
     expect(within(profile).getByText("Sees own leads: 31")).toBeInTheDocument();
     expect(within(profile).getByRole("button", { name: "Sign out" })).toBeInTheDocument();
     const nav = screen.getByRole("navigation", { name: "Main" });
-    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Home", "My leads", "Leads", "Personas", "Recent calls"]);
-    expect(within(nav).getByRole("link", { name: "My leads" })).toHaveAttribute("aria-current", "page");
+    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Home", "Leads", "Personas", "Recent calls"]);
+    expect(within(nav).getByRole("link", { name: "Leads" })).toHaveAttribute("aria-current", "page");
     expect(await screen.findByText("Status and calls as of 14:00")).toBeInTheDocument();
     expect(screen.getByText("Calls analysed up to 14:35, 2 waiting")).toBeInTheDocument();
     expect(screen.queryByTestId("maintenance-banner")).not.toBeInTheDocument();
   });
 
   it("adds Admin for leadership and Admin and Ops for admins", async () => {
-    renderApp("/my-leads", { api: fakeApi({ me: () => ({ ...ME, role: "leadership", name: null, scope: "all" }) }) });
+    renderApp("/leads", { api: fakeApi({ me: () => ({ ...ME, role: "leadership", name: null, scope: "all" }) }) });
     const nav = await screen.findByRole("navigation", { name: "Main" });
     expect(within(nav).getByText("Leadership")).toBeInTheDocument();
     expect(within(nav).getByRole("link", { name: "Admin" })).toBeInTheDocument();
@@ -53,14 +53,14 @@ describe("the shell", () => {
   });
 
   it("shows the maintenance banner and pauses writes", async () => {
-    renderApp("/my-leads", { api: fakeApi({ data_freshness: () => ({ ...FRESH, maintenance: true }) }) });
+    renderApp("/leads", { api: fakeApi({ data_freshness: () => ({ ...FRESH, maintenance: true }) }) });
     expect(await screen.findByTestId("maintenance-banner")).toHaveTextContent("Updating, back in a few minutes.");
     await waitFor(() => expect(writeGate.isPaused()).toBe(true));
     expect(document.documentElement).toHaveClass("has-banner");
   });
 
   it("shows red data age with a warning", async () => {
-    renderApp("/my-leads", { api: fakeApi({ data_freshness: () => ({ ...FRESH, facts_level: "red" }) }) });
+    renderApp("/leads", { api: fakeApi({ data_freshness: () => ({ ...FRESH, facts_level: "red" }) }) });
     expect(await screen.findByText("Data may be out of date")).toBeInTheDocument();
     expect(screen.getByTestId("freshness")).toHaveClass("lvl-red");
   });
@@ -94,6 +94,8 @@ describe("Home", () => {
     renderApp("/");
     const band = await screen.findByTestId("stat-my-leads");
     expect(band).toHaveTextContent("My leads27");
+    // the working leads: Leads with the four working statuses checked
+    expect(band).toHaveAttribute("href", "/leads?buckets=dcd&buckets=fu&buckets=int&buckets=ni");
     // the figure is the call list's own total (EMPTY_CALL_LIST), not home_counts.calls_today
     await waitFor(() => expect(screen.getByTestId("stat-calls-today-value")).toHaveTextContent("0"));
     expect(screen.getByTestId("stat-calls-today")).toHaveTextContent("3 called so far");

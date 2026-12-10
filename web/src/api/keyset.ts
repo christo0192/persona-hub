@@ -15,6 +15,8 @@ export interface KeysetPage<Row> {
   rows: Row[];
   next_cursor: string | null;
   total?: number;
+  /** The server's IST date, for lists that send it (list_leads). */
+  today?: string;
 }
 
 export function useKeysetList<Row>(
@@ -41,5 +43,6 @@ export function useKeysetList<Row>(
     ...q,
     rows: pages.flatMap((p) => p.rows),
     total: pages[0]?.total ?? null,
+    today: pages[0]?.today ?? null,
   };
 }
