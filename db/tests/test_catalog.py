@@ -23,6 +23,8 @@ EXPECTED_API = {
     "admin_resume_queue",
     # 20261213002000_lead_chat
     "chat_open", "chat_ask", "chat_poll", "chat_clear",
+    # 20261216002300_call_list
+    "call_list", "call_list_team", "lead_brief", "call_list_mark",
 }
 
 API_ROLES = ("anon", "authenticated", "service_role")
@@ -89,7 +91,8 @@ def test_api_function_rules(su, name):
 LEAD_FUNCTIONS = {"list_leads", "search_leads", "home_counts", "open_lead", "lead_activity", "recent_calls",
                   "call_card", "mark_promise",
                   "me", "lead_filter_options", "home_breakdown", "personas", "persona_page",
-                  "chat_open", "chat_ask", "chat_poll", "chat_clear"}
+                  "chat_open", "chat_ask", "chat_poll", "chat_clear",
+                  "call_list", "call_list_team", "lead_brief", "call_list_mark"}
 
 
 @pytest.mark.parametrize("name", sorted(LEAD_FUNCTIONS))
@@ -206,6 +209,8 @@ WORKER_FUNCTIONS = {
     "worker.chat_tx_handoff_put(jsonb)": 1,
     "worker.prune_chat_tx(text)": 1,
     "worker.chat_tx_stats()": 0,
+    # 20261216002300: the nightly retention of the call list's "Called" ticks
+    "worker.prune_call_list()": 0,
 }
 
 

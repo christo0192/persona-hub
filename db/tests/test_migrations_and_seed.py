@@ -180,6 +180,24 @@ def test_seed_fills_a_fresh_database(server):
                                 ).fetchone()[0] is True
             assert conn.execute("select value -> 'use' from private.app_flag where name = 'chat_transcripts'"
                                 ).fetchone()[0] is False
+
+            # 20261216002300: call signals copied by the trigger, the first advisors' open leads shaped into
+            # each group of today's list, a tick by the advisor's dev-stack account counted as called today
+            assert counts["call_signals"] > 0 and counts["call_list_leads"] > 0
+            assert conn.execute("select count(*) from private.lead_signal where lead_id not like 'SYN-%'"
+                                ).fetchone()[0] == 0
+            devstack = seed.devstack_user_id(advisor_email)
+            conn.execute("delete from private.app_user where email = %s", [advisor_email])
+            conn.execute("insert into private.app_user (user_id, email) values (%s, %s)", [devstack, advisor_email])
+            own = Api(conn, User("advisor", advisor_email, devstack, "pa")).call("call_list", p_all=True)
+            assert own["total"] == len(own["rows"]) > 0
+            assert [r["rank"] for r in own["rows"]] == list(range(1, own["total"] + 1))
+            groups = set()
+            for n in (1, 2):
+                pid = conn.execute("select person_id from private.person where email = %s",
+                                   [f"synthetic.advisor{n:03d}@example.test"]).fetchone()[0]
+                groups |= {r["group"] for r in Api(conn, leader).call("call_list", p_pa=pid, p_all=True)["rows"]}
+            assert len(groups) >= 3, groups
     finally:
         pgtest.drop_database(server, name)
 

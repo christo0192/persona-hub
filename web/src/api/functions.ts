@@ -40,6 +40,7 @@ import type {
   UnmatchedOwners,
   WorkDays,
 } from "./types";
+import type { CallList, CallListArgs, CallListMarkResult, CallListTeam, LeadBrief } from "./types";
 
 const call = <T>(fn: string, args: object = {}, opts?: CallOptions) => apiClient().rpc<T>(fn, args, opts);
 const write = <T>(fn: string, args: object, opts?: CallOptions) => apiClient().rpc<T>(fn, args, { ...opts, write: true });
@@ -143,6 +144,13 @@ export const api = {
   admin_ops_status: (o?: CallOptions) => call<OpsStatus>("admin_ops_status", {}, o),
   admin_resume_queue: (o?: CallOptions) =>
     write<{ ok: true; was_paused_until: Json; released: number }>("admin_resume_queue", {}, o),
+
+  // ---- today's call list and the pre-call brief (design S24) ----
+  call_list: (a: CallListArgs = {}, o?: CallOptions) => call<CallList>("call_list", a, o),
+  call_list_team: (a: { p_pod?: string | null } = {}, o?: CallOptions) => call<CallListTeam>("call_list_team", a, o),
+  lead_brief: (a: { p_lead_id: string }, o?: CallOptions) => call<LeadBrief>("lead_brief", a, o),
+  call_list_mark: (a: { p_lead_id: string; p_done: boolean }, o?: CallOptions) =>
+    write<CallListMarkResult>("call_list_mark", a, o),
 } as const;
 
 /** Reference tables in schema app (select only). */

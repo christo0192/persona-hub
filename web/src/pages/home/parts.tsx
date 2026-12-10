@@ -2,18 +2,13 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import type { AppError } from "../../api/errors";
-import { useListLeads, usePersonaNames, useTaxonomyLabels } from "../../api/queries";
-import type { HomeBreakdown, LeadRow, OwnerRow, PodRow } from "../../api/types";
-import { Card } from "../../components/Card";
+import { usePersonaNames, useTaxonomyLabels } from "../../api/queries";
+import type { HomeBreakdown, OwnerRow, PodRow } from "../../api/types";
 import { DataTable, type Column } from "../../components/DataTable";
-import { GROUP_NAMES, PersonaChip, PersonaMark, personaLabel, personaSlot } from "../../components/PersonaMark";
-import { EmptyState, ErrorBlock, LoadingBlock } from "../../components/States";
-import { StatusDot } from "../../components/StatusDot";
-import { fmt, monthName, shortDay, shortDayOf } from "../../lib/format";
-import { TODO_REASON, TODO_STATE } from "../../lib/labels";
+import { PersonaChip, PersonaMark, personaLabel, personaSlot } from "../../components/PersonaMark";
+import { ErrorBlock, LoadingBlock } from "../../components/States";
+import { fmt, monthName } from "../../lib/format";
 import { leadsHref } from "../../lib/leadsLink";
-
-export const QUEUE_SIZE = 25;
 
 /** Loading and error handling around a card body. */
 export function Loaded<T>({
@@ -38,88 +33,6 @@ export function NumLink({ n, to, label }: { n: number; to?: string; label: strin
     <Link className="lk num" to={to} aria-label={label}>
       {fmt(n)}
     </Link>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Calls to make today
-// ---------------------------------------------------------------------------
-
-function PersonaCell({ row, names }: { row: LeadRow; names: Map<string, string> }) {
-  const code = row.persona_code;
-  if (!code) return <span className="muted">Not analysed yet</span>;
-  if (code === "PROV" && row.persona_suggested) {
-    return <PersonaChip code={row.persona_suggested} name={personaLabel(row.persona_suggested, names)} low="Provisional" />;
-  }
-  if (!personaSlot(code)) return <span className="muted">{GROUP_NAMES[code] ?? code}</span>;
-  return <PersonaChip code={code} name={personaLabel(code, names)} href={`/personas/${code}`} />;
-}
-
-function stageSub(row: LeadRow): string {
-  if (row.promise_due && (row.todo_state === "overdue" || row.todo_state === "due_today" || row.todo_state === "promise_open")) {
-    return `Promise due ${shortDay(row.promise_due)}`;
-  }
-  return row.last_call_at ? `Last call ${shortDayOf(row.last_call_at)}` : "No call yet";
-}
-
-export function CallsTodayCard({ withPa, total, sub }: { withPa?: boolean; total: number | null; sub: string }) {
-  const q = useListLeads({ p_filters: { todo: "today" }, p_sort: "priority", p_size: QUEUE_SIZE });
-  const { names } = usePersonaNames();
-
-  const columns: Column<LeadRow>[] = [
-    {
-      id: "lead",
-      header: "Lead",
-      cell: (r) => (
-        <>
-          <Link className="lk mono" to={`/leads/${encodeURIComponent(r.lead_id)}`}>
-            {r.lead_id}
-          </Link>
-          {r.role_domain ? <span className="cs">{r.role_domain}</span> : null}
-        </>
-      ),
-    },
-    { id: "persona", header: "Persona", cell: (r) => <PersonaCell row={r} names={names} /> },
-    ...(withPa
-      ? [{ id: "pa", header: "PA", cell: (r: LeadRow) => r.owner_name ?? <span className="muted">Not matched</span> }]
-      : []),
-    {
-      id: "stage",
-      header: "Stage",
-      cell: (r) => <StatusDot label={TODO_STATE[r.todo_state].label} tone={TODO_STATE[r.todo_state].tone} sub={stageSub(r)} />,
-    },
-    { id: "why", header: "Why today", cell: (r) => (r.todo_reason ? TODO_REASON[r.todo_reason] : "") },
-  ];
-
-  return (
-    <Card title="Calls to make today" sub={sub} flush className="hero" testId="calls-today">
-      <Loaded q={q} rows={5}>
-        {(data) =>
-          data.rows.length ? (
-            <>
-              <DataTable
-                caption="Calls to make today"
-                className="q"
-                columns={columns}
-                rows={data.rows}
-                getRowId={(r) => r.lead_id}
-                rowHref={(r) => `/leads/${encodeURIComponent(r.lead_id)}`}
-              />
-              <div className="tfoot">
-                <p>
-                  {data.total > data.rows.length
-                    ? `Showing the first ${fmt(data.rows.length)} of ${fmt(total ?? data.total)}.`
-                    : `All ${fmt(data.rows.length)} shown.`}{" "}
-                  <Link to={leadsHref({ todo: "today" })}>See them in Leads</Link>
-                </p>
-              </div>
-            </>
-          ) : (
-            <EmptyState icon="checkc" title="No calls due today" body="New work arrives with the next data refresh." />
-          )
-        }
-      </Loaded>
-    </Card>
   );
 }
 

@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { setApiClient, type ApiClient } from "../api/client";
 import { AppError } from "../api/errors";
-import type { DataFreshness, HomeBreakdown, HomeCounts, ListLeadsResult, Me, PersonasResult } from "../api/types";
+import type { CallList, CallListTeam, DataFreshness, HomeBreakdown, HomeCounts, ListLeadsResult, Me, PersonasResult } from "../api/types";
 import { ROUTER_FUTURE, routes } from "../app/router";
 import { AuthProvider } from "../auth/AuthProvider";
 import type { AuthClient, AuthSession } from "../auth/types";
@@ -75,6 +75,15 @@ export const PERSONAS: PersonasResult = {
 
 export const EMPTY_LIST: ListLeadsResult = { rows: [], next_cursor: null, total: 0, today: "2026-12-02" };
 
+/** Today's call list with nothing on it (api.call_list), and an empty team (api.call_list_team). */
+export const EMPTY_CALL_LIST: CallList = { today: "2026-12-02", cap: 12, total: 0, shown: 0, called_today: 3, next_refresh_at: null, rows: [] };
+export const EMPTY_TEAM_CALLS: CallListTeam = {
+  today: "2026-12-02",
+  pod: null,
+  totals: { to_call: 0, overdue_promises: 0, buying_signals: 0, connected_today: 0, called_today: 0 },
+  rows: [],
+};
+
 export type Handlers = Record<string, (args: object) => unknown>;
 
 export function fakeApi(overrides: Handlers = {}): ApiClient & { calls: string[] } {
@@ -85,6 +94,8 @@ export function fakeApi(overrides: Handlers = {}): ApiClient & { calls: string[]
     home_breakdown: () => BREAKDOWN,
     personas: () => PERSONAS,
     list_leads: () => EMPTY_LIST,
+    call_list: () => EMPTY_CALL_LIST,
+    call_list_team: () => EMPTY_TEAM_CALLS,
     ...overrides,
   };
   const calls: string[] = [];

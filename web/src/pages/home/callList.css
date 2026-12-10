@@ -1,0 +1,69 @@
+/* Today's call list, the pre-call brief and the team table on Home. Additions to hub.css for these
+   cards only: existing tokens, no new colours; the accent appears only on "Open lead" (.btn-p).
+   Breakpoints are layout px, as everywhere (the build moves them for --ui-scale). */
+
+/* ---------- the list: one line per lead, five plain groups ---------- */
+.cl .dt th,.cl .dt td{padding-left:8px;padding-right:8px}
+.cl .dt tr>:first-child{padding-left:var(--pad)}
+.cl .dt tr>:last-child{padding-right:var(--pad)}
+.cl .dt tbody td,.cl .dt tbody th{padding-top:10px;padding-bottom:10px;vertical-align:middle;white-space:nowrap}
+/* every lead row the same height, whatever its persona mark or control */
+.cl .dt tbody tr:not(.grp)>*{height:46px}
+.cl .pcell{flex-wrap:nowrap}
+.cl .dt td>.pchip,.cl .dt td>.pcell{display:flex}
+.dt td.cl-act>.cl-done{display:flex;margin-left:auto}
+.dt .cl-rk{width:48px;color:var(--mut);text-align:right;padding-right:8px}
+.cl .dt tr>.cl-rk:first-child{padding-right:8px}
+.dt tr.grp>th{padding:14px 16px 6px var(--pad);font-size:var(--fs-xs);line-height:16px;font-weight:500;color:var(--mut);border-bottom:1px solid var(--line);background:none;white-space:nowrap}
+.dt tbody tr.grp:first-child>th{padding-top:8px}
+.cl .dt tbody+tbody tr.grp>th{border-top:1px solid var(--line);padding-top:14px}
+.cl-w{color:var(--tx)}
+.cl-d{color:var(--tx2)}
+.dt td.cl-act{width:1%;text-align:right}
+.dt tr.on>*{background:var(--s2)}
+.dt tr.on>:first-child{box-shadow:inset 3px 0 0 var(--tab)}
+/* the lead ID opens the brief: a button that reads as the ID link */
+.cl-open{display:inline;margin:0;padding:0;border:0;background:none;font:inherit;color:var(--link);font-weight:500;cursor:pointer;border-radius:var(--r-tag)}
+.cl-open:hover{text-decoration:underline;text-underline-offset:3px}
+.cl-open.mono{font-family:var(--mono)}
+/* the one quiet control on a row */
+.btn.cl-done{height:28px;padding:0 8px;font-size:13px;font-weight:500}
+.cl-foot p{color:var(--tx2);font-size:13px;line-height:20px}
+.cl-foot .acts{align-items:center}
+.cl-undo{display:inline;margin:0 0 0 4px;padding:0;border:0;background:none;font:inherit;font-weight:500;color:var(--link);cursor:pointer;border-radius:var(--r-tag)}
+.cl-undo:hover{text-decoration:underline;text-underline-offset:3px}
+.cl-how{max-width:72ch}
+
+/* ---------- the brief: the side column while it is open ---------- */
+.grid-home.bf-open>.side{order:-1;grid-template-columns:minmax(0,1fr)}
+@media (min-width:1440px){
+  .grid-home.bf-open{grid-template-columns:minmax(0,1fr) 420px}
+  .grid-home.bf-open>.side{order:0}
+  .bf-panel{position:sticky;top:96px}
+}
+.bf-panel .card-h h2 .mono{font-weight:500}
+.bf-panel .card-h h2:focus{outline:none}
+.bf .kv>div{grid-template-columns:minmax(0,1fr);gap:2px;padding:8px 0}
+.bf .kv dt{font-size:var(--fs-xs);line-height:16px;font-weight:500;color:var(--tx2)}
+.bf .kv dd{color:var(--tx);max-width:96ch}
+.bf-q{color:var(--tx)}
+.bf-more{display:inline;margin:0 0 0 4px;padding:0;border:0;background:none;font:inherit;font-size:13px;font-weight:500;color:var(--link);cursor:pointer;border-radius:var(--r-tag)}
+.bf-more:hover{text-decoration:underline;text-underline-offset:3px}
+.bf .card-f .btn[aria-disabled=true]{opacity:.55;cursor:not-allowed;transform:none}
+.bf-sum{margin-top:8px}
+
+/* ---------- the team table and the advisor's list it opens ---------- */
+.ctm .dt td,.ctm .dt th{vertical-align:middle}
+.ctm .dt td.ctm-top{color:var(--tx)}
+.ctm-pod select{min-width:180px}
+
+/* phones: rows become labelled blocks (hub.css); group headings stay one plain line */
+@media (max-width:639px){
+  .cl .dt tbody td,.cl .dt tbody th{white-space:normal}
+  .cl .dt tbody tr:not(.grp)>*{height:auto}
+  .cl .pcell{flex-wrap:wrap}
+  .dt tr.grp{padding-top:16px;padding-bottom:4px}
+  .dt tr.grp>th,.dt tbody tr.grp>th{display:block;padding:0}
+  .dt tr.grp>th::before{content:none}
+  .dt td.cl-act{width:auto;text-align:left}
+}

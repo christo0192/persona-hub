@@ -1067,3 +1067,163 @@ export interface ChatClearResult {
   ok: true;
   deleted: number;
 }
+
+// ---------------------------------------------------------------------------
+// Today's call list and the pre-call brief (api.call_list, api.call_list_team, api.lead_brief,
+// api.call_list_mark). Coded against the design's contract before the SQL lands; when the
+// migration is written, check every key here against it.
+// ---------------------------------------------------------------------------
+
+/** The five groups, in the order the list shows them. */
+export type CallListGroup = "promise" | "callback" | "signal" | "new" | "cold";
+
+/** Why a lead is on today's list. The app turns code and facts into the sentence (lib/callReasons.ts). */
+export type CallReasonCode =
+  | "promise_mine_overdue"
+  | "promise_mine_today"
+  | "promise_theirs_due"
+  | "callback_asked"
+  | "followup_date"
+  | "recontact_date"
+  | "ready_to_enrol"
+  | "discount_asked"
+  | "new_lead"
+  | "cold"
+  // later, with the analysis change
+  | "date_passed"
+  | "waiting_due"
+  | "batch_near";
+
+/** The few facts a reason sentence needs. Every key may be absent or null. */
+export interface CallReasonFacts {
+  /** promise text (masked), or what a mentioned date is about */
+  what?: string | null;
+  /** promise due date */
+  due?: IsoDate | null;
+  made_by?: "advisor" | "lead" | null;
+  /** promise: days overdue; cold: days since the last connected call */
+  days?: number | null;
+  /** the date the reason is about: callback, CRM follow-up, re-contact, ready to enrol since, entry date, mentioned date */
+  on?: IsoDate | null;
+  /** dialled today without connecting */
+  tried_at?: IsoTime | null;
+}
+
+export interface CallListRow {
+  rank: number;
+  lead_id: string;
+  group: CallListGroup;
+  reason: CallReasonCode;
+  facts: CallReasonFacts;
+  persona_code: PersonaCode | null;
+  persona_suggested: PersonaCode | null;
+  status_bucket: StatusBucket;
+  last_connected_at: IsoTime | null;
+  owner_person_id: number | null;
+}
+
+export interface CallList {
+  today: IsoDate;
+  /** rows shown before "Show N more" (12) */
+  cap: number;
+  /** every lead on the list today */
+  total: number;
+  /** rows in this payload: min(total, cap), or up to 200 with p_all */
+  shown: number;
+  /** leads that connected today or were ticked "Called" today */
+  called_today: number;
+  /** when the next facts refresh is planned, if known */
+  next_refresh_at: IsoTime | null;
+  rows: CallListRow[];
+}
+
+export interface CallListArgs {
+  /** an advisor in scope (managers and leadership); an advisor may pass only their own */
+  p_pa?: number | null;
+  /** the rest past the cap, at most 200 rows */
+  p_all?: boolean;
+}
+
+export interface CallListTeamRow {
+  person_id: number;
+  name: string | null;
+  to_call: number;
+  overdue_promises: number;
+  buying_signals: number;
+  connected_today: number;
+  called_today: number;
+  /** the reason at the top of this advisor's list; null when nothing is due */
+  top: { group: CallListGroup; reason: CallReasonCode; facts: CallReasonFacts; status_bucket: StatusBucket | null } | null;
+}
+
+export interface CallListTeam {
+  today: IsoDate;
+  pod: string | null;
+  totals: { to_call: number; overdue_promises: number; buying_signals: number; connected_today: number; called_today: number };
+  rows: CallListTeamRow[];
+}
+
+export interface LeadBriefLastCall {
+  /** start of the latest connected call */
+  at: IsoTime;
+  duration_ms: number | null;
+  /** one-line summary of that call, or of the latest analysed earlier call */
+  summary: string | null;
+  /** start of the call the summary comes from (differs from `at` when the latest call is not analysed) */
+  summary_at: IsoTime | null;
+}
+
+export interface LeadBriefPromise {
+  made_by: "advisor" | "lead";
+  what: string;
+  due: IsoDate;
+  /** > 0 overdue, 0 due today, < 0 not yet due */
+  days_overdue: number;
+  /** other open promises on this lead */
+  more: number;
+}
+
+export interface LeadBriefExpect {
+  /** objection theme code (app.taxonomy_label) */
+  theme: string;
+  label: string | null;
+  /** the lead's own words, 90 characters or less, never cut */
+  quote: string | null;
+  basis: "pushback" | "no_answer" | "not_enrolled" | "most_raised";
+}
+
+export interface LeadBriefWorked {
+  /** objection theme the line is about */
+  theme: string | null;
+  /** an active approved playbook line for this persona and theme */
+  playbook: string | null;
+  /** one advisor reply summary from a similar enrolled lead (flag brief_peer_replies), no digits or amounts */
+  summary: string | null;
+  /** counts when there is no playbook line and no summary: `raised` of `enrolled` enrolled leads like this one raised the theme */
+  counts: { raised: number; enrolled: number } | null;
+}
+
+export interface LeadBrief {
+  today: IsoDate;
+  lead_id: string;
+  persona_code: PersonaCode | null;
+  persona_suggested: PersonaCode | null;
+  status_bucket: StatusBucket;
+  lead_status: string | null;
+  /** any call of this lead analysed */
+  analysed: boolean;
+  last_call: LeadBriefLastCall | null;
+  promise: LeadBriefPromise | null;
+  /** up to two of the lead's own quotes (pain, motivation), each 90 characters or less */
+  words: string[];
+  expect: LeadBriefExpect | null;
+  worked: LeadBriefWorked;
+}
+
+export interface CallListMarkResult {
+  ok: true;
+  lead_id: string;
+  done: boolean;
+  day: IsoDate;
+  called_today: number;
+}

@@ -25,6 +25,15 @@ interface Breakdown {
   by_owner: unknown[] | null;
   by_pod: unknown[] | null;
 }
+interface CallList {
+  cap: number;
+  total: number;
+  called_today: number;
+}
+interface TeamCalls {
+  totals: { to_call: number; called_today: number };
+  rows: unknown[];
+}
 
 const NAV_MAIN = ["Home", "My leads", "Leads", "Personas", "Recent calls"];
 
@@ -53,13 +62,16 @@ test.describe("PA", () => {
     await expectShell(page, USERS.pa, /Sees own leads/, []);
 
     const c = await rpcAs<Counts>(USERS.pa, "home_counts");
+    const l = await rpcAs<CallList>(USERS.pa, "call_list");
     await expect(page.getByTestId("stat-my-leads-value")).toHaveText(fmt(c.my_leads));
-    await expect(page.getByTestId("stat-calls-today-value")).toHaveText(fmt(c.calls_today));
+    // "Calls to make today" is the call list's own total (design S24 10.3)
+    await expect(page.getByTestId("stat-calls-today-value")).toHaveText(fmt(l.total));
+    await expect(page.getByTestId("stat-calls-today")).toContainText(`${fmt(l.called_today)} called so far`);
     await expect(page.getByTestId("stat-promises-value")).toHaveText(fmt(c.promises_due));
     await expect(page.getByTestId("stat-promises")).toContainText(`${fmt(c.promises_overdue)} overdue`);
 
     const queue = page.getByTestId("calls-today");
-    await expect(queue.locator("tbody tr")).toHaveCount(Math.min(25, c.calls_today));
+    await expect(queue.locator("tr[data-lead]")).toHaveCount(Math.min(l.cap, l.total));
     await expect(queue.locator("thead")).not.toContainText("PA");
     await expect(page.getByTestId("persona-mix")).toBeVisible();
     await expect(page.getByTestId("owners-table")).toHaveCount(0);
@@ -82,9 +94,10 @@ test.describe("manager", () => {
 
     const c = await rpcAs<Counts>(USERS.manager, "home_counts");
     const b = await rpcAs<Breakdown>(USERS.manager, "home_breakdown");
+    const t = await rpcAs<TeamCalls>(USERS.manager, "call_list_team");
     await expect(page.getByTestId("stat-my-leads-value")).toHaveText(fmt(c.my_leads));
-    await expect(page.getByTestId("stat-calls-today-value")).toHaveText(fmt(c.calls_today));
-    await expect(page.getByTestId("calls-today").locator("thead")).toContainText("PA");
+    await expect(page.getByTestId("stat-calls-today-value")).toHaveText(fmt(t.totals.to_call));
+    await expect(page.getByTestId("calls-team-table").locator("tbody tr")).toHaveCount(t.rows.length);
     await expect(page.getByTestId("owners-table").locator("tbody tr")).toHaveCount(b.by_owner?.length ?? 0);
     await expect(page.getByTestId("owners-table")).toContainText("(you)");
   });

@@ -11,7 +11,9 @@ from helpers import FACT_DRAFT, SNIPPET_DRAFT, ApiError, World
 
 LEAD_FUNCTIONS = ["list_leads", "search_leads", "home_counts", "open_lead", "lead_activity", "recent_calls",
                   "call_card", "mark_promise", "data_freshness",
-                  "me", "lead_filter_options", "home_breakdown", "personas", "persona_page"]
+                  "me", "lead_filter_options", "home_breakdown", "personas", "persona_page",
+                  # 20261216002300_call_list
+                  "call_list", "call_list_team", "lead_brief", "call_list_mark"]
 ALLOWLIST_FUNCTIONS = ["admin_list_leadership", "admin_add_leadership", "admin_remove_leadership",
                        "admin_list_program_facts", "admin_save_program_fact", "admin_set_program_fact_state",
                        "admin_list_playbook_snippets", "admin_save_playbook_snippet",
@@ -68,6 +70,11 @@ def args_for(world: World, fn: str, key: str) -> dict:
         "admin_list_work_days": {},
         "admin_ops_status": {},
         "admin_resume_queue": {},
+        "call_list": {},
+        # leadership and admin name a pod; nobody else may
+        "call_list_team": {"p_pod": "Pod North"} if key in ("leader", "admin") else {},
+        "lead_brief": {"p_lead_id": lead},
+        "call_list_mark": {"p_lead_id": lead, "p_done": True},
     }[fn]
 
 
