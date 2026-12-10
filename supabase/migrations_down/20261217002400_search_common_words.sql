@@ -1,7 +1,8 @@
 -- Down for 20261217002400_search_common_words.sql: puts back the text of api.search_leads from
 -- 20261215002250_search_speed.sql, unchanged (the branches of the hit query unbounded, cut to 51
--- rows only after their union). create or replace keeps the function's owner and grants. No table
--- or index changes.
+-- rows only after their union), then drops private.lead_text_hits and
+-- private.search_loose_query, which only that text used.
+-- create or replace keeps the function's owner and grants. No table or index changes.
 
 set role hub_api;
 
@@ -155,5 +156,8 @@ begin
   return jsonb_build_object('rows', v_rows, 'next_cursor', v_next);
 end
 $$;
+
+drop function private.lead_text_hits(tsquery, text);
+drop function private.search_loose_query(tsquery);
 
 reset role;

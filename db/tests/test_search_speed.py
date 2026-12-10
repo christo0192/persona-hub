@@ -108,7 +108,9 @@ def prepare(server: str, name: str, fill) -> tuple[str, World, tuple, tuple]:
             su.execute("update private.rate_limit set per_hour = 1000000")
             su.execute("vacuum analyze")
         before = catalog(url)
-        pgtest.apply_files(url, [p for p in files if p.name == NEW])  # a later migration replaces it again
+        # this migration only: 20261217002400_search_common_words replaces the function again (its
+        # tests are in test_search_common_words.py)
+        pgtest.apply_files(url, [p for p in files if p.name == NEW])
         after = catalog(url)
         load_old(url)
     except BaseException:

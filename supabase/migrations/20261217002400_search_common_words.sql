@@ -1,63 +1,191 @@
--- api.search_leads: every branch of the hit query stops at the 51 rows a page can use.
+-- api.search_leads: the text hits come only from the GIN index, in lead-id order, and the branches
+-- of the hit query stop at the 51 rows a page can use.
 -- db/tests/test_search_common_words.py calls the previous and the new text side by side.
 --
--- Before (20261215002250_search_speed): the hits were the union of branches (lead ids through the
--- trigram index, words through the GIN index on lead_insight.search_tsv for a caller who sees every
--- lead; the caller's own leads for an advisor or a manager), and only the union was sorted and cut
--- to 51 rows. So each branch had to produce every one of its matches first. For a rare word that is
--- a handful of rows. For a word found in a large share of the analysed text, the planner reads the
--- whole insight table instead (by its own cost model correctly, since most rows match), and testing
--- each row means fetching and decompressing its stored tsvector, which is large and kept out of line;
--- the narrow scope likewise tested the vector of every lead in scope. The first such search after
--- the data has left memory could then take longer than the API role's statement timeout, although
--- only 51 rows are kept and every text hit has the same rank.
+-- Before (20261215002250_search_speed): for a caller who sees every lead, the text hits came from
+-- lead_insight where search_tsv @@ tsq, and only the union of all branches was sorted and cut to 51
+-- rows. For a word found in a large share of the analysed text the planner reads the whole insight
+-- table and tests each row's stored tsvector; for an advisor or a manager every lead in scope had
+-- its vector tested. Those vectors are large and stored out of line, and nothing but search reads
+-- them, so they are rarely in memory: fetching and decompressing them is the real cost, and the
+-- first such search could take longer than the API role's statement timeout.
 --
--- Now each branch has its own order by and limit 51, and the page cursor is applied inside each
--- branch, before its limit:
---   * text branches: every text hit has rank 2, so the branch is ordered by lead_id alone. For a
---     common word the planner can then walk the insight table (wide scope) or the caller's leads
---     (narrow scope) in lead_id order and stop after 51 hits, testing only the vectors it passes;
---     for a rare word it still finds the few hits through the GIN index and sorts them. The cursor
---     becomes a plain lower bound on lead_id (v_after: the cursor's id on a rank-2 cursor, '' before
---     that, and every lead id is non-empty), which the walk uses as an index condition, so a later
---     page starts where the previous one ended instead of passing the earlier rows again (in the
---     wide branch the bound is written on both joined ids, so a walk along both primary keys
---     starts at the cursor on each).
---   * lead-id branches: ranks 0 and 1, ordered by (rank, lead_id); the cursor is the same row
---     comparison as before.
---   * a branch that the cursor has passed entirely does not run: lead ids once the cursor is past
---     rank 1, text once it is past rank 2 (a forged cursor with k > 2 gives an empty page, as
---     before). These conditions use variables only, so they are one-time filters in the plan.
---   * scope (private.in_scope, and the owner / manager condition of the narrow scope) is a filter
---     inside each branch, before its limit, so a branch never returns fewer rows than it has.
--- The narrow scope (advisor, manager) is now split the same way: lead ids of the caller's leads
--- (ranks 0 and 1, the insight table is not read), and text of the caller's leads whose id does not
--- match (rank 2). The text test keeps the shape it had: the insight row left-joined and tested in
--- one condition together with the id test, which the GIN index cannot serve, so only the caller's
--- own leads' vectors are tested, never every text hit of the whole table. Ordered by lead_id with
--- a limit, for a common word the planner can walk the caller's leads in id order and stop after 51
--- hits; for a rare word it still chooses, by scope size, between a probe per lead and one hash join
--- over the insight table, as before.
+-- The GIN index lead_insight_search_tsv_idx answers a query of plain words without reading any
+-- vector: its bitmap scan visits only the main rows of the insight table (small, normally in
+-- memory) to read their lead ids. For plain words that is the cheapest way at every frequency, and
+-- its cost does not depend on where the hits sit in the id order (every hit's main row is visited,
+-- so a later page costs about what the first costs). The planner does not choose it for a common
+-- word, because its cost model does not count fetching the stored vectors, so it prefers reading
+-- the table (or walking it in id order) and testing every vector. Negations of plain words are
+-- answered exactly too. A phrase (also any hyphenated word: websearch_to_tsquery turns follow-up
+-- into a phrase) cannot be answered by the index alone: it rechecks the vector of every candidate
+-- row before returning any.
+--
+-- Now:
+--   * private.lead_text_hits(tsq, after) is the only text lookup. It returns the ids of the leads
+--     whose analysed text matches, after the given id, in lead-id order. It is declared with
+--     enable_seqscan, enable_indexscan and enable_indexonlyscan off. Function-level settings apply
+--     only while that function runs, and are the deliberate, narrow exception to leaving plans to
+--     the planner: inside it the bitmap scan of the GIN index is the only path left, whatever the
+--     word, the caller or the plan cache does. Its id bound is written as lead_id || '' so that a
+--     bitmap scan of the primary key cannot serve it either; the expression keeps the column's
+--     collation, so the bound and the order agree.
+--   * wide scope (leadership, admin), text: the hits in id order (with ordinality), joined to their
+--     lead, without the leads whose id matches (they are in the id branch with a better rank), with
+--     private.in_scope, cut at 51. The cut is after the join and the scope test: lead_insight has a
+--     foreign key to lead, so the join never drops a hit, but in_scope is false for a removed lead
+--     for every role, so a cut inside the lookup could return a short page.
+--   * narrow scope (advisor, manager), text: the caller's leads (owner and manager indexes,
+--     in_scope), without the id matches, kept when their id is among the hits, in id order; then the
+--     cut at 51. No vector is tested for a lead in scope any more (except the exact test below). The
+--     candidates are found and sorted in a subquery fenced by offset 0 and the cut is above it: a
+--     cut that the planner could join with the candidates' order would let a generic plan (which
+--     cannot know the scope's size) walk the whole lead table in id order to stop early.
+--   * phrases (anywhere in the query, also inside a negation): the index is given
+--     private.search_loose_query(tsq), a looser query it answers without any recheck (negations
+--     dropped, phrase operators turned into &; every exact match matches it), and the exact query
+--     is tested afterwards, row by row through the insight
+--     primary key, only on the candidates read before the cut: in id order, stopping with the 51st
+--     hit (wide: a filter on the ordered candidates; narrow: on the caller's own candidates, sorted
+--     in a subquery fenced by offset 0, so the test cannot move below that sort). A query without a
+--     phrase operator (plain words, with or without negations) takes the exact query and no test.
+--     The only case still rechecked inside the index scan would be a query with a phrase that the
+--     loose form does not understand (none known), which then behaves as before.
+--   * lead-id branches (both scopes): ranks 0 and 1, ordered by (rank, lead_id) with the cursor's
+--     row comparison inside, cut at 51.
+--   * a branch the cursor has passed does not run: lead ids once the cursor is past rank 1, text
+--     once it is past rank 2 (a forged cursor with k > 2 gives an empty page, as before); these
+--     conditions use variables only, so they are one-time filters in the plan.
+--   * the text bound v_after is the cursor's id on a rank-2 cursor, '' before that (every lead id
+--     is non-empty), so a later page starts where the previous one ended.
 --
 -- Why the results cannot change:
 --   * the page is the first 51 rows, in (match_rank, lead_id) order, of the union of the branches
 --     after the cursor; the first 51 rows of a union are among the first 51 rows of each branch, so
---     cutting each branch to its own first 51 (after the same cursor) keeps every row the page can
---     contain; the outer order, cursor condition and limit are unchanged;
---   * the branches are those of 20261215002250 with the same conditions: the narrow ones are its
---     narrow condition split by whether the id matches (an id match has rank 0 or 1, as before; a
---     lead whose id does not match is kept, with rank 2, exactly when its insight row matches);
+--     cutting a branch to its own first 51 (after the same cursor, after the same scope test)
+--     keeps every row the page can contain; the outer order, cursor condition and limit are
+--     unchanged;
+--   * a text hit is still a lead whose insight row satisfies search_tsv @@ tsq and whose id does
+--     not match; for the narrow scope that is the previous condition (not ilike, and ilike or @@)
+--     with its two parts separated; a lead without an insight row is no hit, as before; when the
+--     index is given the looser query, every exact match is among its candidates and the exact test
+--     on the candidates keeps exactly the exact matches, before the cut;
 --   * the cursor inside a branch is the row comparison (rank, lead_id) > (k, id) with that branch's
 --     ranks: for rank 2 it is k < 2, or k = 2 and lead_id > id, which is lead_id > v_after when the
 --     branch runs at all (k <= 2);
 --   * the snippet, the page of 50, the "more" flag, the cursor encoding and the access log are the
 --     same text as before; match_rank stays numeric.
 --
--- No table, index, grant or setting changes. Same arguments, result keys, checks, errors, rate
--- check, access log, owner hub_api, security definer and search_path ''. create or replace keeps
--- the function's grants.
+-- No table, index or grant change besides the two new private functions (owned by hub_api,
+-- execute for nobody else, as every private helper). api.search_leads keeps its arguments, result
+-- keys, checks, errors, rate check, access log, owner, security definer and search_path '';
+-- create or replace keeps its grants.
 
 set role hub_api;
+
+-- ---------------------------------------------------------------------------
+-- private.lead_text_hits: the leads whose analysed text matches, through the GIN index only
+-- ---------------------------------------------------------------------------
+create function private.lead_text_hits(p_tsq tsquery, p_after text)
+returns setof text
+language sql
+stable
+set search_path = ''
+set enable_seqscan = off
+set enable_indexscan = off
+set enable_indexonlyscan = off
+-- a hit bitmap takes about 64 bytes per heap page with hits; 64MB keeps it exact (never lossy, which
+-- would recheck vectors for plain words) up to about a million pages, far beyond this table
+set work_mem = '64MB'
+as $$
+  select lt.lead_id
+    from private.lead_insight lt
+   where lt.search_tsv @@ p_tsq
+     and lt.lead_id || '' > p_after
+   order by lt.lead_id
+$$;
+
+revoke all on function private.lead_text_hits(tsquery, text) from public, anon, authenticated, service_role;
+
+-- ---------------------------------------------------------------------------
+-- private.search_loose_query: a query the GIN index answers without rechecking any stored vector,
+-- matched by every row the exact query matches
+-- ---------------------------------------------------------------------------
+-- null when the query has no phrase operator anywhere (outside its lexemes), or when anything is
+-- not understood: the caller then gives the index the exact query. Without a phrase operator the
+-- index answers the query exactly, negations included (it knows for every row which words it
+-- holds), so it reads no vector, and a looser query would only make more candidates to test.
+-- With a phrase operator (also one inside a negated part, which the index cannot answer exactly
+-- either):
+--   1. querytree(): the part of the query the index can search, which PostgreSQL derives by
+--      removing negations (a negated side of & is dropped, an | with a negated side becomes true);
+--      every row matching the query matches it;
+--   2. in that, each phrase operator (<-> or <N>) replaced by &: a <N> b matches only rows that hold
+--      a and b, so it implies a & b, and with only & and | above it (no negation is left) replacing
+--      a part by a weaker one keeps every match.
+-- The text is read token by token: a quoted lexeme ('...', with '' and backslash escapes and an
+-- optional :* or weight suffix) is copied as it is, so nothing inside a lexeme is taken for an
+-- operator; any other token than a lexeme, & | ( ), a phrase operator or spaces (a ! included)
+-- gives null. The grouping is kept: the text form puts parentheses around any & or | under a phrase
+-- operator, so the unparenthesised neighbours of a phrase operator are lexemes, other phrase
+-- operators (a chain, which becomes an & chain) or a lower & or | (& still binds tighter than |).
+-- The result must parse and have as many nodes as the searchable part (one operator for another).
+create function private.search_loose_query(p_tsq tsquery)
+returns tsquery
+language plpgsql
+immutable
+set search_path = ''
+as $$
+declare
+  v_tree   text;
+  v_tok    text;
+  v_out    text;
+  v_phrase boolean;
+  v_loose  tsquery;
+begin
+  -- a phrase operator anywhere in the query, read with the same tokens as below
+  v_phrase := false;
+  for v_tok in
+    select m[1]
+    from regexp_matches(p_tsq::text, $re$('(?:[^'\\]|''|\\.)*'(?::[*A-D]+)?|<[^>]*>|[&|()!]| +|.)$re$, 'g') as m
+  loop
+    if v_tok ~ '^<(-|[0-9]+)>$' then
+      v_phrase := true;
+    elsif not (left(v_tok, 1) = '''' or v_tok in ('&', '|', '(', ')', '!') or v_tok ~ '^ +$') then
+      return null;  -- a token not understood
+    end if;
+  end loop;
+  if not v_phrase then
+    return null;
+  end if;
+  v_tree := querytree(p_tsq);
+  if v_tree is null or v_tree = 'T' then
+    return null;
+  end if;
+  v_out := '';
+  for v_tok in
+    select m[1]
+    from regexp_matches(v_tree, $re$('(?:[^'\\]|''|\\.)*'(?::[*A-D]+)?|<[^>]*>|[&|()]| +|.)$re$, 'g') as m
+  loop
+    if left(v_tok, 1) = '''' or v_tok in ('&', '|', '(', ')') or v_tok ~ '^ +$' then
+      v_out := v_out || v_tok;
+    elsif v_tok ~ '^<(-|[0-9]+)>$' then
+      v_out := v_out || '&';
+    else
+      return null;  -- a token not understood
+    end if;
+  end loop;
+  v_loose := v_out::tsquery;
+  if numnode(v_loose) <> numnode(v_tree::tsquery) or v_loose = p_tsq then
+    return null;
+  end if;
+  return v_loose;
+exception when others then
+  return null;
+end
+$$;
+
+revoke all on function private.search_loose_query(tsquery) from public, anon, authenticated, service_role;
 
 -- ---------------------------------------------------------------------------
 -- api.search_leads: lead id (partial) or words in the analysed quotes and summaries
@@ -82,6 +210,8 @@ declare
   v_ck     numeric;
   v_cid    text;
   v_after  text;
+  v_loose  tsquery;
+  v_recheck boolean;
   v_rows   jsonb;
   v_count  integer;
   v_last   jsonb;
@@ -115,6 +245,12 @@ begin
   v_tsq := websearch_to_tsquery('simple'::regconfig, v_q);
   -- the text is searched only for a query with a positive term (see 20261215002250_search_speed)
   v_text := numnode(v_tsq) > 0 and querytree(v_tsq) <> 'T';
+  -- the query the GIN index is given: for a query with a phrase a looser one that needs no recheck
+  -- of the stored vectors, and then the exact query is tested on the candidates a page can reach
+  -- (v_recheck); otherwise the exact query itself (see the note at the top)
+  v_loose := private.search_loose_query(v_tsq);
+  v_recheck := v_loose is not null;
+  v_loose := coalesce(v_loose, v_tsq);
   -- the roles private.in_scope lets see every lead: keep this list in step with in_scope
   v_wide := coalesce(v.app_role in ('leadership', 'admin'), false);
 
@@ -165,19 +301,24 @@ begin
          order by d.match_rank, d.lead_id
          limit 51)
         union all
-        -- wide scope, words in the analysed text, rank 2, in lead_id order from the cursor on: a
-        -- walk of lead_insight_pkey that stops at 51 hits for a common word, the GIN index
-        -- lead_insight_search_tsv_idx for a rare one; a lead whose id matches too is in the branch
-        -- above with its better rank, so it is left out here and appears once
+        -- wide scope, words in the analysed text, rank 2: the candidates after the cursor in id order
+        -- (private.lead_text_hits, the GIN index only), joined to their lead, without the leads whose
+        -- id matches (they are in the branch above with their better rank, so each appears once), in
+        -- scope, cut at 51. The candidates come out of the function scan already in order (with
+        -- ordinality), so the join is a nested loop that stops with the 51st row; the exact test of
+        -- a loosened query is written on the candidate (t.lead_id), so it is a filter on that ordered
+        -- scan and runs only on the candidates read before the cut, one primary-key probe each
         (select l.lead_id, l.lead_status, l.status_bucket, l.owner_person_id, 2::numeric as match_rank
-         from private.lead_insight lt
-         join private.lead l on l.lead_id = lt.lead_id
+         from private.lead_text_hits(v_loose, v_after) with ordinality as t (lead_id, n)
+         join private.lead l on l.lead_id = t.lead_id
          where v_wide and v_text and (v_cursor is null or v_ck <= 2)
-           and lt.lead_id > v_after and l.lead_id > v_after
-           and lt.search_tsv @@ v_tsq
            and l.lead_id not ilike v_like
            and private.in_scope(l, v)
-         order by lt.lead_id
+           and case when v_recheck
+                    then coalesce((select x.search_tsv @@ v_tsq from private.lead_insight x
+                                   where x.lead_id = t.lead_id), false)
+                    else true end
+         order by t.n
          limit 51)
         union all
         -- narrow scope (advisor, manager), lead ids of the caller's own leads, found through the
@@ -197,24 +338,31 @@ begin
          order by d.match_rank, d.lead_id
          limit 51)
         union all
-        -- narrow scope, words in the analysed text of the caller's leads whose id does not match,
-        -- rank 2, in lead_id order from the cursor on. The text test keeps the shape of
-        -- 20261215002250: the insight row left-joined and tested in one condition with the id test,
-        -- which the GIN index cannot serve, so only the caller's own leads' vectors are ever tested
-        -- (the GIN index would first find every text hit in the whole table, far more than a small
-        -- scope holds when the planner cannot tell how common the word is); with "not ilike" before
-        -- it, the condition keeps exactly the text-only hits. Ordered by lead_id with a limit, the
-        -- caller's leads can be walked in id order until 51 hits.
-        (select l.lead_id, l.lead_status, l.status_bucket, l.owner_person_id, 2::numeric as match_rank
-         from private.lead l
-         left join private.lead_insight lt on lt.lead_id = l.lead_id
-         where not v_wide and v_text and (v_cursor is null or v_ck <= 2)
-           and (l.owner_person_id = v.person_id or l.manager_person_id = v.person_id)
-           and private.in_scope(l, v)
-           and l.lead_id > v_after
-           and l.lead_id not ilike v_like
-           and (l.lead_id ilike v_like or lt.search_tsv @@ v_tsq)
-         order by l.lead_id
+        -- narrow scope, words in the analysed text, rank 2: the caller's own leads whose id does not
+        -- match and that are among the candidates after the cursor (private.lead_text_hits, the GIN
+        -- index only; no vector is tested lead by lead), in id order; the exact test of a loosened
+        -- phrase runs above that subquery (offset 0: a condition is not moved into a subquery with
+        -- an offset, so the test stays above the sort), on these candidates in
+        -- order, and stops with the 51st hit. The subquery itself is not cut: it holds at most the
+        -- caller's own leads, read without any vector, and a cut in id order would let a generic plan
+        -- (which cannot know the scope's size) walk the whole lead table in id order to stop early
+        (select c.lead_id, c.lead_status, c.status_bucket, c.owner_person_id, 2::numeric as match_rank
+         from (
+           select l.lead_id, l.lead_status, l.status_bucket, l.owner_person_id
+           from private.lead l
+           where not v_wide and v_text and (v_cursor is null or v_ck <= 2)
+             and (l.owner_person_id = v.person_id or l.manager_person_id = v.person_id)
+             and private.in_scope(l, v)
+             and l.lead_id not ilike v_like
+             and l.lead_id in (select t.lead_id from private.lead_text_hits(v_loose, v_after) as t (lead_id))
+           order by l.lead_id
+           offset 0
+         ) as c
+         where case when v_recheck
+                    then coalesce((select x.search_tsv @@ v_tsq from private.lead_insight x
+                                   where x.lead_id = c.lead_id), false)
+                    else true end
+         order by c.lead_id
          limit 51)
       ) as m
       where v_cursor is null or (m.match_rank, m.lead_id) > (v_ck, v_cid)
