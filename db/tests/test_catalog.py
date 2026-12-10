@@ -27,6 +27,8 @@ EXPECTED_API = {
     "call_list", "call_list_team", "lead_brief", "call_list_mark",
     # 20261215002200_pod_teams
     "admin_teams", "admin_decide_pod", "admin_set_team_source", "admin_apply_teams",
+    # 20261219002600_exports
+    "export_leads_start", "export_leads_page", "export_lead_start",
 }
 
 API_ROLES = ("anon", "authenticated", "service_role")
@@ -94,12 +96,17 @@ LEAD_FUNCTIONS = {"list_leads", "search_leads", "home_counts", "open_lead", "lea
                   "call_card", "mark_promise",
                   "me", "lead_filter_options", "home_breakdown", "personas", "persona_page",
                   "chat_open", "chat_ask", "chat_poll", "chat_clear",
-                  "call_list", "call_list_team", "lead_brief", "call_list_mark"}
+                  "call_list", "call_list_team", "lead_brief", "call_list_mark",
+                  "export_leads_start", "export_leads_page", "export_lead_start"}
 
 
 @pytest.mark.parametrize("name", sorted(LEAD_FUNCTIONS))
 def test_lead_functions_filter_through_in_scope(su, name):
     src = next(r[6] for r in api_functions(su) if r[1] == name).lower()
+    if name in ("export_leads_start", "export_leads_page"):
+        # their leads come only from the row source, whose every row passes private.in_scope
+        assert "private.export_lead_rows(" in src and "from private.lead " not in src
+        src = su.execute("select prosrc from pg_proc where proname = 'export_lead_rows'").fetchone()[0].lower()
     assert "private.in_scope(" in src
 
 
@@ -201,6 +208,39 @@ def test_formatted_date_helpers_are_declared_as_designed(su):
     assert {k: v[0] for k, v in got.items()} == FORMATTED_DATE_HELPERS
     for signature, (_vol, secdef, config, owner) in got.items():
         assert secdef is False and config == ['search_path=""'] and owner == "hub_api", signature
+
+
+# 20261219002600_exports: the export helpers. The filter check and the role switch raise, so they are
+# stable; the row source is plain SQL without settings (so the planner inlines it), stable.
+EXPORT_HELPERS = {
+    "private.lead_list_filters(jsonb)": ("s", "plpgsql", ['search_path=""']),
+    "private.export_allowed(private.access_ctx)": ("s", "plpgsql", ['search_path=""']),
+    "private.export_lead_rows(private.access_ctx,text[],text[],text[],text,text[],boolean,boolean,bigint,text,"
+    "date,date,boolean,date,text,text,text)": ("s", "sql", None),
+}
+
+
+def test_export_helpers_are_declared_as_designed(su):
+    rows = su.execute(
+        """select p.oid::regprocedure::text, p.provolatile, l.lanname, p.proconfig, p.prosecdef,
+                  pg_get_userbyid(p.proowner)
+           from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang
+           where n.nspname = 'private' and p.proname in ('lead_list_filters', 'export_allowed', 'export_lead_rows')"""
+    ).fetchall()
+    got = {sig.replace(", ", ","): (vol, lang, config) for sig, vol, lang, config, _sd, _o in rows}
+    assert got == EXPORT_HELPERS
+    assert all(secdef is False and owner == "hub_api" for *_x, secdef, owner in rows)
+
+
+def test_export_rows_are_inlined_into_the_callers(su):
+    """The planner inlines the row source: the plan reads private.lead directly, no function scan."""
+    with su.transaction(force_rollback=True):
+        su.execute("set local role hub_api")
+        plan = "\n".join(r[0] for r in su.execute(
+            """explain select count(*) from private.export_lead_rows(
+                 row(null, null, null, 'leadership', null)::private.access_ctx, null, null, null, null, null,
+                 null, null, null, null, null, null, false, date '2026-12-02', 'priority', null, null)""").fetchall())
+    assert "Function Scan" not in plan and " on lead " in plan, plan
 
 
 WORKER_FUNCTIONS = {

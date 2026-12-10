@@ -3,6 +3,7 @@ role none, inactive in HR, disabled by an admin, outside the domain, and anon.""
 
 from __future__ import annotations
 
+import uuid
 from datetime import date
 
 import pytest
@@ -13,7 +14,9 @@ LEAD_FUNCTIONS = ["list_leads", "search_leads", "home_counts", "open_lead", "lea
                   "call_card", "mark_promise", "data_freshness",
                   "me", "lead_filter_options", "home_breakdown", "personas", "persona_page",
                   # 20261216002300_call_list
-                  "call_list", "call_list_team", "lead_brief", "call_list_mark"]
+                  "call_list", "call_list_team", "lead_brief", "call_list_mark",
+                  # 20261219002600_exports
+                  "export_leads_start", "export_leads_page", "export_lead_start"]
 ALLOWLIST_FUNCTIONS = ["admin_list_leadership", "admin_add_leadership", "admin_remove_leadership",
                        "admin_list_program_facts", "admin_save_program_fact", "admin_set_program_fact_state",
                        "admin_list_playbook_snippets", "admin_save_playbook_snippet",
@@ -83,6 +86,10 @@ def args_for(world: World, fn: str, key: str) -> dict:
         "admin_decide_pod": {"p_pod": "Pod Matrix", "p_decision": "no_leader"},
         "admin_set_team_source": {"p_source": "hr", "p_expect_leads": 0},
         "admin_apply_teams": {},
+        "export_leads_start": {"p_filters": {}},
+        # no run of the caller's has this id: allowed callers get not_found (existence never revealed)
+        "export_leads_page": {"p_export_id": uuid.UUID(int=0)},
+        "export_lead_start": {"p_lead_id": lead},
     }[fn]
 
 
@@ -102,8 +109,10 @@ def test_role_matrix(as_user, world, fn, key):
     user = world.users[key]
     api = as_user(key)
     kwargs = args_for(world, fn, key)
-    if fn == "call_list_mark" and user.role in ("leadership", "admin"):
-        # allowed to call, but a tick needs a lead the caller owns, and they own none
+    if (fn == "call_list_mark" and user.role in ("leadership", "admin")) or (
+            fn == "export_leads_page" and user.role != "denied"):
+        # allowed to call, but a tick needs a lead the caller owns, and they own none; a page needs
+        # a run of the caller's own
         with pytest.raises(ApiError) as info:
             api.call(fn, rollback=True, **kwargs)
         assert info.value.message == "not_found", info.value
