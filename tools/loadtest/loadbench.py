@@ -244,6 +244,22 @@ def cases_for(su: psycopg.Connection, actor: Actor, meta: dict) -> list[Case]:
                          {"p_filters": {"pod": pod_pa[0]}, "p_sort": "priority", "p_size": 50}),
                     Case("list_leads one advisor", "leads", "list_leads",
                          {"p_filters": {"pa": pod_pa[1]}, "p_sort": "priority", "p_size": 50})]
+    # 20261216002300: today's call list (the caller's own, one advisor's, the team table) and the brief
+    if su.execute("select to_regclass('private.lead_signal') is not null").fetchone()[0]:
+        out += [Case("call_list", "home", "call_list"), Case("call_list all", "home", "call_list", {"p_all": True})]
+        top = su.execute(
+            f"""select l.owner_person_id, l.pod from private.lead l where {where} and l.owner_person_id is not null
+                group by 1, 2 order by count(*) desc, 1, 2 limit 1""", params).fetchone()
+        if actor.app_role == "manager":
+            out.append(Case("call_list_team", "home", "call_list_team"))
+        if actor.app_role in ("leadership", "admin") and top and top[1]:
+            out.append(Case("call_list_team one pod", "home", "call_list_team", {"p_pod": top[1]}))
+        if actor.app_role != "pa" and top:
+            out.append(Case("call_list one advisor", "home", "call_list", {"p_pa": top[0]}))
+        if few:
+            out.append(Case("lead_brief few calls", "home", "lead_brief", {"p_lead_id": few[0]}))
+        if many:
+            out.append(Case("lead_brief many calls", "home", "lead_brief", {"p_lead_id": many[0]}))
     if actor.app_role == "admin":
         out += [Case("admin_ops_status", "admin", "admin_ops_status"),
                 Case("admin_access_log", "admin", "admin_access_log", {"p_size": 50}),

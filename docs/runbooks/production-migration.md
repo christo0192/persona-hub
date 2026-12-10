@@ -5,7 +5,8 @@ workflow does the applying; your part is the dump before, the approval, and the 
 
 Rules the migrations already follow (from the design): every migration has a down file with
 the same name in `supabase/migrations_down/`; functions change by expand and contract, so the
-app and the database can deploy in either order; Postgres runs the whole set in one transaction,
+app and the database can deploy in either order unless a section below says otherwise (the call
+list: database first); Postgres runs the whole set in one transaction,
 so a failure leaves nothing half done.
 
 ## Before
@@ -58,6 +59,39 @@ Use this if the migration applied but breaks the app.
 4. If a down file cannot undo it (data was rewritten), restore from the dump:
    [database-restore.md](database-restore.md), "From your own dump".
 5. Revert the migration's commit on `main` so the next deploy does not apply it again.
+
+## Today's call list (migration 20261216002300_call_list)
+
+Adds today's call list and the pre-call brief on Home (`api.call_list`, `call_list_team`,
+`lead_brief`, `call_list_mark`), the table of call signals filled by a trigger on every call
+analysis, the "Called" ticks, and the flag `brief_peer_replies` (off). Unlike the general rule
+above, the order matters here: the new Home has no fallback.
+
+Deploy, in this order:
+1. **Database** (this runbook). It changes no existing function: `home_counts`, `home_breakdown`,
+   `list_leads` and `todo_reason` are as before, so the web that is live keeps working unchanged
+   on the new database (its Home card still reads `list_leads` and `home_counts`). The trigger only
+   adds a row per call analysis; an older worker is unaffected.
+2. **Web.** Home shows the call list and the brief. Never deploy this web before step 1: on an
+   older database every advisor's Home card and the managers' "Today's calls by advisor" show an
+   error (the old card is gone), and only the counts tile still works.
+3. **Worker**, any time after step 1. Its nightly prune deletes ticks older than 7 days
+   (`call_list_prune` in the night's run: `ok`). An older worker never prunes them: harmless for
+   weeks (a few hundred rows a day).
+
+Check after step 2: an advisor's Home shows the list with "Called today"; a manager's Home shows
+one row per advisor; opening a lead shows the brief without a "What worked" reply summary (the flag
+is off and stays off until summaries are vetted by the worker's masker; see `docs/api.md`).
+
+Rollback, in this order:
+1. **Web first**: redeploy the previous web; it works on either database.
+2. Then the **database** with `action = down`. It drops the four functions, the signals (the next
+   up rebuilds them from the call analyses), the ticks (lost: at most a week of "Called" marks) and
+   the flag; nothing else changes.
+3. The **worker** needs no rollback: on the older database its prune step records `absent` and the
+   other prunes run as before.
+Never roll the database back while the new web is live (Home would show errors until the web is
+rolled back).
 
 ## Teams from the pod mapping (migration 20261215002200_pod_teams)
 

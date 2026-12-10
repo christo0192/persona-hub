@@ -4,11 +4,13 @@
  *   manager     "Team overview": stat band, calls to make today (with PA), PAs on the team, mix, objections
  *   leadership  "Overview": stat band, persona mix chart, top objections, leads by status, today's work, pods
  *   and admin
- * Everything comes from api.home_counts, api.home_breakdown, api.list_leads (the calls queue),
- * api.personas (names) and app.taxonomy_label (objection labels). Prototype panels whose numbers
+ * Everything comes from api.home_counts, api.home_breakdown, api.call_list and api.call_list_team
+ * (today's call list; its total is also the "Calls to make today" figure, so the two never
+ * disagree), api.personas (names) and app.taxonomy_label (objection labels). Prototype panels whose numbers
  * the API does not provide (enrolment rate by persona, which call reveals the persona) are left out.
  */
 import { Link } from "react-router-dom";
+import { useCallList, useCallListTeam } from "../../api/callList";
 import { useHomeBreakdown, useHomeCounts, usePersonaNames, useTaxonomyLabels } from "../../api/queries";
 import type { HomeBreakdown, HomeCounts, Me } from "../../api/types";
 import { Card } from "../../components/Card";
@@ -21,7 +23,15 @@ import { fmt, longDay, monthName, pct, pl } from "../../lib/format";
 import { BUCKET_LABEL, BUCKET_ORDER } from "../../lib/labels";
 import { leadsHref } from "../../lib/leadsLink";
 import { useCurrentUser } from "../../shell/MeContext";
-import { CallsTodayCard, Loaded, NumLink, ObjectionList, OwnersTable, PersonaMixList, PodsTable } from "./parts";
+import { CALLS_ANCHOR, CallListCard, CallWorkspace } from "./CallList";
+import { Loaded, NumLink, ObjectionList, OwnersTable, PersonaMixList, PodsTable } from "./parts";
+import { TeamCallList } from "./TeamCallList";
+
+/**
+ * The older "to do" count (api.home_counts.calls_today, the Leads page's "today" filter). It is a
+ * different definition from the call list's total, so on Home it never carries the list's name.
+ */
+const OLDER_COUNT = "Leads with something due";
 
 export function HomePage() {
   const me = useCurrentUser();
@@ -44,6 +54,42 @@ function Band({ counts, children }: { counts: ReturnType<typeof useHomeCounts>; 
   return children(counts.data);
 }
 
+/**
+ * "Calls to make today": the call list's own total and how many were called so far, so the figure
+ * and the list under it agree; it links to the list on this page. Until the list loads the figure
+ * is a placeholder. If the list cannot be read at all, the tile shows the older home_counts figure
+ * under its own name ("Leads with something due", linking to the Leads filter that counts it), so
+ * it is never read as the list's number.
+ */
+function CallsStat({
+  list,
+  team,
+  fallback,
+}: {
+  list?: ReturnType<typeof useCallList>;
+  team?: ReturnType<typeof useCallListTeam>;
+  fallback: HomeCounts;
+}) {
+  const own = list?.data;
+  const t = team?.data?.totals;
+  const figure = own ? { n: own.total, called: own.called_today } : t ? { n: t.to_call, called: t.called_today } : null;
+  const failed = list ? list.isError : !!team?.isError;
+  if (!figure && failed) {
+    return (
+      <Stat label={OLDER_COUNT} value={fallback.calls_today} sub="From the Leads page" to={leadsHref({ todo: "today" })} testId="stat-calls-today" />
+    );
+  }
+  return (
+    <Stat
+      label="Calls to make today"
+      value={figure ? figure.n : null}
+      sub={figure ? `${fmt(figure.called)} called so far` : " "}
+      to={`#${CALLS_ANCHOR}`}
+      testId="stat-calls-today"
+    />
+  );
+}
+
 // ---------------------------------------------------------------------------
 // PA
 // ---------------------------------------------------------------------------
@@ -51,36 +97,35 @@ function Band({ counts, children }: { counts: ReturnType<typeof useHomeCounts>; 
 function PaHome({ me }: { me: Me }) {
   const counts = useHomeCounts();
   const breakdown = useHomeBreakdown();
-  const c = counts.data;
+  const calls = useCallList(null);
+  const l = calls.data;
   return (
     <div data-testid="home-pa">
-      <PageHeader
-        title="Today"
-        sub={`${longDay(me.today)}${c ? `, ${fmt(c.calls_today)} ${pl(c.calls_today, "call")} to make` : ""}`}
-      />
+      <PageHeader title="Today" sub={`${longDay(me.today)}${l ? `, ${fmt(l.total)} ${pl(l.total, "call")} to make` : ""}`} />
       <Band counts={counts}>
         {(c) => (
           <StatBand label="Today in figures">
             <Stat label="My leads" value={c.my_leads} sub={`${fmt(c.ready_to_enrol)} ready to enrol`} to="/my-leads" testId="stat-my-leads" />
-            <Stat label="Calls to make today" value={c.calls_today} sub={`${fmt(c.going_quiet)} going quiet`} to={leadsHref({ todo: "today" })} testId="stat-calls-today" />
+            <CallsStat list={calls} fallback={c} />
             <Stat label="Promises due" value={c.promises_due} sub={`${fmt(c.promises_overdue)} overdue`} to={leadsHref({ todo: "promise" })} testId="stat-promises" />
             <Stat label="Ready to enrol" value={c.ready_to_enrol} sub={`${fmt(c.enrolled)} enrolled so far`} testId="stat-rte" />
           </StatBand>
         )}
       </Band>
-      <div className="grid-home">
-        <div className="stack">
-          <CallsTodayCard total={c?.calls_today ?? null} sub="Most urgent first" />
-        </div>
-        <div className="side">
-          <Card title="My persona mix" sub="Your leads by persona">
-            <Loaded q={breakdown}>{(b) => <PersonaMixList breakdown={b} />}</Loaded>
-          </Card>
-          <Card title="Top objections on my leads" sub="Leads that raised each one">
-            <Loaded q={breakdown}>{(b) => <ObjectionList breakdown={b} />}</Loaded>
-          </Card>
-        </div>
-      </div>
+      <CallWorkspace
+        side={
+          <>
+            <Card title="My persona mix" sub="Your leads by persona">
+              <Loaded q={breakdown}>{(b) => <PersonaMixList breakdown={b} />}</Loaded>
+            </Card>
+            <Card title="Top objections on my leads" sub="Leads that raised each one">
+              <Loaded q={breakdown}>{(b) => <ObjectionList breakdown={b} />}</Loaded>
+            </Card>
+          </>
+        }
+      >
+        {(link) => <CallListCard link={link} pa={null} myPersonId={me.person_id} />}
+      </CallWorkspace>
     </div>
   );
 }
@@ -92,6 +137,7 @@ function PaHome({ me }: { me: Me }) {
 function TeamHome({ me }: { me: Me }) {
   const counts = useHomeCounts();
   const breakdown = useHomeBreakdown();
+  const teamCalls = useCallListTeam(null);
   const owners = breakdown.data?.by_owner ?? [];
   const month = monthName(breakdown.data?.month_start ?? me.today);
   const enrolledMonth = owners.reduce((a, r) => a + r.enrolled_this_month, 0);
@@ -109,7 +155,7 @@ function TeamHome({ me }: { me: Me }) {
               to="/my-leads"
               testId="stat-my-leads"
             />
-            <Stat label="Calls to make today" value={c.calls_today} sub={`${fmt(c.going_quiet)} going quiet`} to={leadsHref({ todo: "today" })} testId="stat-calls-today" />
+            <CallsStat team={teamCalls} fallback={c} />
             <Stat label="Promises due" value={c.promises_due} sub={`${fmt(c.promises_overdue)} overdue`} to={leadsHref({ todo: "promise" })} testId="stat-promises" />
             <Stat
               label="Ready to enrol"
@@ -120,9 +166,8 @@ function TeamHome({ me }: { me: Me }) {
           </StatBand>
         )}
       </Band>
-      <div className="grid-home">
-        <div className="stack">
-          <CallsTodayCard withPa total={counts.data?.calls_today ?? null} sub="Across the team, most urgent first" />
+      <CallWorkspace
+        after={
           <Card title="PAs on the team" sub="Your own leads are included as a row" flush testId="owners">
             <Loaded q={breakdown}>
               {(b) =>
@@ -134,16 +179,20 @@ function TeamHome({ me }: { me: Me }) {
               }
             </Loaded>
           </Card>
-        </div>
-        <div className="side">
-          <Card title="Team persona mix" sub="The team's leads by persona">
-            <Loaded q={breakdown}>{(b) => <PersonaMixList breakdown={b} />}</Loaded>
-          </Card>
-          <Card title="Top objections on the team" sub="Leads that raised each one">
-            <Loaded q={breakdown}>{(b) => <ObjectionList breakdown={b} />}</Loaded>
-          </Card>
-        </div>
-      </div>
+        }
+        side={
+          <>
+            <Card title="Team persona mix" sub="The team's leads by persona">
+              <Loaded q={breakdown}>{(b) => <PersonaMixList breakdown={b} />}</Loaded>
+            </Card>
+            <Card title="Top objections on the team" sub="Leads that raised each one">
+              <Loaded q={breakdown}>{(b) => <ObjectionList breakdown={b} />}</Loaded>
+            </Card>
+          </>
+        }
+      >
+        {(link) => <TeamCallList link={link} me={me} pods={null} />}
+      </CallWorkspace>
     </div>
   );
 }
@@ -161,6 +210,7 @@ function OrgHome({ me }: { me: Me }) {
   const breakdown = useHomeBreakdown();
   const placed = placedOf(breakdown.data);
   const provisional = breakdown.data?.persona_mix.find((r) => r.code === "PROV")?.leads ?? 0;
+  const pods = (breakdown.data?.by_pod ?? []).flatMap((r) => (r.pod ? [r.pod] : []));
   return (
     <div data-testid="home-org">
       <PageHeader title="Overview" sub={`${longDay(me.today)}, all pods`} />
@@ -202,7 +252,7 @@ function OrgHome({ me }: { me: Me }) {
                 {(c) => (
                   <ul className="plist" data-testid="todays-work">
                     <li>
-                      <Link to={leadsHref({ todo: "today" })}>Calls to make today</Link>
+                      <Link to={leadsHref({ todo: "today" })}>{OLDER_COUNT}</Link>
                       <NumLink n={c.calls_today} label="" />
                     </li>
                     <li>
@@ -230,6 +280,16 @@ function OrgHome({ me }: { me: Me }) {
             }
           </Loaded>
         </Card>
+        <CallWorkspace
+          wide
+          side={
+            <Card title="Before you call" sub="The brief of a lead opens here">
+              <p className="muted">Choose a pod, open an advisor&apos;s list, then a lead.</p>
+            </Card>
+          }
+        >
+          {(link) => <TeamCallList link={link} me={me} pods={pods} />}
+        </CallWorkspace>
       </div>
     </div>
   );

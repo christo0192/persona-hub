@@ -117,6 +117,43 @@ def test_a_failing_chat_step_never_fails_or_skips_the_nightly_prune(
     assert out["chat_request"] == 2 and out["chat_keep_days"] == 30
 
 
+@pytest.mark.parametrize("chat", ["off", "on"])
+def test_the_call_list_prune_runs_last_on_its_own_whatever_the_chat_says(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, chat: str
+) -> None:
+    s = service({**BASE, "HUB_CHAT": chat, "HUB_MODEL_WEEKLY_MIN_LEFT_PCT": "33"},
+                chat_model=FakeModel(ok_result(answer())))  # fmt: skip
+    order: list[str] = []
+    monkeypatch.setattr(s, "connect", lambda: FakeConn())
+    monkeypatch.setattr(s, "_prune_retention", lambda: order.append("retention") or {"access_log": 3})
+    monkeypatch.setattr(s.chat_store, "reclaim", lambda conn: order.append("chat_reclaim") or {})
+    monkeypatch.setattr(s.chat_store, "prune", lambda conn, keep: order.append("chat_prune") or {})
+    monkeypatch.setattr("hub_worker.service.DbTxStore.prune",
+                        lambda self, conn, masker: order.append("tx") or {})  # fmt: skip
+    monkeypatch.setattr(s, "prune_call_list",
+                        lambda conn: order.append("call_list") or {"call_list_done": 4})  # fmt: skip
+    out = s.prune()
+    assert order == ["retention", "chat_reclaim", "chat_prune", "tx", "call_list"]
+    assert out["call_list_prune"] == "ok" and out["call_list_done"] == 4 and out["access_log"] == 3
+
+    def absent(conn: Any) -> dict[str, Any]:
+        raise pg_errors.UndefinedFunction("worker.prune_call_list")
+
+    monkeypatch.setattr(s, "prune_call_list", absent)
+    with caplog.at_level(logging.INFO):
+        out = s.prune()
+    assert out["call_list_prune"] == "absent" and out["call_list_done"] == 0 and out["access_log"] == 3
+    assert "call list prune: skipped, worker.prune_call_list is not installed" in caplog.text
+    assert "call list prune: skipped, the chat functions" not in caplog.text
+
+    def broken(conn: Any) -> dict[str, Any]:
+        raise psycopg.OperationalError("the pooler went away")
+
+    monkeypatch.setattr(s, "prune_call_list", broken)
+    out = s.prune()
+    assert out["call_list_prune"] == "failed" and out["access_log"] == 3 and out["chat_prune"] == "ok"
+
+
 def test_chat_on_without_a_usable_prompt_runs_everything_else(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

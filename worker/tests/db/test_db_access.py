@@ -200,6 +200,23 @@ def test_prune_removes_only_expired_rows(wconn, su):
     su.execute("delete from private.access_log")
 
 
+def test_the_call_list_prune_keeps_seven_days(wconn, su):
+    from hub_worker.service import Service
+
+    su.execute("insert into private.lead (lead_id, status_bucket, stage) values ('LCL', 'fu', 'followup')")
+    user = "00000000-0000-0000-0000-00000000000b"
+    for days in (8, 7, 0):
+        su.execute(
+            "insert into private.call_list_done (user_id, lead_id, day)"
+            " values (%s, 'LCL', private.today_ist() - %s)",
+            [user, days],
+        )
+    assert Service.prune_call_list(None, wconn) == {"call_list_done": 1}  # type: ignore[arg-type]
+    kept = su.execute("select private.today_ist() - day from private.call_list_done order by day").fetchall()
+    assert [k[0] for k in kept] == [7, 0]
+    su.execute("delete from private.lead where lead_id = 'LCL'")
+
+
 def test_the_worker_can_call_only_its_own_narrow_functions(su):
     rows = su.execute(
         """select n.nspname, p.proname
@@ -229,6 +246,7 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
         ("worker", "export_rows"),
         ("worker", "lead_open_burst"),
         ("worker", "lock_teams"),
+        ("worker", "prune_call_list"),
         ("worker", "prune_chat"),
         ("worker", "prune_chat_tx"),
         ("worker", "prune_dials"),

@@ -155,6 +155,8 @@ PRIVATE_TABLES = [
     "chat_request", "chat_usage", "chat_user_day",
     # 20261214002100_chat_transcripts: the transcript store (leads, calls, misses), the group figures' cache
     "chat_tx_lead", "chat_tx_call", "chat_tx_miss", "chat_group_cache", "chat_group_cache_reset",
+    # 20261216002300_call_list: the latest analysed call's signals, the "Called" ticks
+    "lead_signal", "call_list_done",
     # 20261215002200_pod_teams: the stored pod mapping and the pod leader decisions
     "pod_member", "pod_leader",
 ]

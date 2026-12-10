@@ -26,6 +26,8 @@ ACTION = {
     "me": "me", "lead_filter_options": "options", "home_breakdown": "home", "personas": "persona",
     "persona_page": "persona",
     **{fn: "admin" for fn in NEW_ADMIN},
+    # 20261216002300_call_list
+    "call_list": "list", "call_list_team": "list", "lead_brief": "open", "call_list_mark": "mark",
 }
 LIMITS = {"list": 600, "search": 300, "home": 600, "open": 300, "calls": 600, "mark": 300, "fresh": 600,
           "admin": 300, "me": 600, "options": 600, "persona": 600,
@@ -38,6 +40,8 @@ LOGGED = {
     "admin_set_user_disabled": "admin", "admin_unmatched_owners": "admin", "admin_add_owner_alias": "admin",
     "admin_set_work_day": "admin",
     **{fn: "admin" for fn in NEW_ADMIN},
+    # 20261216002300_call_list: the brief is a lead read; the lists and the tick are list rows
+    "call_list": "list", "call_list_team": "list", "lead_brief": "open_lead", "call_list_mark": "list",
 }
 
 
@@ -152,6 +156,7 @@ def test_access_log_written_where_the_design_says(su, as_user, world, fn):
         su.execute("delete from private.owner_alias")
         su.execute("delete from private.work_calendar where day = '2026-12-25'")
         su.execute("insert into private.work_calendar (day, is_working_day) values ('2026-12-25', true)")
+        su.execute("delete from private.call_list_done")
         su.execute("delete from private.pod_leader")
     rows = log_rows(su, user.user_id)[before:]
     if fn in LOGGED:

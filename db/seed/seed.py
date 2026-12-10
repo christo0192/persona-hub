@@ -26,6 +26,13 @@ synthetic transcript id and a stored compact transcript of invented lines (priva
 through the store's own write helper), and the leads count as asked at their last turn. The flag
 chat_transcripts is left as the migration set it (every part off). A generator of its own again.
 
+Call list (when the database has it): some analysed calls carry a callback date the lead asked for
+or a discount ask in their card (the trigger copies them into private.lead_signal), and the open
+leads of the first two advisors are shaped so each group of today's list has a few rows: promises
+due, a callback date, a CRM follow-up date, buying signals, new leads, leads going cold (one dialled
+today without connecting), and one lead ticked "Called" today by that advisor's dev-stack account.
+A generator of its own once more.
+
 Pod teams (when the database has them): an invented pod mapping (pods named after the first six
 managers, "Manager 01" to "Manager 06", plus the special pods "Leads", "Others" and "Left"), each
 person's place in it (by PA name, one by a manual alias, some not placed), one name that matches
@@ -383,6 +390,7 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
                                  made_on + timedelta(days=rnd.randint(1, 5)) if stated else None,
                                  "stated" if stated else "default_2_working_days"))
 
+    analyses = add_call_signals(analyses, n_leads)
     with conn.cursor() as cur:
         copy_rows(cur, "private.lead", (
             "lead_id", "sf_record_id", "owner_name_raw", "owner_person_id", "manager_person_id", "pod", "lead_status",
@@ -439,6 +447,7 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
     reference = seed_reference(conn, rnd, today, leads, personas, exchanges, calls)
     reference.update(seed_chat(conn, n_leads, today, leads, insights, calls, ids, domain))
     reference.update(seed_pods(conn, people, ids, domain))
+    reference.update(seed_call_list(conn, n_leads, today, ids, domain))
     return {"people": len(people), "leads": len(leads), "calls": len(calls), "dials": sum(len(d[3]) for d in dials),
             "items": len(items),
             "promises": len(promises), "events": len(events), "insights": len(insights),
@@ -547,6 +556,135 @@ def seed_chat_transcripts(conn, n_leads, calls_of, last_asked) -> int:
         conn.execute("update private.chat_tx_lead set last_used_at = %s where lead_id = %s",
                      [last_asked[lead_id], lead_id])
     return stored
+
+
+def add_call_signals(analyses: list[tuple], n_leads: int) -> list[tuple]:
+    """Some analysed calls get the two signals the call list reads from a call's card: a callback date
+    the lead asked for (a few days after the call) and a discount ask. A generator of their own."""
+    srnd = random.Random(f"call-signals-{n_leads}")
+    out = []
+    for call_id, version, lead_id, card, timings, checks in analyses:
+        body = dict(card.obj)
+        started = datetime.fromisoformat(timings.obj["seen"])
+        if srnd.random() < 0.25:
+            body["next_step"] = {"what": "Synthetic next step: call back to confirm the batch.",
+                                 "quote": "Synthetic quote: call me later this week.", "minute": 20.0,
+                                 "callback_on": (started.date() + timedelta(days=srnd.randint(1, 6))).isoformat()}
+        if srnd.random() < 0.15:
+            body["price"] = {"quoted": None, "monthly_emi": None, "discounts": [],
+                             "discount_asks": [{"quote": "Synthetic quote: is there any discount?", "minute": 25.0}]}
+        out.append((call_id, version, lead_id, Jsonb(body), timings, checks))
+    return out
+
+
+def seed_call_list(conn, n_leads, today, ids, domain) -> dict[str, int]:
+    """Today's call list for the first two advisors: their open leads, in lead id order, shaped one
+    per role so each group of the list has rows, and one lead ticked "Called" today by the advisor's
+    dev-stack account (plus an old tick the nightly prune would remove)."""
+    if not conn.execute("select to_regclass('private.call_list_done') is not null").fetchone()[0]:
+        return {"call_list_leads": 0, "call_list_ticks": 0, "call_signals": 0}
+    now = datetime.now(IST)
+    tried = now - timedelta(minutes=20)
+    if tried.date() != today:
+        tried = now
+
+    def at(days_ago: int, hour: int) -> datetime:
+        return datetime.combine(today - timedelta(days=days_ago), datetime.min.time(), IST) + timedelta(hours=hour)
+
+    def new_call(lead_id: str, owner: int, started: datetime, card: dict) -> None:
+        call_no = conn.execute("select coalesce(max(call_no), 0) + 1 from private.call where lead_id = %s",
+                               [lead_id]).fetchone()[0]
+        call_id = f"C-{lead_id}-cl{call_no}"
+        conn.execute(
+            """insert into private.call (call_id, lead_id, pa_person_id, started_at, duration_ms, connected,
+                   connected_3min, analysis_state, call_no) values (%s, %s, %s, %s, 900000, true, true, 'ready', %s)""",
+            [call_id, lead_id, owner, started, call_no])
+        conn.execute(
+            """insert into private.call_analysis (call_id, version, lead_id, card, timings, checks)
+               values (%s, 1, %s, %s, %s, %s)""",
+            [call_id, lead_id, Jsonb({"summary": f"Synthetic call summary for {lead_id}.", **card}),
+             Jsonb({"seen": started.isoformat()}), Jsonb({"quote_pass_rate": 1.0})])
+        conn.execute(
+            """update private.lead set last_connected_at = %s, last_attempt_at = greatest(last_attempt_at, %s),
+                   n_attempts = n_attempts + 1, n_connected = n_connected + 1 where lead_id = %s""",
+            [started, started, lead_id])
+
+    def quiet(lead_id: str, connected: datetime, attempted: datetime | None = None) -> None:
+        conn.execute("update private.lead set last_connected_at = %s, last_attempt_at = %s where lead_id = %s",
+                     [connected, attempted or connected, lead_id])
+
+    def shape(role: int, lead: str, owner: int) -> None:
+        if role == 0:  # the advisor's promise, overdue
+            conn.execute(
+                """insert into private.promise (lead_id, promise_key, made_by, what, quote, made_on, due_on,
+                       due_source) values (%s, %s, 'advisor', %s, 'Synthetic quote: I will send it today.', %s, %s,
+                       'stated')""",
+                [lead, f"pk-{lead}-cl", PROMISES[0], today - timedelta(days=4), today - timedelta(days=1)])
+        elif role == 1:  # the lead's promise, due today
+            conn.execute(
+                """insert into private.promise (lead_id, promise_key, made_by, what, quote, made_on, due_on,
+                       due_source) values (%s, %s, 'lead', 'Synthetic: decide after a talk at home',
+                       'Synthetic quote: let me decide by then.', %s, %s, 'stated')""",
+                [lead, f"pk-{lead}-cl", today - timedelta(days=3), today])
+        elif role == 2:  # asked to be called back today
+            new_call(lead, owner, at(2, 11), {"next_step": {
+                "what": "Synthetic next step: call back.", "quote": "Synthetic quote: call me back then.",
+                "minute": 12.0, "callback_on": today.isoformat()}})
+        elif role == 3:  # CRM follow-up date yesterday
+            conn.execute("update private.lead set followup_on = %s where lead_id = %s",
+                         [today - timedelta(days=1), lead])
+        elif role == 4:  # ready to enrol
+            conn.execute("update private.lead set stage = 'rte' where lead_id = %s", [lead])
+        elif role == 5:  # a discount asked for yesterday
+            new_call(lead, owner, at(1, 16), {"price": {"discount_asks": [
+                {"quote": "Synthetic quote: is there any discount?", "minute": 25.0}]}})
+        elif role == 6:
+            quiet(lead, at(4, 15))
+        elif role == 7:
+            quiet(lead, at(9, 12))
+        elif role == 8:  # going cold, dialled today without connecting
+            quiet(lead, at(5, 11), tried)
+        else:  # going cold; ticked "Called" below
+            quiet(lead, at(6, 17))
+
+    roles = 10
+    shaped = ticks = 0
+    for n in (1, 2):
+        email = f"synthetic.advisor{n:03d}@{domain}"
+        owner = ids[email]
+        pool = [r[0] for r in conn.execute(
+            """select l.lead_id from private.lead l
+                where l.owner_person_id = %s and l.lead_id like %s and l.status_bucket in ('dcd', 'fu', 'int')
+                  and not l.enrolled and l.stage in ('new', 'followup')
+                  and exists (select 1 from private.call c where c.lead_id = l.lead_id)
+                order by l.lead_id""", [owner, PREFIX + "%"]).fetchall()]
+        spare = [r[0] for r in conn.execute(
+            """select l.lead_id from private.lead l
+                where l.owner_person_id = %s and l.lead_id like %s and not l.enrolled
+                  and not exists (select 1 from private.call c where c.lead_id = l.lead_id)
+                order by l.lead_id limit 2""", [owner, PREFIX + "%"]).fetchall()]
+        # one group after another first, so even an advisor with few open leads gets several groups
+        for role, lead_id in zip((0, 2, 4, 6, 1, 3, 5, 7, 8, 9), pool[:roles], strict=False):
+            shape(role, lead_id, owner)
+            shaped += 1
+        if len(pool) >= roles:  # the last shaped lead is ticked "Called" today, and once 9 days ago
+            user_id = devstack_user_id(email)
+            for days_ago in (0, 9):
+                conn.execute("insert into private.call_list_done (user_id, lead_id, day, done_at) "
+                             "values (%s, %s, %s, %s)",
+                             [user_id, pool[roles - 1], today - timedelta(days=days_ago), now])
+                ticks += 1
+        for k, lead_id in enumerate(spare):  # never dialled
+            conn.execute(
+                """update private.lead set status_bucket = 'dcd', lead_status = %s, stage = 'new', n_attempts = 0,
+                       n_connected = 0, first_attempt_at = null, last_attempt_at = null, last_connected_at = null,
+                       entry_date = %s where lead_id = %s""",
+                [STATUSES["dcd"][0][0], today - timedelta(days=k + 1), lead_id])
+            conn.execute("delete from private.lead_dial where lead_id = %s", [lead_id])
+            shaped += 1
+    signals = conn.execute(
+        "select count(*) from private.lead_signal where callback_on is not null or discount_ask").fetchone()[0]
+    return {"call_list_leads": shaped, "call_list_ticks": ticks, "call_signals": signals}
 
 
 POD_LABELS = [f"Manager {m:02d}" for m in range(1, 7)]

@@ -11,7 +11,9 @@ from helpers import FACT_DRAFT, SNIPPET_DRAFT, ApiError, World
 
 LEAD_FUNCTIONS = ["list_leads", "search_leads", "home_counts", "open_lead", "lead_activity", "recent_calls",
                   "call_card", "mark_promise", "data_freshness",
-                  "me", "lead_filter_options", "home_breakdown", "personas", "persona_page"]
+                  "me", "lead_filter_options", "home_breakdown", "personas", "persona_page",
+                  # 20261216002300_call_list
+                  "call_list", "call_list_team", "lead_brief", "call_list_mark"]
 ALLOWLIST_FUNCTIONS = ["admin_list_leadership", "admin_add_leadership", "admin_remove_leadership",
                        "admin_list_program_facts", "admin_save_program_fact", "admin_set_program_fact_state",
                        "admin_list_playbook_snippets", "admin_save_playbook_snippet",
@@ -70,6 +72,13 @@ def args_for(world: World, fn: str, key: str) -> dict:
         "admin_list_work_days": {},
         "admin_ops_status": {},
         "admin_resume_queue": {},
+        "call_list": {},
+        # leadership and admin name a pod; nobody else may
+        "call_list_team": {"p_pod": "Pod North"} if key in ("leader", "admin") else {},
+        "lead_brief": {"p_lead_id": lead},
+        # a tick only on a lead the caller owns (leadership and admin own none here: not_found)
+        "call_list_mark": {"p_lead_id": min((i for i, f in world.leads.items() if f["owner"] == key),
+                                            default=lead), "p_done": True},
         "admin_teams": {},
         "admin_decide_pod": {"p_pod": "Pod Matrix", "p_decision": "no_leader"},
         "admin_set_team_source": {"p_source": "hr", "p_expect_leads": 0},
@@ -93,7 +102,12 @@ def test_role_matrix(as_user, world, fn, key):
     user = world.users[key]
     api = as_user(key)
     kwargs = args_for(world, fn, key)
-    if user.role != "denied" and allowed(fn, user.role):
+    if fn == "call_list_mark" and user.role in ("leadership", "admin"):
+        # allowed to call, but a tick needs a lead the caller owns, and they own none
+        with pytest.raises(ApiError) as info:
+            api.call(fn, rollback=True, **kwargs)
+        assert info.value.message == "not_found", info.value
+    elif user.role != "denied" and allowed(fn, user.role):
         result = api.call(fn, rollback=True, **kwargs)
         assert result is not None
     else:

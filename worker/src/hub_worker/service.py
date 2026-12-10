@@ -41,7 +41,8 @@ matter again, final rows kept HUB_SWEEP_DAYS + 15 days, at least 30; then worker
 packed dials kept HUB_FACTS_DIALS_KEEP_DAYS, only while the dials are on), and the
 export of the app-owned tables (app_export; off unless `sources.json` names the destinations, and
 never run yet). The night's `sync_run` row carries each step's counts. Whatever the chat switches say,
-the chat steps of the prune end with the transcript store's retention (worker.prune_chat_tx).
+the chat steps of the prune end with the transcript store's retention (worker.prune_chat_tx), and
+then the call list's "Called" ticks are pruned (worker.prune_call_list), guarded the same way.
 
 The weekly limit floor (model_limit, HUB_MODEL_WEEKLY_MIN_LEFT_PCT): one `LimitGuard` per process,
 shared by every model call: the job runner's model runner, its health probe and the quality
@@ -843,20 +844,38 @@ class Service:
         out["chat_tx_pruned"] = {
             k: int(v) for k, v in tx.items() if isinstance(v, int) and not isinstance(v, bool)
         }
+        # the call list's "Called" ticks (worker.prune_call_list: older than 7 days), last and on its
+        # own, guarded like the chat steps and run whatever the chat switches say (absent: the
+        # function is not installed)
+        ticks, out["call_list_prune"] = self._chat_step(
+            "call list prune", self.prune_call_list, absent="worker.prune_call_list is not installed"
+        )
+        out["call_list_done"] = int(ticks.get("call_list_done", 0) or 0)
         if out["chat_prune"] == "ok":
             log.info("chat prune: %d requests, %d user days, %d usage days deleted (kept %d days)",
                      out["chat_request"], out["chat_user_day"], out["chat_usage"], keep)  # fmt: skip
         return out
 
+    def prune_call_list(self, conn: psycopg.Connection) -> dict[str, Any]:
+        """worker.prune_call_list(): deletes the call list's ticks of IST days more than 7 days ago."""
+        with transaction(conn):
+            row = conn.execute("select worker.prune_call_list()").fetchone()
+        got = None if row is None else row[0]
+        return dict(got) if isinstance(got, dict) else {}
+
     def _chat_step(
-        self, name: str, call: Callable[[Any], dict[str, Any]]
+        self,
+        name: str,
+        call: Callable[[Any], dict[str, Any]],
+        absent: str = "the chat functions are not installed",
     ) -> tuple[dict[str, Any], str]:
-        """One guarded chat database call on its own connection: (its counts, ok/absent/failed)."""
+        """One guarded database call on its own connection: (its counts, ok/absent/failed). `absent`
+        says what is missing when the function does not exist."""
         try:
             with self.connect() as conn:
                 return call(conn), "ok"
         except (pg_errors.UndefinedFunction, pg_errors.InsufficientPrivilege):
-            log.info("%s: skipped, the chat functions are not installed", name)
+            log.info("%s: skipped, %s", name, absent)
             return {}, "absent"
         except Exception:
             log.error("%s: failed; the other steps are not affected", name, exc_info=True)
