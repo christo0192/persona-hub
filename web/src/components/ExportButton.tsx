@@ -5,7 +5,7 @@
  * and back to the button at the end; the status line is announced politely and changes at most
  * every tenth of the way, so a screen reader is not flooded.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { messageFor, toAppError } from "../api/errors";
 import type { ExportOutcome, ExportProgress } from "../export/common";
 import { fmt } from "../lib/format";
@@ -31,10 +31,16 @@ export function progressText(p: ExportProgress, noun: string): string {
   }
 }
 
+/** The code the leads export gives a rate-limit answer to one of its pages (kept here so the
+ * export code stays out of the page until someone exports). */
+export const PAGE_RATE_LIMITED = "rate_limited_page";
+
 /** What to say when an export fails, and whether trying again can help. */
 export function exportErrorText(error: unknown): { text: string; retry: boolean } {
   if (error instanceof RangeError) return { text: "The file was too large for this browser. Narrow the filters and export again.", retry: false };
   const e = toAppError(error);
+  // a page answered "too many requests": the hourly limit on lists, not on exports
+  if (e.kind === "rate_limited" && e.code === PAGE_RATE_LIMITED) return { text: "Too many requests in the last hour. Try again later.", retry: false };
   if (e.kind === "rate_limited") return { text: "You have exported a lot in the last hour. Try again later.", retry: false };
   if (e.kind === "invalid_state" && (e.detail === "export_expired" || e.code === "export_expired")) {
     return { text: "The export took too long and stopped. Export again.", retry: true };
@@ -46,7 +52,19 @@ export function exportErrorText(error: unknown): { text: string; retry: boolean 
 
 export const CANCELLED_TEXT = "Export cancelled. Nothing was downloaded.";
 
-export function ExportButton({ job, noun, testId }: { job: ExportJob; noun: string; testId?: string }) {
+export function ExportButton({
+  job,
+  noun,
+  testId,
+  disabledReason,
+}: {
+  job: ExportJob;
+  noun: string;
+  testId?: string;
+  /** when set, the button cannot start an export and this short reason is shown beside it */
+  disabledReason?: string | null;
+}) {
+  const hintId = useId();
   const [state, setState] = useState<State>({ phase: "idle", message: null, retry: false });
   const ctl = useRef<AbortController | null>(null);
   const button = useRef<HTMLButtonElement>(null);
@@ -98,21 +116,41 @@ export function ExportButton({ job, noun, testId }: { job: ExportJob; noun: stri
   };
 
   const running = state.phase === "running";
+  // unavailable: still shown and focusable, with the reason beside it and read with it
+  const off = !running && !!disabledReason;
   return (
     <div className="xp" data-testid={testId}>
       <span className="xp-msg" role="status" aria-live="polite" data-testid={testId ? `${testId}-status` : undefined}>
         {state.message ?? ""}
       </span>
+      {off ? (
+        <span className="xp-msg" id={hintId} data-testid={testId ? `${testId}-hint` : undefined}>
+          {disabledReason}
+        </span>
+      ) : null}
       {running ? (
         <>
-          <progress className="xp-bar" aria-label="Export progress" {...(state.max ? { max: state.max, value: state.value ?? 0 } : {})} />
+          <progress
+            className="xp-bar"
+            aria-label="Export progress"
+            {...(state.max ? { max: Math.max(state.max, state.value ?? 0), value: Math.min(state.value ?? 0, Math.max(state.max, state.value ?? 0)) } : {})}
+          />
           <button type="button" className="btn btn-sm" ref={cancel} onClick={() => ctl.current?.abort()}>
             Cancel
           </button>
         </>
       ) : (
-        <button type="button" className="btn btn-sm" ref={button} onClick={() => void start()}>
-          {state.retry ? "Try again" : "Export to Excel"}
+        <button
+          type="button"
+          className="btn btn-sm"
+          ref={button}
+          aria-disabled={off || undefined}
+          aria-describedby={off ? hintId : undefined}
+          onClick={() => {
+            if (!off) void start();
+          }}
+        >
+          {state.retry && !off ? "Try again" : "Export to Excel"}
         </button>
       )}
     </div>

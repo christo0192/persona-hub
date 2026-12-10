@@ -20,6 +20,7 @@ Proof:
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
@@ -28,7 +29,8 @@ import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
-from helpers import CLOCK, IST, World, expect_error, list_all
+import pgtest
+from helpers import CLOCK, IST, Api, World, build_world, expect_error, list_all
 
 SORTS = ("priority", "last_call", "entry_date", "lead_id")
 ROLES = ["pa_a1", "pa_b1", "pa_bulk", "mgr_a", "mgr_b", "mgr_top", "leader", "admin"]
@@ -168,9 +170,10 @@ def export_all(api, filters=None, sort="priority") -> tuple[dict, list[dict], in
         p = page(api, s["export_id"], after)
         assert len(p["rows"]) <= 2000
         rows.extend(p["rows"])
-        assert p["sent"] == len(rows) and p["planned"] == s["total"]
+        assert p["sent"] == len(rows) and p["planned"] == s["total"] and p["cap"] == s["cap"]
         after = p["next_after"]
         if after is None:
+            assert p["more_exist"] is False
             return s, rows, n
     raise AssertionError("the export did not end")
 
@@ -192,7 +195,9 @@ def last_log_id(su) -> int:
 
 
 def ordered(rows: list[dict]) -> list[str]:
-    return [r["lead_id"] for r in sorted(rows, key=lambda r: (r["sort_key"], r["lead_id"]))]
+    """The table's order from rows in arrival order: a stable sort by sort_key alone, so ties keep
+    the database's lead-id order (its collation), never a comparison of ids here."""
+    return [r["lead_id"] for r in sorted(rows, key=lambda r: r["sort_key"])]
 
 
 def promise_marks(su) -> None:
@@ -406,18 +411,88 @@ def test_repeating_the_last_page_returns_it_again_without_counting(su, as_user, 
     assert (run["rows_sent"], run["pages"], run["planned"]) == (s["total"], 3, s["total"])
 
 
-def test_after_planned_rows_pages_are_empty(su, as_user, world, bulk):
+def test_a_repeated_page_that_lost_a_lead_does_not_end_the_run(su, as_user, world, bulk):
+    """The first page's answer is lost and one of its leads leaves the scope before the repeat: the
+    repeat is one lead short, but the run goes on and every remaining lead comes once."""
+    api = as_user("mgr_b")
+    s = start(api)
+    p1 = page(api, s["export_id"])
+    gone = p1["rows"][10]["lead_id"]
+    su.execute("update private.lead set removed_at = now() where lead_id = %s", [gone])
+    try:
+        again = page(api, s["export_id"])
+        assert again["repeated"] is True and len(again["rows"]) == 1999
+        assert gone not in {r["lead_id"] for r in again["rows"]}
+        assert again["next_after"] == p1["next_after"] and again["sent"] == 2000
+        rows, after = list(again["rows"]), again["next_after"]
+        while after:
+            p = page(api, s["export_id"], after)
+            rows.extend(p["rows"])
+            after = p["next_after"]
+        ids = [r["lead_id"] for r in rows]
+        assert len(ids) == len(set(ids)) and set(ids) == scope_of(world, bulk, "mgr_b") - {gone}
+        assert p["sent"] == s["total"] and p["more_exist"] is False
+    finally:
+        su.execute("update private.lead set removed_at = null where lead_id = %s", [gone])
+
+
+def test_leads_that_start_to_match_mid_run_are_sent(su, as_user, world, bulk):
+    """A lead that starts to match during the run, after the current position, is in the file: the
+    run sends more than it counted at start."""
+    api = as_user("mgr_b")
+    s = start(api)
+    p1 = page(api, s["export_id"])
+    su.execute("insert into private.lead (lead_id, owner_person_id, manager_person_id, status_bucket, stage) "
+               "values ('X-99999', %s, %s, 'dcd', 'new')", [world.person_ids["pa_b1"], world.person_ids["mgr_b"]])
+    try:
+        rows, after = list(p1["rows"]), p1["next_after"]
+        while after:
+            p = page(api, s["export_id"], after)
+            rows.extend(p["rows"])
+            after = p["next_after"]
+        assert rows[-1]["lead_id"] == "X-99999"
+        assert p["sent"] == len(rows) == s["total"] + 1 == p["planned"] + 1 and p["more_exist"] is False
+        end = page(api, s["export_id"], "X-99999")
+        assert end["rows"] == [] and end["next_after"] is None and end["sent"] == s["total"] + 1
+    finally:
+        su.execute("delete from private.lead where lead_id = 'X-99999'")
+
+
+def test_the_cap_stops_a_run_and_says_more_leads_match(su, as_user, world):
+    """Planned at the cap; a lead starts to match: the run stops at the cap and flags the rest."""
+    api = as_user("pa_a1")
+    with flag(su, "export_max_rows", 5):
+        s = start(api)
+    assert s["total"] == s["cap"] == 5
+    su.execute("insert into private.lead (lead_id, owner_person_id, manager_person_id, status_bucket, stage) "
+               "values ('T-A1-999', %s, %s, 'dcd', 'new')", [world.person_ids["pa_a1"], world.person_ids["mgr_a"]])
+    try:
+        p1 = page(api, s["export_id"])
+        assert len(p1["rows"]) == p1["sent"] == 5 and p1["cap"] == 5
+        assert p1["next_after"] is None and p1["more_exist"] is True
+        assert "T-A1-999" not in {r["lead_id"] for r in p1["rows"]}
+        again = page(api, s["export_id"])  # its answer lost: the same flag
+        assert again["rows"] == p1["rows"] and again["more_exist"] is True and again["next_after"] is None
+        end = page(api, s["export_id"], p1["rows"][-1]["lead_id"])
+        assert end == {"rows": [], "next_after": None, "sent": 5, "planned": 5, "cap": 5, "more_exist": True,
+                       "repeated": False}
+        run = run_row(su, s["export_id"])
+        assert (run["rows_sent"], run["done"], run["more_exist"]) == (5, True, True)
+    finally:
+        su.execute("delete from private.lead where lead_id = 'T-A1-999'")
+
+
+def test_a_finished_run_sends_nothing_more(su, as_user, world):
     api = as_user("pa_a1")
     s = start(api)
     p1 = page(api, s["export_id"])
     assert p1["next_after"] is None and len(p1["rows"]) == s["total"] == len(world.scope["pa_a1"])
-    # new leads appear after the start: the run still ends at what it counted
     su.execute("insert into private.lead (lead_id, owner_person_id, manager_person_id, status_bucket, stage) "
                "values ('T-A1-999', %s, %s, 'dcd', 'new')", [world.person_ids["pa_a1"], world.person_ids["mgr_a"]])
     try:
-        last = p1["rows"][-1]["lead_id"]
-        end = page(api, s["export_id"], last)
-        assert end == {"rows": [], "next_after": None, "sent": s["total"], "planned": s["total"], "repeated": False}
+        end = page(api, s["export_id"], p1["rows"][-1]["lead_id"])
+        assert end == {"rows": [], "next_after": None, "sent": s["total"], "planned": s["total"],
+                       "cap": 100000, "more_exist": False, "repeated": False}
         assert run_row(su, s["export_id"])["rows_sent"] == s["total"]
     finally:
         su.execute("delete from private.lead where lead_id = 'T-A1-999'")
@@ -607,12 +682,13 @@ def test_old_runs_are_pruned_at_start(su, as_user, world):
     su.execute("delete from private.export_run")
     for user_id, at in ((me, "2026-11-30T11:59:00+05:30"), (me, "2026-11-30T12:01:00+05:30"),
                         (other, "2026-11-20T12:00:00+05:30")):
-        su.execute("insert into private.export_run (user_id, kind, lead_id, today, planned, started_at) "
-                   "values (%s, 'lead', 'T-A1-001', '2026-11-30', 1, %s)", [user_id, at])
+        su.execute("insert into private.export_run (user_id, kind, lead_id, today, planned, cap, started_at) "
+                   "values (%s, 'lead', 'T-A1-001', '2026-11-30', 1, 1, %s)", [user_id, at])
     as_user("pa_a1").call("export_lead_start", p_lead_id="T-A1-001")
+    # every run older than 2 days goes, another user's too
     kept = su.execute("select user_id, started_at from private.export_run order by started_at").fetchall()
     assert [(u, t.astimezone(IST).isoformat()) for u, t in kept] == [
-        (other, "2026-11-20T12:00:00+05:30"), (me, "2026-11-30T12:01:00+05:30"), (me, "2026-12-02T12:00:00+05:30")]
+        (me, "2026-11-30T12:01:00+05:30"), (me, "2026-12-02T12:00:00+05:30")]
     start(as_user("pa_a1"))  # the leads start prunes too
     with clock(su, "2026-12-04T12:01:00+05:30"):
         start(as_user("pa_a1"))
@@ -625,5 +701,62 @@ def test_run_table_is_private(su):
     for role in ("anon", "authenticated", "service_role"):
         assert not su.execute("select has_table_privilege(%s, 'private.export_run', 'select')", [role]).fetchone()[0]
     idx = su.execute("select indexdef from pg_indexes where schemaname = 'private' and tablename = 'export_run' "
-                     "and indexname = 'export_run_user_started_idx'").fetchone()[0]
-    assert "(user_id, started_at)" in idx
+                     "and indexname = 'export_run_started_idx'").fetchone()[0]
+    assert "(started_at)" in idx
+
+
+# ---------------------------------------------------------------------------
+# Order under a collation that is not C
+# ---------------------------------------------------------------------------
+
+# Ids whose order differs between plain code-point comparison and a language collation (case,
+# "-" and "_").
+ICU_IDS = ["A-2", "A_1", "Ab", "aB", "B1", "a-1", "a1", "x-y", "x_y", "Z_0", "z-0", "m-m", "m_M", "M-m"]
+
+
+@pytest.fixture(scope="module")
+def icu_db(server):
+    """A throwaway database whose default collation is ICU en-US, with every migration, the fixture
+    world and leads with the ids above; dropped after the module."""
+    name = f"hub_test_{os.getpid()}_icu"
+    with psycopg.connect(server, autocommit=True) as conn:
+        conn.execute(f'drop database if exists "{name}" with (force)')
+        try:
+            conn.execute(f"create database \"{name}\" template template0 encoding 'UTF8' "
+                         "locale_provider icu icu_locale 'en-US'")
+        except psycopg.Error as exc:
+            pytest.skip(f"the test server cannot create an ICU database: {exc}")
+    url = pgtest._with_dbname(server, name)
+    try:
+        pgtest.bootstrap(url)
+        pgtest.migrate_up(url)
+        with psycopg.connect(url, autocommit=True) as su:
+            with su.transaction():
+                world = build_world(su)
+            su.execute("update private.rate_limit set per_hour = 1000000")
+            for i, lead in enumerate(ICU_IDS):
+                su.execute(
+                    """insert into private.lead (lead_id, owner_person_id, manager_person_id, status_bucket, stage,
+                           n_attempts, last_attempt_at)
+                       values (%s, %s, %s, %s, 'followup', 1, timestamptz '2026-11-20 10:00+05:30')""",
+                    [lead, world.person_ids["pa_a1"], world.person_ids["mgr_a"], ("dcd", "fu")[i % 2]])
+        yield url, world
+    finally:
+        pgtest.drop_database(server, name)
+
+
+@pytest.mark.parametrize("sort", SORTS)
+def test_order_matches_list_under_a_language_collation(icu_db, sort):
+    url, world = icu_db
+    with psycopg.connect(url, autocommit=True) as conn:
+        provider = conn.execute("select datlocprovider from pg_database where datname = current_database()"
+                                ).fetchone()[0]
+        assert provider == "i"
+        for key in ("leader", "mgr_a"):
+            api = Api(conn, world.users[key])
+            _s, rows, _n = export_all(api, {}, sort)
+            want = [r["lead_id"] for r in list_all(api, {}, sort=sort)]
+            assert ordered(rows) == want, (key, sort)
+            if sort == "lead_id":
+                # the test means something: code-point order of the ids is not the database's
+                assert [r["lead_id"] for r in sorted(rows, key=lambda r: (r["sort_key"], r["lead_id"]))] != want

@@ -3,15 +3,17 @@
  * workbook with a "Leads" sheet and an "About this export" sheet. Loaded only when someone exports.
  *
  * api.export_leads_start opens a logged run (or refuses above the cap: no file then); its pages
- * (api.export_leads_page) come in lead-id order, 2,000 at a time, and are sorted here by
- * (sort_key, lead_id), the key the leads list orders by, so the file has the table's order. A
- * run can end with fewer leads than counted at the start (leads that left the caller's scope or
- * the filters meanwhile): the file then holds what arrived and the About sheet gives both numbers.
+ * (api.export_leads_page) come in the database's lead-id order, 2,000 at a time, and are sorted
+ * here by sort_key with a stable sort, which gives the list's (sort_key, lead_id) order, so the
+ * file has the table's order. A run can end with fewer leads than counted at the start (leads that
+ * left the caller's scope or the filters meanwhile), or with more, or say that more matched than it
+ * holds: the file holds what arrived and the About sheet says which.
  */
 import type { QueryClient } from "@tanstack/react-query";
 import { AppError, toAppError } from "../api/errors";
 import { api } from "../api/functions";
-import type { AppRole, DataFreshness, ExportLeadRow, IsoDate, LeadFilterOptions, LeadFilters, LeadSort, Me } from "../api/types";
+import type { AppRole, DataFreshness, ExportLeadRow, ExportLeadsPage, IsoDate, LeadFilterOptions, LeadFilters, LeadSort, Me } from "../api/types";
+import { PAGE_RATE_LIMITED } from "../components/ExportButton";
 import { GROUP_NAMES, personaSlot } from "../components/PersonaMark";
 import { ENTRY_LABEL, dayMonYear, entryFilterWords, monthBucket, rangeWords } from "../lib/entryDate";
 import { fmt } from "../lib/format";
@@ -39,14 +41,14 @@ export const LEADS_SHEET = "Leads";
 // Order
 // ---------------------------------------------------------------------------
 
-/** Plain string order, as the server compares lead ids. */
-function byString(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-/** The table's order: sort_key, then lead id, both ascending (a new array). */
+/**
+ * The table's order (a new array): sort_key ascending, ties kept in the order the rows came in.
+ * Pages arrive in lead-id order as the database compares ids (its own collation), and the sort is
+ * stable, so ties fall exactly as the list's (sort_key, lead_id) puts them; ids are never compared
+ * here, where the browser's string order could differ from the database's.
+ */
 export function sortExportRows(rows: readonly ExportLeadRow[]): ExportLeadRow[] {
-  return [...rows].sort((a, b) => a.sort_key - b.sort_key || byString(a.lead_id, b.lead_id));
+  return [...rows].sort((a, b) => a.sort_key - b.sort_key);
 }
 
 // ---------------------------------------------------------------------------
@@ -199,33 +201,83 @@ export type LeadsExportResult =
   | { kind: "file"; blob: Blob; fileName: string; written: number; planned: number }
   | { kind: "too_many"; total: number; cap: number; message: string };
 
-/** Pages of a run, in order; stops at the end of the run. A lost answer is asked for once more. */
-async function fetchRows(exportId: string, total: number, pageSize: number, c: ExportControl): Promise<{ rows: ExportLeadRow[]; sent: number; planned: number }> {
-  const byId = new Map<string, ExportLeadRow>();
-  let after: string | null = null;
-  let sent = 0;
-  let planned = total;
-  const maxPages = Math.ceil(Math.max(total, 1) / Math.max(pageSize, 1)) + 3;
-  for (let page = 0; page < maxPages; page++) {
-    if (c.signal?.aborted) throw cancelled();
-    let res;
+/**
+ * What the last page says about leads that matched after the start and are not in the file. Read
+ * defensively, as a count or a flag under any of the names a server may use: null when it says
+ * nothing, else the count when it gives one (0 when only a flag).
+ */
+export function leftOut(page: ExportLeadsPage, inFile: number): { count: number | null } | null {
+  const p = page as unknown as Record<string, unknown>;
+  for (const k of ["more_matched", "left_out", "not_in_file", "more"]) {
+    const v = p[k];
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return { count: v };
+  }
+  for (const k of ["matched", "matched_now", "total_now"]) {
+    const v = p[k];
+    if (typeof v === "number" && Number.isFinite(v) && v > inFile) return { count: v - inFile };
+  }
+  for (const k of ["more_exist", "more_than_planned", "more_matched", "more"]) if (p[k] === true) return { count: null };
+  return null;
+}
+
+/** One page; a lost answer is asked for once more (the server serves the same page again). */
+async function readPage(exportId: string, after: string | null, c: ExportControl): Promise<ExportLeadsPage> {
+  const once = () => api.export_leads_page({ p_export_id: exportId, p_after: after }, { signal: c.signal });
+  try {
     try {
-      res = await api.export_leads_page({ p_export_id: exportId, p_after: after }, { signal: c.signal });
+      return await once();
     } catch (e) {
       if (c.signal?.aborted) throw cancelled();
-      const err = toAppError(e);
-      if (err.kind !== "network") throw err;
-      // the answer was lost: the server serves the same page again for the same p_after
-      res = await api.export_leads_page({ p_export_id: exportId, p_after: after }, { signal: c.signal });
+      if (toAppError(e).kind !== "network") throw e;
+      return await once();
     }
-    for (const r of res.rows ?? []) byId.set(r.lead_id, r);
-    sent = res.sent ?? byId.size;
-    planned = res.planned ?? planned;
-    c.onProgress?.({ phase: "loading", sent: byId.size, total: planned });
+  } catch (e) {
+    if (c.signal?.aborted) throw cancelled();
+    const err = toAppError(e);
+    // pages count against the hourly limit for lists, not for exports: say so apart
+    if (err.kind === "rate_limited") throw new AppError("rate_limited", { code: PAGE_RATE_LIMITED, status: err.status });
+    throw err;
+  }
+}
+
+/** Pages of a run, in the order they arrive (the database's lead-id order); stops at the run's end. */
+async function fetchRows(
+  exportId: string,
+  start: { total: number; cap: number },
+  pageSize: number,
+  c: ExportControl,
+): Promise<{ rows: ExportLeadRow[]; planned: number; leftOut: { count: number | null } | null }> {
+  const byId = new Map<string, ExportLeadRow>();
+  let after: string | null = null;
+  let planned = start.total;
+  let last: ExportLeadsPage | null = null;
+  // a run may hold more than counted at the start (up to the cap); never loop for ever
+  const maxPages = Math.ceil(Math.max(start.total, start.cap || 0, 1) / Math.max(pageSize, 1)) + 3;
+  for (let page = 0; page < maxPages; page++) {
+    if (c.signal?.aborted) throw cancelled();
+    const res = await readPage(exportId, after, c);
+    last = res;
+    for (const r of res.rows ?? []) if (!byId.has(r.lead_id)) byId.set(r.lead_id, r);
+    if (typeof res.planned === "number") planned = res.planned;
+    c.onProgress?.({ phase: "loading", sent: byId.size, total: Math.max(planned, byId.size) });
     if (!res.next_after || !res.rows?.length) break;
     after = res.next_after;
   }
-  return { rows: [...byId.values()], sent, planned };
+  return { rows: [...byId.values()], planned, leftOut: last ? leftOut(last, byId.size) : null };
+}
+
+/** What the About sheet says when the file holds a different number of leads than counted at the start. */
+export function countNotes(inFile: number, planned: number, out: { count: number | null } | null): string[] {
+  const notes: string[] = [];
+  if (inFile > planned) notes.push(`More leads matched while the export ran: this file holds ${fmt(inFile)}, ${fmt(planned)} were counted at the start.`);
+  if (out?.count) {
+    notes.push(`${fmt(out.count)} more ${out.count === 1 ? "lead" : "leads"} matched after the export started and ${out.count === 1 ? "is" : "are"} not in this file. Export again for a complete file.`);
+  } else if (out) {
+    notes.push("More leads matched after the export started and are not in this file. Export again for a complete file.");
+  } else if (inFile < planned) {
+    notes.push("Fewer leads than counted at the start: some leads left your scope or the filters while the export ran.");
+  }
+  return notes;
 }
 
 /** Builds the workbook (no download). */
@@ -235,7 +287,7 @@ export async function buildLeadsExport(a: LeadsExportArgs): Promise<LeadsExportR
   if (!start.ok) return { kind: "too_many", total: start.total, cap: start.cap, message: capMessage(start.total, start.cap) };
   if (!start.export_id) throw new AppError("server", { code: "no_export_id" });
   a.onProgress?.({ phase: "loading", sent: 0, total: start.total });
-  const got = await fetchRows(start.export_id, start.total, start.page_size || 2000, a);
+  const got = await fetchRows(start.export_id, start, start.page_size || 2000, a);
   if (a.signal?.aborted) throw cancelled();
   a.onProgress?.({ phase: "building" });
 
@@ -254,9 +306,7 @@ export async function buildLeadsExport(a: LeadsExportArgs): Promise<LeadsExportR
     ["Leads counted at the start", got.planned],
     ["Leads in this file", rows.length],
   ];
-  if (rows.length < got.planned) {
-    about.push(["Note", "Fewer leads than counted at the start: some leads left your scope or the filters while the export ran."]);
-  }
+  about.push(...countNotes(rows.length, got.planned, got.leftOut).map((t): Cell[] => ["Note", t]));
   about.push(["Note", IST_NOTE], ["Note", "Text is exactly as stored."], ...cutNotes(cutCells([leads])), ["Note", INTERNAL_NOTE]);
 
   const blob = await writeWorkbook([aboutSheet(about), leads], { activeSheet: 1, signal: a.signal });

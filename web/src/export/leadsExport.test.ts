@@ -6,7 +6,7 @@ import { exportErrorText } from "../components/ExportButton";
 import { ME, fakeApi } from "../test/fakes";
 import { blobBytes, readXlsx, sheetValues } from "../test/xlsxRead";
 import { saveFile } from "./download";
-import { buildLeadsExport, capMessage, entryWords, exportLeads, filterLines, leadsColumns, leadsRow, sortExportRows } from "./leadsExport";
+import { buildLeadsExport, capMessage, countNotes, entryWords, exportLeads, filterLines, leadsColumns, leadsRow, leftOut, sortExportRows } from "./leadsExport";
 
 vi.mock("./download", () => ({ saveFile: vi.fn() }));
 
@@ -45,10 +45,17 @@ function row(id: string, over: Partial<ExportLeadRow> = {}): ExportLeadRow {
 
 const meAs = (role: AppRole): Me => ({ ...ME, role, scope: role === "pa" ? "own" : role === "manager" ? "team" : "all" });
 
-/** A fake run: start, then pages of `size` in lead-id order, as the server sends them. */
-function serve(rows: ExportLeadRow[], opts: { size?: number; start?: Partial<ExportLeadsStart>; failAt?: number; error?: AppError; planned?: number } = {}) {
+/**
+ * A fake run: start, then pages of `size` in lead-id order, as the server sends them (`asGiven`:
+ * in the order given, as a database with another collation would). `lastExtra` is added to the
+ * last page (what a server says about leads that matched later).
+ */
+function serve(
+  rows: ExportLeadRow[],
+  opts: { size?: number; start?: Partial<ExportLeadsStart>; failAt?: number; error?: AppError; planned?: number; asGiven?: boolean; lastExtra?: Record<string, unknown> } = {},
+) {
   const size = opts.size ?? 2;
-  const ordered = [...rows].sort((a, b) => (a.lead_id < b.lead_id ? -1 : 1));
+  const ordered = opts.asGiven ? [...rows] : [...rows].sort((a, b) => (a.lead_id < b.lead_id ? -1 : 1));
   const calls: { fn: string; args: Record<string, unknown> }[] = [];
   let pages = 0;
   const api = fakeApi({
@@ -66,7 +73,7 @@ function serve(rows: ExportLeadRow[], opts: { size?: number; start?: Partial<Exp
       const last = chunk[chunk.length - 1];
       const done = from + size >= ordered.length;
       const page: ExportLeadsPage = { rows: chunk, next_after: done ? null : (last?.lead_id ?? null), sent: from + chunk.length, planned: opts.planned ?? rows.length, repeated: false };
-      return page;
+      return done ? { ...page, ...opts.lastExtra } : page;
     },
   });
   setApiClient(api);
@@ -128,14 +135,14 @@ describe("the Leads sheet's columns", () => {
 });
 
 describe("the order", () => {
-  // rows arrive in lead-id order; each sort's key is the one the list orders by (smaller first)
+  // rows arrive in the database's lead-id order; each sort's key is the one the list orders by (smaller first)
   const epoch = (iso: string) => Date.parse(iso) / 1000;
   const days = (iso: string) => Date.parse(`${iso}T00:00:00Z`) / 86_400_000;
   const leads = [
     { id: "L0000001", rank: 3, call: "2026-12-01T10:00:00Z", entry: "2026-10-02" },
     { id: "L0000002", rank: 1, call: null, entry: null },
-    { id: "L0000010", rank: 1, call: "2026-12-09T10:00:00Z", entry: "2026-12-01" },
     { id: "L0000009", rank: 2, call: "2026-12-09T10:00:00Z", entry: "2026-11-20" },
+    { id: "L0000010", rank: 1, call: "2026-12-09T10:00:00Z", entry: "2026-12-01" },
   ];
   const withKey = (sort: string) =>
     leads.map((l) =>
@@ -154,9 +161,27 @@ describe("the order", () => {
   it("is the newest formatted date first, no date last", () => {
     expect(sortExportRows(withKey("entry_date")).map((r) => r.lead_id)).toEqual(["L0000010", "L0000009", "L0000001", "L0000002"]);
   });
-  it("is plain string order of the lead id for the lead id sort", () => {
-    const mixed = ["L10", "L9", "L1", "l2", "L01"].map((id) => row(id));
-    expect(sortExportRows(mixed).map((r) => r.lead_id)).toEqual(["L01", "L1", "L10", "L9", "l2"]);
+  // the order a database with a language-aware collation gives (not the browser's string order)
+  const COLLATED = ["a-1", "A_1", "a1", "A-2", "b_1", "B-1", "x_y", "x-y"];
+
+  it("keeps ties in the order the rows arrived, never comparing ids in the browser", () => {
+    expect([...COLLATED].sort()).not.toEqual(COLLATED); // a plain string sort would reorder them
+    const lead_id = sortExportRows(COLLATED.map((id) => row(id, { sort_key: 0 }))).map((r) => r.lead_id);
+    expect(lead_id).toEqual(COLLATED);
+    // with keys: ascending by key, each key's leads in arrival order
+    const keyed = COLLATED.map((id, i) => row(id, { sort_key: i % 2 }));
+    expect(sortExportRows(keyed).map((r) => r.lead_id)).toEqual(["a-1", "a1", "b_1", "x_y", "A_1", "A-2", "B-1", "x-y"]);
+  });
+
+  it("writes the file in the database's order for the lead ID sort", async () => {
+    serve(
+      COLLATED.map((id) => row(id)),
+      { size: 3, asGiven: true },
+    );
+    const r = await buildLeadsExport({ me: meAs("pa"), filters: {}, sort: "lead_id", names: NAMES });
+    if (r.kind !== "file") throw new Error("no file");
+    const values = sheetValues((await bookOf(r.blob)).sheets[1]!, 1).slice(1).map((v) => v[0]);
+    expect(values).toEqual(COLLATED);
   });
 
   it("puts the file in the table's order whatever order the pages came in", async () => {
@@ -316,8 +341,57 @@ describe("the run", () => {
     serve([row("L1"), row("L2"), row("L3")], { size: 1, failAt: 2, error: new AppError("rate_limited", { code: "rate_limited" }) });
     const run = exportLeads({ me: meAs("pa"), filters: {}, sort: "priority", names: NAMES });
     await expect(run).rejects.toBeInstanceOf(AppError);
-    await run.catch((e) => expect(exportErrorText(e)).toEqual({ text: "You have exported a lot in the last hour. Try again later.", retry: false }));
+    // a page counts against the hourly limit on lists, so it does not blame exporting
+    await run.catch((e) => expect(exportErrorText(e)).toEqual({ text: "Too many requests in the last hour. Try again later.", retry: false }));
     expect(saveFile).not.toHaveBeenCalled();
+  });
+
+  it("blames exporting when the start itself is over the hourly limit", async () => {
+    setApiClient(
+      fakeApi({
+        export_leads_start: () => {
+          throw new AppError("rate_limited", { code: "rate_limited" });
+        },
+      }),
+    );
+    const run = exportLeads({ me: meAs("pa"), filters: {}, sort: "priority", names: NAMES });
+    await run.catch((e) => expect(exportErrorText(e)).toEqual({ text: "You have exported a lot in the last hour. Try again later.", retry: false }));
+    await expect(run).rejects.toBeInstanceOf(AppError);
+  });
+
+  it("says when more leads matched after the start than the file holds", async () => {
+    serve([row("L1"), row("L2")], { lastExtra: { more_exist: true, cap: 2 } });
+    const r1 = await buildLeadsExport({ me: meAs("pa"), filters: {}, sort: "priority", names: NAMES });
+    if (r1.kind !== "file") throw new Error("no file");
+    const notes1 = sheetValues((await bookOf(r1.blob)).sheets[0]!, 2).map((l) => String(l[1]));
+    expect(notes1).toContain("More leads matched after the export started and are not in this file. Export again for a complete file.");
+    expect(notes1.some((t) => t.startsWith("Fewer leads"))).toBe(false);
+    expect(countNotes(2, 2, { count: 3 })).toEqual(["3 more leads matched after the export started and are not in this file. Export again for a complete file."]);
+    expect(countNotes(2, 2, leftOut({ rows: [], next_after: null, sent: 2, planned: 2, repeated: false, matched: 3 } as never, 2))).toEqual([
+      "1 more lead matched after the export started and is not in this file. Export again for a complete file.",
+    ]);
+    expect(countNotes(2, 2, null)).toEqual([]);
+  });
+
+  it("holds more leads than counted at the start, says so, and keeps the bar within its maximum", async () => {
+    const progress: { sent: number; total: number }[] = [];
+    serve([row("L1"), row("L2"), row("L3")], { planned: 2, size: 2 });
+    const r = await buildLeadsExport({
+      me: meAs("pa"),
+      filters: {},
+      sort: "priority",
+      names: NAMES,
+      onProgress: (p) => {
+        if (p.phase === "loading") progress.push({ sent: p.sent, total: p.total });
+      },
+    });
+    if (r.kind !== "file") throw new Error("no file");
+    expect(r.written).toBe(3);
+    for (const p of progress) expect(p.sent).toBeLessThanOrEqual(p.total);
+    const about = sheetValues((await bookOf(r.blob)).sheets[0]!, 2);
+    expect(about).toContainEqual(["Leads counted at the start", 2]);
+    expect(about).toContainEqual(["Leads in this file", 3]);
+    expect(about).toContainEqual(["Note", "More leads matched while the export ran: this file holds 3, 2 were counted at the start."]);
   });
 
   it("asks once more for a page whose answer was lost", async () => {

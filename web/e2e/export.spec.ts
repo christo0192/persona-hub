@@ -99,6 +99,7 @@ for (const role of ["pa", "manager", "leadership"] as const) {
   test(`${role}: the leads file holds every matching lead in the table's order, with the role's columns`, async ({ page }) => {
     test.setTimeout(120_000);
     const want = await rpcAs<{ total: number; rows: { lead_id: string }[] }>(USERS[role], "list_leads", { p_filters: WORKING, p_sort: "last_call", p_size: 10 });
+    expect(want.total, "the seed gives the person working leads").toBeGreaterThan(0);
     await signIn(page, USERS[role], WORKING_URL);
     await expect(page.getByTestId("leads-table")).toBeVisible();
     const d = await download(page, exportButton(page, "leads"));
@@ -117,9 +118,11 @@ for (const role of ["pa", "manager", "leadership"] as const) {
     expect(about).toContainEqual(["Filter", "Lead status: Discovery call done, Follow up, Interested, Not interested"]);
     expect(about).toContainEqual(["Sort", "Latest call first"]);
     expect(about).toContainEqual(["Leads in this file", want.total]);
-    // dates are dates, never text
-    const firstDate = book.sheets[1]!.rows.get(2)?.get("B");
-    if (firstDate) expect(firstDate.type).toBe("n");
+    // dates are dates, never text: every formatted date in the file is a number cell
+    const dates = [...book.sheets[1]!.rows.entries()].filter(([r]) => r > 1).flatMap(([, cells]) => (cells.get("B") ? [cells.get("B")!] : []));
+    const listed = await rpcAs<{ rows: { entry_date: string | null }[] }>(USERS[role], "list_leads", { p_filters: WORKING, p_sort: "last_call", p_size: 100 });
+    if (listed.rows.some((r) => r.entry_date)) expect(dates.length).toBeGreaterThan(0);
+    for (const c of dates) expect(c.type).toBe("n");
   });
 }
 
@@ -172,17 +175,21 @@ test("Cancel stops the export: no download, and the status says so", async ({ pa
 });
 
 test("each export writes one Exported row to the access log", async ({ page }) => {
-  type Row = { id: number; filters: { kind?: string } | null; lead_id: string | null };
-  const log = () => rpcAs<{ rows: Row[] }>(USERS.admin, "admin_access_log", { p_email: USERS.pa, p_action: "export" });
-  const newest = (await log()).rows.reduce((m, r) => Math.max(m, r.id), 0);
+  type Row = { id: number; filters: { kind?: string; export_id?: string } | null; lead_id: string | null };
   await signIn(page, USERS.pa, "/leads?todo=today");
   await expect(page.getByTestId("match-line")).not.toHaveText("");
+  // the run this test starts, by the id its start returned (other tests export as the same person in parallel)
+  const started = page.waitForResponse((r) => /\/rest\/v1\/rpc\/export_leads_start$/.test(r.url()) && r.request().method() === "POST");
   await download(page, exportButton(page, "leads"));
-  // exactly one new row for the export (its pages write none)
-  const added = (await log()).rows.filter((r) => r.id > newest);
-  expect(added).toHaveLength(1);
-  expect(added[0]!.filters?.kind).toBe("leads");
-  expect(added[0]!.lead_id).toBeNull();
+  const start = (await (await started).json()) as { ok: boolean; export_id?: string };
+  expect(start.ok).toBe(true);
+  expect(start.export_id).toBeTruthy();
+  // exactly one row for this export (its pages write none)
+  const log = await rpcAs<{ rows: Row[] }>(USERS.admin, "admin_access_log", { p_email: USERS.pa, p_action: "export" });
+  const mine = log.rows.filter((r) => r.filters?.export_id === start.export_id);
+  expect(mine).toHaveLength(1);
+  expect(mine[0]!.filters?.kind).toBe("leads");
+  expect(mine[0]!.lead_id).toBeNull();
   // and the admin page names it
   await page.getByTestId("profile").getByRole("button", { name: "Sign out" }).click();
   await signIn(page, USERS.admin, "/admin");
@@ -215,5 +222,63 @@ for (const scope of ["leads", "lead"] as const) {
     }
     await page.getByTestId(`export-${scope}`).getByRole("button", { name: "Cancel" }).click();
     release();
+  });
+}
+
+/** clippedText at the narrow widths, in both looks, for the state on screen now. */
+async function noClipping(page: Page, what: string) {
+  for (const look of ["Dark", "Bold"] as const) {
+    await page.getByRole("radio", { name: look }).click();
+    for (const width of [1024, 1357]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.waitForTimeout(150);
+      expect(await clippedText(page), `${what} ${look} ${width}`).toEqual([]);
+    }
+  }
+}
+
+for (const scope of ["leads", "lead"] as const) {
+  test(`nothing is clipped once the ${scope} export has finished, failed${scope === "leads" ? ", been refused at the cap or is unavailable" : ""}`, async ({ page }) => {
+    test.setTimeout(180_000);
+    const role: Role = scope === "leads" ? "leadership" : "pa";
+    const path = scope === "leads" ? "/leads" : `/leads/${await firstLeadOf("pa")}`;
+    const startFn = new RegExp(`/rest/v1/rpc/${scope === "leads" ? "export_leads_start" : "export_lead_start"}$`);
+    await signIn(page, USERS[role], path);
+    await expect(page.locator("main h1")).toBeVisible();
+    await expect(page.locator(".sk")).toHaveCount(0, { timeout: 30_000 });
+    const status = page.getByTestId(`export-${scope}-status`);
+
+    // finished: "Downloaded Persona Hub ... .xlsx (N leads)" beside the button
+    await download(page, exportButton(page, scope));
+    await expect(status).toContainText("Downloaded");
+    await noClipping(page, `${scope} downloaded`);
+
+    // failed: the error words and Try again
+    await page.route(startFn, (route) => route.fulfill({ status: 500, contentType: "application/json", json: { code: "XX000", message: "synthetic failure" } }));
+    await exportButton(page, scope).click();
+    await expect(status).toContainText("This did not load.");
+    await expect(page.getByTestId(`export-${scope}`).getByRole("button", { name: "Try again" })).toBeVisible();
+    await noClipping(page, `${scope} error`);
+    await page.unroute(startFn);
+
+    if (scope === "leads") {
+      // refused at the cap: the longest message
+      await page.route(startFn, (route) =>
+        route.fulfill({ status: 200, contentType: "application/json", json: { ok: false, reason: "too_many_rows", total: 112340, cap: 100000, today: "2026-12-10" } }),
+      );
+      await page.getByTestId("export-leads").getByRole("button", { name: "Try again" }).click();
+      await expect(status).toContainText("An export holds at most 100,000.");
+      await noClipping(page, "leads cap");
+      await page.unroute(startFn);
+
+      // unavailable: no lead status checked, the reason beside the button
+      await page.getByRole("button", { name: /^Lead status/ }).click();
+      await page.getByRole("button", { name: "Clear", exact: true }).click();
+      await page.keyboard.press("Escape");
+      const hint = page.getByTestId("export-leads-hint");
+      await expect(hint).toHaveText("Check a lead status first");
+      await expect(exportButton(page, "leads")).toHaveAttribute("aria-disabled", "true");
+      await noClipping(page, "leads unavailable");
+    }
   });
 }

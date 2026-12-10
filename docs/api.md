@@ -1106,7 +1106,8 @@ pages included: a role taken out of it mid-export gets `not_authorised` on its n
 caller exports only their own scope.
 
 **Cap.** The flag `export_max_rows` (default 100000; a missing or malformed value counts as the
-default) is the most leads one leads export may hold. Above it the export does not start.
+default) is the most leads one leads export may hold. Above it the export does not start; a run
+keeps the cap it started with and never sends more leads than that.
 
 **Audit.** ONE access-log row per export, action `export`, written at the start (so a cancelled or
 failed export is still on record): for a leads export `lead_id` null, `rows_returned` the leads it
@@ -1117,9 +1118,10 @@ list's rows applies to `list` rows only); the lead export's data then comes from
 `lead_activity`, which write their own rows as always. The admin access log shows `export` rows as
 "Exported".
 
-**Runs.** A start opens a run (`private.export_run`, not readable by the app): who, the normalised
-filters and sort, the IST day at start, and the leads counted (`planned`). Each start deletes the
-caller's own runs older than 2 days. A run is the caller's own: another user's run, or an unknown
+**Runs.** A start opens a run (`private.export_run`, not readable by the app): who, the filters as
+sent (checked again on every page) and the sort, the IST day at start, the leads counted
+(`planned`) and the cap. Each start deletes every run older than 2 days, anyone's. A run is the
+caller's own: another user's run, or an unknown
 id, is `not_found`. It expires 30 minutes after its start (`invalid_state`, detail
 `export_expired`: say "The export took too long and stopped. Export again.").
 
@@ -1144,20 +1146,28 @@ read with the run's stored filters and day, and the caller's scope and access as
 caller's scope since the start is simply not sent).
 
 - `p_after` is `null` for the first page, then the previous page's `next_after`. Sending the
-  previous page's `p_after` again (its answer was lost) returns that page again and does not count
-  it (`repeated: true`). Anything else is `invalid_cursor`: a run is one forward pass.
-- Returns `{rows, next_after, sent, planned, repeated}`: `next_after` is null when the run is done;
-  `sent` is the leads this run has sent so far (the server's own count), `planned` the leads counted
-  at start. `sent` can end below `planned` without an error when leads left the caller's scope or
-  the filters during the export (state both numbers in the file); it never ends above. After the
-  last page every further page is empty.
+  previous page's `p_after` again (its answer was lost) returns that page's leads again, those that
+  still match, and does not count them (`repeated: true`); its `next_after` continues the run where
+  it stood. The last page may be asked for again as often as the `list` rate allows. Anything else
+  is `invalid_cursor`: a run moves forward only.
+- Returns `{rows, next_after, sent, planned, cap, more_exist, repeated}`. `next_after` is null when
+  the run is done; after that every page is empty. `sent` is the leads this run has sent so far
+  (the server's own count), `planned` the leads counted at start, `cap` the run's cap. A run goes on
+  until no matching lead is left, so `sent` can end above `planned` (leads that started to match
+  during the export, after the position reached) or below it (leads that left the caller's scope
+  or the filters); state both numbers in the file. A lead that starts to match before the position
+  already reached is not sent (the run moves forward only). `more_exist` is true only when the cap
+  stopped the run while more leads matched: the file then lacks the last ones by lead id; say so and
+  suggest narrowing the filters.
 - Each row: `lead_id, entry_date, role_domain, experience_band, city, persona_code,
   persona_suggested, lead_status, status_bucket, enrolled, prior_customer, todo_state,
   promise_due, followup_on, last_call_at, calls, connected_calls, owner_name, pod, sort_key`.
   Every field except `sort_key` has the meaning and value it has in a `list_leads` row (computed
   with the run's day; `promise_due` is set only while `todo_state` is a promise stage). `sort_key`
-  is the key `list_leads` orders by for the run's sort: sort all rows by `(sort_key, lead_id)`,
-  comparing `lead_id` as plain strings, to get the table's order. Like `list_leads`, no column is
+  is the key `list_leads` orders by for the run's sort, whose ties `list_leads` breaks by `lead_id`
+  in the database's collation. The pages arrive in exactly that lead-id order, so keep the rows in
+  arrival order and sort them by `sort_key` alone with a stable sort to get the table's order; never
+  compare lead ids in the browser (its string order is not the database's collation). Like `list_leads`, no column is
   withheld by role; the browser applies the table's column rule (no PA or pod for an advisor, PA
   for a manager, both for leadership and admin). No quotes, no lead names or contacts.
 
@@ -1170,8 +1180,8 @@ data then comes from `open_lead` and every page of `lead_activity`.
 ### Deploy and rollback
 
 Database first, then the web (its buttons call these functions). Roll back the web first, then the
-down migration, which drops the functions, the run table and the two flags and keeps the access-log
-rows. Export can be switched off at once, without a deploy, by setting `export_roles` to `[]`.
+down migration, which drops the functions, the run table, the two flags and the rate action and keeps
+the access-log rows. Export can be switched off at once, without a deploy, by setting `export_roles` to `[]`.
 
 ## Not built yet
 

@@ -57,7 +57,13 @@ const DAY_MS = 86_400_000;
 const EPOCH_1899 = Date.UTC(1899, 11, 30);
 const IST_OFFSET_MS = (5 * 60 + 30) * 60_000;
 
-/** "YYYY-MM-DD" as a spreadsheet date serial (days since 30 Dec 1899); null when not a real date. */
+/** Spreadsheet serials are right from 1 Mar 1900 (earlier ones carry the 1900 leap-year quirk). */
+const FIRST_SAFE_DAY = Date.UTC(1900, 2, 1);
+
+/**
+ * "YYYY-MM-DD" as a spreadsheet date serial (days since 30 Dec 1899); null when not a real date
+ * (or before 1 Mar 1900).
+ */
 export function dateSerial(iso: string): number | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
   if (!m) return null;
@@ -67,15 +73,24 @@ export function dateSerial(iso: string): number | null {
   const t = Date.UTC(y, mo - 1, d);
   const back = new Date(t);
   if (back.getUTCFullYear() !== y || back.getUTCMonth() !== mo - 1 || back.getUTCDate() !== d) return null;
+  if (t < FIRST_SAFE_DAY) return null;
   return Math.round((t - EPOCH_1899) / DAY_MS);
 }
+
+/** An ISO 8601 timestamp with a time and an offset, as the API sends them (seconds and fraction optional). */
+const ISO_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}(?::?\d{2})?)$/;
 
 /**
  * A timestamp (ISO with offset) as a spreadsheet date-time serial in India time: the instant plus
  * 5 h 30 min, to the second. Spreadsheets have no time zones; the column header says "(IST)".
+ * Only a real ISO timestamp is read; anything else is null (never a guessed date).
  */
 export function istSerial(iso: string): number | null {
-  const t = Date.parse(iso);
+  const m = ISO_TIMESTAMP.exec(iso);
+  if (!m || dateSerial(`${m[1]}-${m[2]}-${m[3]}`) == null) return null;
+  if (Number(m[4]) > 23 || Number(m[5]) > 59 || Number(m[6] ?? 0) > 59) return null;
+  // the form every JavaScript engine reads: "T" between day and time, the offset as +hh:mm
+  const t = Date.parse(iso.replace(" ", "T").replace(/([+-]\d{2})(\d{2})?$/, (_, h: string, mm?: string) => `${h}:${mm ?? "00"}`));
   if (Number.isNaN(t)) return null;
   const secs = Math.round((t + IST_OFFSET_MS - EPOCH_1899) / 1000);
   return secs / 86_400;

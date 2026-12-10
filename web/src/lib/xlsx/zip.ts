@@ -74,6 +74,7 @@ export class ZipWriter {
   private readonly entries: Entry[] = [];
   private offset = 0;
   private readonly compress: boolean;
+  private readonly names = new Set<string>();
 
   constructor(opts: { compress?: boolean } = {}) {
     this.compress = opts.compress ?? canDeflate();
@@ -82,6 +83,8 @@ export class ZipWriter {
   /** Adds one entry; its chunks are read once, in order. */
   async add(name: string, chunks: ChunkSource): Promise<void> {
     if (!/^[A-Za-z0-9_[\]-][A-Za-z0-9_./[\]-]*$/.test(name) || name.split("/").includes("..")) throw new Error(`bad zip entry name: ${name}`);
+    if (this.names.has(name)) throw new Error(`duplicate zip entry name: ${name}`);
+    this.names.add(name);
     let crc = 0;
     let size = 0;
     let data: Uint8Array[];

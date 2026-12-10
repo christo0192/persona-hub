@@ -17,19 +17,24 @@
 --
 -- A run (private.export_run) is operational state, not the audit (the audit is the access log):
 -- one forward pass in lead-id order, each page continuing after the last lead of the page before;
--- the last page may be asked for again (its answer was lost) and is served again without counting;
--- anything else is invalid_cursor. A run never reads more than the leads it counted at start
--- (planned), plus one repeated page; it expires 30 minutes after it started (invalid_state, detail
--- export_expired); it is the caller's own (another user's run, or an unknown id, is not_found).
--- Each start deletes the caller's own runs older than 2 days, so no prune job is needed.
+-- the last page may be asked for again (its answer was lost) and is served again without counting,
+-- as often as the caller's list rate allows; anything else is invalid_cursor. A run goes on until
+-- no matching lead is left, so leads that start to match during the run are sent too, but it never
+-- sends more leads than the cap it started with: when the cap stops it while more leads match, the
+-- last page says so (more_exist). The leads counted at start (planned) are only reported; the leads
+-- sent can end above them (leads that started to match) or below them (leads that left the scope or
+-- the filters). A run expires 30 minutes after it started (invalid_state, detail export_expired); it
+-- is the caller's own (another user's run, or an unknown id, is not_found). Each start deletes every
+-- run older than 2 days, anyone's (by export_run_started_idx), so no prune job is needed.
 --
 -- "Today" (the IST day) is pinned at start: every page computes the to-do state and the
 -- formatted-date months with the run's day, so an export that runs across midnight (or across the
 -- 1st of a month) keeps the window and the stages of its first page.
 --
 -- The leads export's rows come in lead-id order, not in the chosen sort: each row carries sort_key,
--- the key api.list_leads orders by for that sort, so the browser sorts by (sort_key, lead_id) and
--- the file has the table's order. A lead-id keyset cannot skip or repeat a lead while data changes,
+-- the key api.list_leads orders by for that sort, and ties in it are
+-- in lead-id order in the database's own collation, as the pages arrive: a stable sort of the rows,
+-- in arrival order, by sort_key alone gives the table's order, whatever the collation. A lead-id keyset cannot skip or repeat a lead while data changes,
 -- and a page walks the lead primary key in order and stops at its limit (without a to-do filter the
 -- open-promise date is looked up per lead, by the promise primary key, instead of for the whole
 -- database; with one, every lead in scope needs its state anyway and the whole set is read once,
@@ -80,24 +85,27 @@ create table private.export_run (
   sort         text check (sort in ('priority', 'last_call', 'entry_date', 'lead_id')),
   today        date not null,
   planned      integer not null check (planned >= 0),
-  rows_sent    integer not null default 0 check (rows_sent >= 0),
+  cap          integer not null check (cap >= 0),
+  rows_sent    integer not null default 0 check (rows_sent >= 0 and rows_sent <= cap),
   pages        integer not null default 0 check (pages >= 0),
   page_after   text,
   last_lead_id text,
+  done         boolean not null default false,
+  more_exist   boolean not null default false,
   started_at   timestamptz not null default now(),
   constraint export_run_kind_shape check (
     (kind = 'leads' and lead_id is null and filters is not null and sort is not null)
     or (kind = 'lead' and lead_id is not null and filters is null and sort is null))
 );
-create index export_run_user_started_idx on private.export_run (user_id, started_at);
+create index export_run_started_idx on private.export_run (started_at);
 alter table private.export_run enable row level security;
 revoke all on private.export_run from public, anon, authenticated, service_role;
 
 comment on table private.export_run is
-  'One export to Excel in progress: who, what (normalised filters and sort, or one lead), the IST '
-  'day pinned at start, the leads counted at start (planned) and the keyset position of the last '
-  'page served. Operational state, not the audit (the access log is). Each start deletes the '
-  'caller''s own runs older than 2 days.';
+  'One export to Excel in progress: who, what (the filters as sent, checked again on every page, '
+  'and the sort, or one lead), the IST day pinned at start, the leads counted at start (planned), '
+  'the cap, the keyset position of the last page served and whether the run is done. Operational '
+  'state, not the audit (the access log is). Each start deletes every run older than 2 days.';
 
 alter table private.rate_limit drop constraint rate_limit_action_check;
 alter table private.rate_limit add constraint rate_limit_action_check check (action in
@@ -375,16 +383,16 @@ begin
                                 f.pa, f.pod, w.lo, w.hi, w.none_only, v_today, v_sort, null, null) as r;
   perform set_config('plan_cache_mode', v_pcm, true);
 
-  -- the caller's own runs older than 2 days go (by export_run_user_started_idx)
-  delete from private.export_run r where r.user_id = v.user_id and r.started_at < v_now - interval '2 days';
+  -- every run older than 2 days goes, anyone's (by export_run_started_idx)
+  delete from private.export_run r where r.started_at < v_now - interval '2 days';
 
   if v_total > v_cap then
     return jsonb_build_object('ok', false, 'reason', 'too_many_rows', 'total', v_total, 'cap', v_cap,
                               'today', v_today);
   end if;
 
-  insert into private.export_run (user_id, kind, filters, sort, today, planned, started_at)
-  values (v.user_id, 'leads', v_filters, v_sort, v_today, v_total, v_now)
+  insert into private.export_run (user_id, kind, filters, sort, today, planned, cap, started_at)
+  values (v.user_id, 'leads', v_filters, v_sort, v_today, v_total, v_cap, v_now)
   returning export_id into v_id;
 
   perform private.log_access(
@@ -402,9 +410,10 @@ $$;
 -- api.export_leads_page
 -- ---------------------------------------------------------------------------
 -- p_after: null for the first page, then the next_after of the page before; or the p_after of the
--- last page served again (its answer was lost): the same leads come back and are not counted
--- again. Returns {rows, next_after (null when the run is done), sent (rows sent so far by this run),
--- planned, repeated}.
+-- last page served again (its answer was lost): its leads come back (those still matching) and
+-- are not counted again. Returns {rows, next_after (null when the run is done), sent (leads sent so
+-- far by this run), planned (counted at start), cap, more_exist (the cap stopped the run while more
+-- leads match), repeated}. Once done, further pages are empty.
 create function api.export_leads_page(
   p_export_id uuid,
   p_after text default null)
@@ -424,6 +433,8 @@ declare
   v_n      integer;
   v_rows   jsonb;
   v_count  integer;
+  v_more   boolean;
+  v_done   boolean;
   v_last   text;
   v_next   text;
   v_sent   integer;
@@ -457,10 +468,12 @@ begin
     raise exception 'invalid_cursor' using errcode = '22023';
   end if;
 
-  v_n := case when v_repeat then 2000 else least(2000, r.planned - r.rows_sent) end;
-  if v_n <= 0 then
+  -- At most 2,000 leads a page, and never past the run's cap. A finished run sends nothing more.
+  v_n := case when v_repeat then 2000 else least(2000, r.cap - r.rows_sent) end;
+  if (r.done or v_n <= 0) and not v_repeat then
     return jsonb_build_object('rows', '[]'::jsonb, 'next_after', null, 'sent', r.rows_sent,
-                              'planned', r.planned, 'repeated', false);
+                              'planned', r.planned, 'cap', r.cap, 'more_exist', r.more_exist,
+                              'repeated', false);
   end if;
 
   -- The run's filters and pinned day; scope as the caller has it now.
@@ -493,40 +506,48 @@ begin
       'connected_calls', pg.connected_calls,
       'owner_name', pg.owner_name,
       'pod', pg.pod,
-      'sort_key', pg.sort_key) order by pg.lead_id), '[]'::jsonb),
-    count(*),
-    max(pg.lead_id)
-  into v_rows, v_count, v_last
+      'sort_key', pg.sort_key) order by pg.lead_id) filter (where pg.n <= v_n), '[]'::jsonb),
+    count(*) filter (where pg.n <= v_n),
+    max(pg.lead_id) filter (where pg.n <= v_n),
+    coalesce(bool_or(pg.n > v_n), false)
+  into v_rows, v_count, v_last, v_more
   from (
-    select x.*
-    from private.export_lead_rows(v, f.buckets, f.statuses, f.stages, f.todo, f.personas, f.enrolled, f.prior,
-                                  f.pa, f.pod, w.lo, w.hi, w.none_only, r.today, r.sort, p_after,
-                                  case when v_repeat then r.last_lead_id end) as x
-    order by x.lead_id
-    limit v_n
+    -- one lead more than the page holds tells whether any matching lead is left after it
+    select y.*, row_number() over (order by y.lead_id) as n
+    from (
+      select x.*
+      from private.export_lead_rows(v, f.buckets, f.statuses, f.stages, f.todo, f.personas, f.enrolled,
+                                    f.prior, f.pa, f.pod, w.lo, w.hi, w.none_only, r.today, r.sort, p_after,
+                                    case when v_repeat then r.last_lead_id end) as x
+      order by x.lead_id
+      limit v_n + 1
+    ) as y
   ) as pg;
   perform set_config('plan_cache_mode', v_pcm, true);
 
   if v_repeat then
-    -- not counted; it was the last page if it was short of the size it had then
+    -- not counted, and the run goes on from where it stood (a lead of the page may have left)
     v_sent := r.rows_sent;
-    v_next := case when v_count > 0 and r.rows_sent < r.planned
-                        and v_count = least(2000, r.planned - r.rows_sent + v_count)
-                   then r.last_lead_id end;
+    v_more := r.more_exist;
+    v_next := case when not r.done then r.last_lead_id end;
   else
     v_sent := r.rows_sent + v_count;
+    -- done when no matching lead is left after this page, or the cap is reached
+    v_done := not v_more or v_sent >= r.cap;
+    v_more := v_more and v_sent >= r.cap;
     update private.export_run x
        set rows_sent = v_sent,
            pages = x.pages + 1,
            page_after = p_after,
-           last_lead_id = coalesce(v_last, x.last_lead_id)
+           last_lead_id = coalesce(v_last, x.last_lead_id),
+           done = v_done,
+           more_exist = v_more
      where x.export_id = r.export_id;
-    -- a short page means no lead is left (the scope or the data shrank since the start)
-    v_next := case when v_count = v_n and v_sent < r.planned then v_last end;
+    v_next := case when not v_done then v_last end;
   end if;
 
   return jsonb_build_object('rows', v_rows, 'next_after', v_next, 'sent', v_sent, 'planned', r.planned,
-                            'repeated', v_repeat);
+                            'cap', r.cap, 'more_exist', v_more, 'repeated', v_repeat);
 end
 $$;
 
@@ -560,10 +581,10 @@ begin
 
   v_now := private.now_ist() at time zone 'Asia/Kolkata';
   v_today := private.today_ist();
-  delete from private.export_run r where r.user_id = v.user_id and r.started_at < v_now - interval '2 days';
+  delete from private.export_run r where r.started_at < v_now - interval '2 days';
 
-  insert into private.export_run (user_id, kind, lead_id, today, planned, started_at)
-  values (v.user_id, 'lead', v_lead.lead_id, v_today, 1, v_now)
+  insert into private.export_run (user_id, kind, lead_id, today, planned, cap, started_at)
+  values (v.user_id, 'lead', v_lead.lead_id, v_today, 1, 1, v_now)
   returning export_id into v_id;
 
   perform private.log_access(v, 'export', v_lead.lead_id,

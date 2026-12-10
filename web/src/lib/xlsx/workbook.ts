@@ -117,13 +117,16 @@ export function cellXml(ref: string, c: Cell, kind: ColumnKind): string {
     const style = kind === "decimal" ? S.decimal : Number.isInteger(c) ? S.int : S.plain;
     return numCell(ref, c, style);
   }
+  // a day or an instant that is not a real one is written as the text it is, never as a guessed date
   if (isDate(c)) {
-    const v = c.date ? dateSerial(c.date) : null;
-    return v == null ? "" : numCell(ref, v, S.date);
+    if (typeof c.date !== "string" || !c.date) return "";
+    const v = dateSerial(c.date);
+    return v == null ? textCell(ref, c.date, "text") : numCell(ref, v, S.date);
   }
   if (isAt(c)) {
-    const v = c.at ? istSerial(c.at) : null;
-    return v == null ? "" : numCell(ref, v, S.datetime);
+    if (typeof c.at !== "string" || !c.at) return "";
+    const v = istSerial(c.at);
+    return v == null ? textCell(ref, c.at, "text") : numCell(ref, v, S.datetime);
   }
   return "";
 }

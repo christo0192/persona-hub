@@ -80,6 +80,15 @@ describe("cells", () => {
     expect(Math.round((before - 46365) * 86400)).toBe(23 * 3600 + 59 * 60 + 59);
     expect(istSerial("2026-12-10T14:32:00+05:30")).toBeCloseTo(46366 + (14 * 60 + 32) / 1440, 9);
     expect(istSerial("not a time")).toBeNull();
+    // only real ISO timestamps: nothing Date.parse would guess at
+    for (const bad of ["2", "2026", "2026-12-09", "Dec 9 2026 18:30", "2026-12-09T18:30:00", "2026-13-01T00:00:00Z", "2026-02-30T00:00:00Z", "2026-12-09T24:00:00Z"]) {
+      expect([bad, istSerial(bad)]).toEqual([bad, null]);
+    }
+    expect(istSerial("2026-12-09T18:30:00.123456+00:00")).toBeCloseTo(46366, 5);
+    expect(istSerial("2026-12-09 18:30:00+00")).toBe(46366);
+    expect(istSerial("2026-12-10T00:00:00+05:30")).toBe(46366);
+    // before 1 Mar 1900 a serial would be a day off: not a date then
+    expect(dateSerial("1900-02-28")).toBeNull();
   });
 });
 
@@ -147,6 +156,7 @@ describe("workbook", () => {
         rows: [
           [{ date: "2026-12-10" }, { at: "2026-12-09T18:30:00Z" }, 1234, 12.5, "Advisor 12"],
           [{ date: null }, { at: null }, null, null, "-2 days"],
+          [{ date: "10 Dec 2026" }, { at: "2" }, null, null, null],
         ],
         autoFilter: true,
       },
@@ -166,15 +176,18 @@ describe("workbook", () => {
     // a missing day is an empty cell, never text; a text like "-2 days" stays text
     expect(leads.rows.get(3)!.has("A")).toBe(false);
     expect(leads.rows.get(3)!.get("E")).toMatchObject({ type: "inlineStr", text: "-2 days" });
+    // a day or an instant that is not a real one stays the text it was, never a guessed date
+    expect(leads.rows.get(4)!.get("A")).toMatchObject({ type: "inlineStr", text: "10 Dec 2026" });
+    expect(leads.rows.get(4)!.get("B")).toMatchObject({ type: "inlineStr", text: "2" });
     // the header row: bold, frozen, with a filter over the table and its defined name
     const header = leads.rows.get(1)!;
     expect([...header.values()].map((c) => c.text)).toEqual(["Day", "When (IST)", "Count", "Minutes", "Name"]);
     expect(book.styles[header.get("A")!.style]!.bold).toBe(true);
     expect(leads.xml).toContain('<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>');
-    expect(leads.xml).toContain('<autoFilter ref="A1:E3"/>');
+    expect(leads.xml).toContain('<autoFilter ref="A1:E4"/>');
     expect(leads.xml).toMatch(/<cols>(<col [^>]+\/>){5}<\/cols>/);
     expect(leads.xml).toContain('tabSelected="1"');
-    expect(book.files.get("xl/workbook.xml")).toContain(`<definedName name="_xlnm._FilterDatabase" localSheetId="1" hidden="1">'Leads'!$A$1:$E$3</definedName>`);
+    expect(book.files.get("xl/workbook.xml")).toContain(`<definedName name="_xlnm._FilterDatabase" localSheetId="1" hidden="1">'Leads'!$A$1:$E$4</definedName>`);
     // no filter on the About sheet, its labels bold, its number a number
     const about = book.sheets[0]!;
     expect(about.xml).not.toContain("autoFilter");

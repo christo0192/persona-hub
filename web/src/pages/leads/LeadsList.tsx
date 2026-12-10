@@ -111,7 +111,7 @@ export function LeadsList({ me }: { me: Me }) {
       flush
       className="leads"
       testId="leads-card"
-      actions={noneChecked ? null : <ExportLeadsButton me={me} filters={filters} sort={sort} options={opts} />}
+      actions={<ExportLeadsButton me={me} filters={filters} sort={sort} options={opts} disabledReason={noneChecked ? "Check a lead status first" : null} />}
     >
       <Toolbar
         me={me}

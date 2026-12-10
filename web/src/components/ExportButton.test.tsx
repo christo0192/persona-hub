@@ -95,4 +95,36 @@ describe("ExportButton", () => {
     unmount();
     expect(j.signal()?.aborted).toBe(true);
   });
+
+  it("stays in place but unavailable, with its reason beside it and read with it", async () => {
+    let ran = 0;
+    const job: ExportJob = async () => {
+      ran += 1;
+      return { kind: "saved", text: "done" };
+    };
+    const { rerender } = render(<ExportButton job={job} noun="leads" testId="x" disabledReason="Check a lead status first" />);
+    const button = screen.getByRole("button", { name: "Export to Excel" });
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAccessibleDescription("Check a lead status first");
+    expect(screen.getByTestId("x-hint")).toHaveTextContent("Check a lead status first");
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    await act(async () => fireEvent.click(button));
+    expect(ran).toBe(0);
+    rerender(<ExportButton job={job} noun="leads" testId="x" disabledReason={null} />);
+    expect(screen.getByRole("button", { name: "Export to Excel" })).not.toHaveAttribute("aria-disabled");
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Export to Excel" })));
+    expect(ran).toBe(1);
+  });
+
+  it("keeps a running export going when it becomes unavailable (a status cleared mid-run)", async () => {
+    const j = controlled();
+    const { rerender } = render(<ExportButton job={j.job} noun="leads" testId="x" />);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Export to Excel" })));
+    rerender(<ExportButton job={j.job} noun="leads" testId="x" disabledReason="Check a lead status first" />);
+    expect(j.signal()?.aborted).toBe(false);
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    await act(async () => j.finish("Downloaded file.xlsx (3 leads)"));
+    expect(j.signal()?.aborted).toBe(false);
+  });
 });

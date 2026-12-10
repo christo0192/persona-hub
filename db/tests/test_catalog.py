@@ -232,6 +232,22 @@ def test_export_helpers_are_declared_as_designed(su):
     assert all(secdef is False and owner == "hub_api" for *_x, secdef, owner in rows)
 
 
+def test_export_filter_check_has_the_same_words_as_list_leads(su):
+    """The export repeats list_leads' filter check: the keys, codes and error details it names
+    (every quoted word of the check) must stay the same in both, so a change to one fails here
+    until the other has it too."""
+    def words(src: str) -> set[str]:
+        return set(re.findall(r"'([^']*)'", src))
+
+    listed = su.execute("select prosrc from pg_proc where oid = 'api.list_leads(jsonb,text,text,integer)'::regprocedure"
+                        ).fetchone()[0]
+    check = listed[listed.index("v_filters := coalesce(p_filters"):listed.index("v_sort := coalesce(p_sort")]
+    helper = su.execute("select prosrc from pg_proc where oid = 'private.lead_list_filters(jsonb)'::regprocedure"
+                        ).fetchone()[0]
+    assert words(check) == words(helper)
+    assert {"entry_month", "buckets", "personas", "filters must be an object"} <= words(helper)
+
+
 def test_export_rows_are_inlined_into_the_callers(su):
     """The planner inlines the row source: the plan reads private.lead directly, no function scan."""
     with su.transaction(force_rollback=True):

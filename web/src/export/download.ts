@@ -6,6 +6,9 @@ export function safeFileName(name: string): string {
   return cleaned || "Persona Hub export.xlsx";
 }
 
+/** How long the file stays readable after the click, so a slow "save as" dialog cannot lose it. */
+export const KEEP_URL_MS = 60_000;
+
 export function saveFile(blob: Blob, name: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -18,6 +21,6 @@ export function saveFile(blob: Blob, name: string): void {
     a.click();
   } finally {
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setTimeout(() => URL.revokeObjectURL(url), KEEP_URL_MS);
   }
 }

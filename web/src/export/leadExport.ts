@@ -58,6 +58,8 @@ export interface LeadContext {
   /** the export run's IST day (month buckets) */
   today: string;
   generatedAt: string;
+  /** when the lead's data was read (api.open_lead) */
+  readAt?: string | null;
   labels: Map<string, string>;
   names: Map<string, string>;
   freshness?: DataFreshness | null;
@@ -496,6 +498,7 @@ export function leadSheets(data: OpenLead, activity: ActivityRow[], activityMore
     activitySheet(activity),
   ];
   const about: Cell[][] = [...aboutHead("One lead", c.me, c.generatedAt, c.freshness), ["Lead ID", data.lead.lead_id]];
+  if (c.readAt) about.push(["Lead data read at (IST)", { at: c.readAt }]);
   if (data.insight?.analysed_through) about.push(["Calls analysed through (IST)", { at: data.insight.analysed_through }]);
   about.push(
     ["Note", IST_NOTE],
@@ -512,15 +515,24 @@ export function leadSheets(data: OpenLead, activity: ActivityRow[], activityMore
 // The run
 // ---------------------------------------------------------------------------
 
+/** The lead as api.open_lead returned it, and when that read happened (ISO timestamp). */
+export interface LeadRead {
+  data: OpenLead;
+  readAt: string;
+}
+
 export interface LeadExportArgs extends ExportControl {
   me: Me;
   leadId: string;
-  /** api.open_lead as the page already has it; fetched when absent */
-  cached?: OpenLead | null;
+  /** reads the lead (after the export's start); by default a fresh api.open_lead */
+  load?: (signal?: AbortSignal) => Promise<LeadRead>;
   labels: Map<string, string>;
   names: Map<string, string>;
   freshness?: DataFreshness | null;
 }
+
+/** How old the page's copy of the lead may be and still be exported without reading it again. */
+export const LEAD_FRESH_MS = 60_000;
 
 /** Every activity entry, page by page, up to the export's cap. */
 async function allActivity(data: OpenLead, c: ExportControl): Promise<{ rows: ActivityRow[]; more: boolean }> {
@@ -541,7 +553,14 @@ async function allActivity(data: OpenLead, c: ExportControl): Promise<{ rows: Ac
 export async function buildLeadExport(a: LeadExportArgs): Promise<{ blob: Blob; fileName: string }> {
   a.onProgress?.({ phase: "preparing" });
   const start = await api.export_lead_start({ p_lead_id: a.leadId }, { signal: a.signal });
-  const data = a.cached ?? (await api.open_lead({ p_lead_id: a.leadId }, { signal: a.signal }));
+  const load =
+    a.load ??
+    (async (signal?: AbortSignal): Promise<LeadRead> => {
+      const data = await api.open_lead({ p_lead_id: a.leadId }, { signal });
+      return { data, readAt: new Date().toISOString() };
+    });
+  if (a.signal?.aborted) throw cancelled();
+  const { data, readAt } = await load(a.signal);
   const activity = await allActivity(data, a);
   if (a.signal?.aborted) throw cancelled();
   a.onProgress?.({ phase: "building" });
@@ -549,6 +568,7 @@ export async function buildLeadExport(a: LeadExportArgs): Promise<{ blob: Blob; 
     me: a.me,
     today: start.today,
     generatedAt: start.generated_at,
+    readAt,
     labels: a.labels,
     names: a.names,
     freshness: a.freshness,
@@ -557,12 +577,36 @@ export async function buildLeadExport(a: LeadExportArgs): Promise<{ blob: Blob; 
   return { blob, fileName: `Persona Hub lead ${data.lead.lead_id} ${istDate(start.generated_at)}.xlsx` };
 }
 
-/** The button's entry point: the lead from the page's cache, names and labels, then exportLead. */
+/**
+ * Reads the lead through the page's query: the page's copy when it is under a minute old (an export
+ * right after opening reads once), else a fresh api.open_lead, which also refreshes the page. The
+ * time of the read is the one the data was fetched at.
+ */
+export async function readLeadThroughCache(qc: QueryClient, leadId: string): Promise<LeadRead> {
+  const key = ["open_lead", leadId] as const;
+  const data = await qc.fetchQuery<OpenLead>({
+    queryKey: key,
+    queryFn: ({ signal }) => api.open_lead({ p_lead_id: leadId }, { signal }),
+    staleTime: LEAD_FRESH_MS,
+  });
+  const at = qc.getQueryState(key)?.dataUpdatedAt;
+  return { data, readAt: new Date(at || Date.now()).toISOString() };
+}
+
+/** The button's entry point: names and labels, then exportLead with the lead read through the page's query. */
 export async function exportLeadFromPage(a: { qc: QueryClient; me: Me; leadId: string } & ExportControl): Promise<ExportOutcome> {
   const { names, labels, freshness } = await lookups(a.qc, { labels: true });
   if (a.signal?.aborted) throw cancelled();
-  const cached = a.qc.getQueryData<OpenLead>(["open_lead", a.leadId]) ?? null;
-  return exportLead({ me: a.me, leadId: a.leadId, cached, names, labels, freshness, signal: a.signal, onProgress: a.onProgress });
+  return exportLead({
+    me: a.me,
+    leadId: a.leadId,
+    load: () => readLeadThroughCache(a.qc, a.leadId),
+    names,
+    labels,
+    freshness,
+    signal: a.signal,
+    onProgress: a.onProgress,
+  });
 }
 
 export async function exportLead(a: LeadExportArgs): Promise<ExportOutcome> {

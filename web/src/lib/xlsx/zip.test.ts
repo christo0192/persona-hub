@@ -65,4 +65,10 @@ describe("ZipWriter", () => {
   it("refuses an entry name outside the plain set", async () => {
     await expect(new ZipWriter().add("../x", [enc("x")])).rejects.toThrow();
   });
+
+  it("refuses the same entry name twice", async () => {
+    const zip = new ZipWriter();
+    await zip.add("a.xml", [enc("1")]);
+    await expect(zip.add("a.xml", [enc("2")])).rejects.toThrow(/duplicate/);
+  });
 });
