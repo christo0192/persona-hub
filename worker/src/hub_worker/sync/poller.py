@@ -52,7 +52,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 
@@ -78,6 +78,9 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _BATCH = 1000
 # ids a sweep looks up in one statement (an array parameter against a primary key)
 _LOOKUP_BATCH = 5000
+# recheck_open: open rows per transaction (each batch its own short transaction, a heartbeat
+# between batches); 0 re-checks every open row in one transaction, as before
+RECHECK_BATCH = 2000
 # why the nightly sweep did not record a detected row
 SKIP_REASONS = ("not_completed", "lead_not_loaded", "call_not_loaded")
 
@@ -208,6 +211,24 @@ select call_id, transcript_id, hubspot_id, processing_timestamp, first_seen_at, 
  order by first_seen_at, call_id, transcript_id
 """
 
+# the open rows' keys in the order _OPEN_ROWS gives them (recheck_open in batches)
+_OPEN_KEYS = """
+select call_id, transcript_id
+  from worker.transcript_seen
+ where state in ('pending_lead', 'waiting_qualification')
+ order by first_seen_at, call_id, transcript_id
+"""
+
+# one batch of those rows, still open, in the same order
+_OPEN_ROWS_OF = """
+select call_id, transcript_id, hubspot_id, processing_timestamp, first_seen_at, state, reason,
+       transcript_status
+  from worker.transcript_seen
+ where state in ('pending_lead', 'waiting_qualification')
+   and (call_id, transcript_id) in (select u.c, u.t from unnest(%s::text[], %s::text[]) as u (c, t))
+ order by first_seen_at, call_id, transcript_id
+"""
+
 _INSERT_SEEN = """
 insert into worker.transcript_seen
        (call_id, transcript_id, hubspot_id, processing_timestamp, transcript_status, source_call_at,
@@ -308,8 +329,16 @@ def _evaluate_open(
     report: PollReport,
     *,
     count_retry: bool,
+    keys: Sequence[tuple[str, str]] | None = None,
 ) -> None:
-    rows = [SeenRow(*r) for r in conn.execute(_OPEN_ROWS).fetchall()]
+    """Decide every open row (`keys`: only those of them, still open)."""
+    if keys is None:
+        rows = [SeenRow(*r) for r in conn.execute(_OPEN_ROWS).fetchall()]
+    else:
+        rows = [
+            SeenRow(*r)
+            for r in conn.execute(_OPEN_ROWS_OF, [[k[0] for k in keys], [k[1] for k in keys]]).fetchall()
+        ]
     if not rows:
         return
     facts = _load_facts(conn, rows, settings)
@@ -516,14 +545,34 @@ def recheck_open(
     *,
     now: datetime | None = None,
     timeouts: Timeouts = DEFAULT_TIMEOUTS,
+    beat: Callable[[], None] | None = None,
+    batch_size: int = RECHECK_BATCH,
 ) -> PollReport:
     """Re-check every pending and waiting row; run after each facts sync. Rows that stay open
-    count one more retry."""
+    count one more retry.
+
+    In batches of `batch_size` rows, each its own short transaction, with `beat`
+    (the loop's heartbeat) between them: the open rows are listed once, with the time every
+    decision uses, and each batch decides those of its rows that are still open. A row's decision
+    depends only on its own lead's and call's facts, which no decision changes, so the rows,
+    counts and retries are those of one transaction over every row (`batch_size` 0)."""
     settings = settings or PollerSettings()
     report = PollReport()
+    if batch_size <= 0:
+        with transaction(conn, timeouts):
+            now = now or conn.execute("select now()").fetchone()[0]  # type: ignore[index]
+            _evaluate_open(conn, now, settings, report, count_retry=True)
+        return report
     with transaction(conn, timeouts):
         now = now or conn.execute("select now()").fetchone()[0]  # type: ignore[index]
-        _evaluate_open(conn, now, settings, report, count_retry=True)
+        keys = [(r[0], r[1]) for r in conn.execute(_OPEN_KEYS).fetchall()]
+    for i in range(0, len(keys), batch_size):
+        if beat is not None:
+            beat()
+        with transaction(conn, timeouts):
+            _evaluate_open(conn, now, settings, report, count_retry=True, keys=keys[i : i + batch_size])
+    if beat is not None:
+        beat()
     return report
 
 

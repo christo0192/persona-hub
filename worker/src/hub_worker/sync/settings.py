@@ -57,6 +57,12 @@ class FactsSettings:
     dials_max_per_lead: int = 400
     dials_guard_ratio: float = 0.5
     dials_guard_min: int = 200
+    # the pod mapping (sync.pods.mapping_verdict): a read with fewer spellings carrying a pod than
+    # pod_map_guard_ratio of the last good read (once that had at least pod_map_guard_min) is held,
+    # and so is a read with more than pod_map_max_pods distinct labels; the last good mapping stays
+    pod_map_guard_ratio: float = 0.8
+    pod_map_guard_min: int = 50
+    pod_map_max_pods: int = 40
 
 
 def load_poller_settings(env: Mapping[str, str] | None = None) -> PollerSettings:
@@ -85,4 +91,7 @@ def load_facts_settings(env: Mapping[str, str] | None = None) -> FactsSettings:
         dials_max_per_lead=_int(env, "HUB_FACTS_DIALS_MAX_PER_LEAD", 400, 50, 1000),
         dials_guard_ratio=_float(env, "HUB_FACTS_DIALS_GUARD_RATIO", 0.5, 0.0, 1.0),
         dials_guard_min=_int(env, "HUB_FACTS_DIALS_GUARD_MIN", 200, 0, 1_000_000),
+        pod_map_guard_ratio=_float(env, "HUB_POD_MAP_GUARD_RATIO", 0.8, 0.0, 1.0),
+        pod_map_guard_min=_int(env, "HUB_POD_MAP_GUARD_MIN", 50, 0, 100_000),
+        pod_map_max_pods=_int(env, "HUB_POD_MAP_MAX_PODS", 40, 1, 500),
     )

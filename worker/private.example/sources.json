@@ -37,6 +37,16 @@
       "where_equals": {"task_type": "Follow up"}
     }
   ],
+  "_pod_mapping_example": {
+    "_note": "Teams from pods: move tables_pod_mapping into tables as pod_mapping and pod_mapping to the top level to read the mapping in every facts run. Invented names.",
+    "tables_pod_mapping": "example-project.sales_ops.advisor_pods",
+    "pod_mapping": {
+      "pa_name": "advisor_name",
+      "pod": "pod_label",
+      "managers_pod": "Pod Managers",
+      "no_leader_pods": ["Pod Managers", "Pod Misc", "Pod Exited"]
+    }
+  },
   "exports": {
     "_note": "The nightly export of the app-owned tables (design 5.4): the destination of each table. Remove this object to switch the export off.",
     "tables": {

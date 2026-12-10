@@ -490,15 +490,18 @@ class Service:
         for attempt in range(attempts):
             try:
                 with self.connect() as conn:
+                    # the run and the re-check beat the loop's heartbeat between
+                    # their stages and batches, and while a stage waits (sync.beat)
                     run_facts_sync(
                         conn,
                         source,
                         self.status_map,
                         self.facts_settings,
                         timeouts=Timeouts.from_settings(self.db, facts=True),
+                        beat=ctx.beat,
                     )
                     ctx.beat()
-                    poller.recheck_open(conn, self.poller_settings)
+                    poller.recheck_open(conn, self.poller_settings, beat=ctx.beat)
                 self.maskers.invalidate()
                 return
             except Exception as exc:
