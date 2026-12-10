@@ -44,7 +44,15 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from hub_worker.sources.bq_runner import BigQueryRunner, Param, QueryStat, as_date, stats_summary
-from hub_worker.sources.facts import ActivityRow, CallKeep, CallRow, LeadRow, PersonRow
+from hub_worker.sources.facts import (
+    ActivityRow,
+    CallKeep,
+    CallRow,
+    LeadRow,
+    PersonRow,
+    PodMappingUnavailable,
+    PodMapRow,
+)
 from hub_worker.sources.facts_config import ActivityMapping, FactsSourcesConfig
 from hub_worker.sources.settings import FactsQuerySettings
 
@@ -53,6 +61,9 @@ ID_CHUNK = 50_000
 DIALS_LOAD_SAMPLE_IDS = 20_000
 FUTURE_SLACK_HOURS = 1
 TALKED = CallKeep()  # the default rule: calls that connected or lasted long enough
+# the pod mapping is a small table: its dry run and query may take this long before the read
+# counts as failed (the facts run then keeps the last good mapping)
+POD_MAPPING_TIMEOUT_S = 120.0
 
 
 # ---------------------------------------------------------------------------------------------
@@ -159,6 +170,37 @@ def people_sql(cfg: FactsSourcesConfig) -> str:
        (COALESCE(LOWER(TRIM(p.employment_status)) IN UNNEST(@active_values), FALSE)
         AND COALESCE(COALESCE(p.actual_lwd, p.lwd) > CURRENT_TIMESTAMP(), TRUE)) AS is_active
 FROM `{cfg.people}` p
+"""
+
+
+def pod_mapping_sql(cfg: FactsSourcesConfig) -> str:
+    """The pod mapping: one row per normalised advisor spelling (trimmed, single
+    spaces, lower case, as `sync.facts.alias_key`), with the first spelling as written, how many
+    source rows carry it, how many distinct non-empty pod labels it has, and the label. Only the
+    two configured columns are referenced, so nothing else of the table is read or billed; rows
+    with an empty spelling drop out. Deterministic: MIN and COUNT(DISTINCT) ignore NULLs and
+    order. No parameters."""
+    if cfg.pod_mapping is None or cfg.pod_mapping_columns is None:
+        raise ValueError("the pod mapping is not configured")
+    c = cfg.pod_mapping_columns
+    spaced = r"TRIM(REGEXP_REPLACE(CAST(m.`{col}` AS STRING), r'\s+', ' '))"
+    name = spaced.format(col=c.pa_name)
+    pod = spaced.format(col=c.pod)
+    return f"""SELECT k AS pa_key,
+       MIN(name) AS pa_name,
+       COUNT(*) AS source_rows,
+       COUNT(DISTINCT pod) AS pods,
+       MIN(pod) AS pod
+FROM (
+  SELECT LOWER({name}) AS k,
+         {name} AS name,
+         NULLIF({pod}, '') AS pod
+  FROM `{cfg.pod_mapping}` m
+  WHERE m.`{c.pa_name}` IS NOT NULL
+)
+WHERE k IS NOT NULL AND k <> ''
+GROUP BY k
+ORDER BY k
 """
 
 
@@ -447,6 +489,21 @@ def activity_from_row(m: ActivityMapping, r: dict[str, Any]) -> ActivityRow | No
     )
 
 
+def pod_row_from_row(r: dict[str, Any]) -> PodMapRow | None:
+    """One row of `pod_mapping_sql`; None for a row without a spelling."""
+    key, name = _text(r.get("pa_key")), _text(r.get("pa_name"))
+    if key is None:
+        return None
+    pods = _int(r.get("pods")) or 0
+    return PodMapRow(
+        pa_key=key,
+        pa_name=name or key,
+        pod=_text(r.get("pod")) if pods == 1 else None,
+        pods=max(pods, 0),
+        source_rows=max(_int(r.get("source_rows")) or 0, 0),
+    )
+
+
 def months_back(today: date, months: int) -> date:
     """The same day `months` calendar months earlier (clamped to the month's end)."""
     y, mo = divmod(today.year * 12 + (today.month - 1) - months, 12)
@@ -630,6 +687,26 @@ class BigQueryFactsSource:
             out.extend(c for r in rows if (c := call_from_row(r)) is not None)
         return out
 
+    def pod_mapping(self) -> list[PodMapRow] | None:
+        """The pod mapping, or None when `tables.pod_mapping` is not set. Any failure
+        (the query, a timeout, the per-query cap, the day account, an odd row) is raised as
+        `PodMappingUnavailable` with the error's class name only, so the facts run keeps the last
+        good mapping and never depends on BigQuery's error classes."""
+        if self.config.pod_mapping is None:
+            return None
+        try:
+            rows, _, _ = self.runner.query_counted(
+                "pod_mapping", pod_mapping_sql(self.config), [], timeout_s=POD_MAPPING_TIMEOUT_S
+            )
+            return [p for r in rows if (p := pod_row_from_row(r)) is not None]
+        except Exception as exc:
+            raise PodMappingUnavailable(type(exc).__name__) from None
+
+    def pod_mapping_labels(self) -> tuple[str | None, tuple[str, ...]]:
+        """The managers' pod and the pods with no leader, from sources.json (for the proposals)."""
+        c = self.config.pod_mapping_columns
+        return (None, ()) if c is None else (c.managers_pod, c.no_leader_pods)
+
     def dials_load_params(self, lead_ids: Sequence[str], cutoff: datetime) -> list[Param]:
         return [
             self._zone(),
@@ -678,6 +755,8 @@ class BigQueryFactsSource:
             # the first load (`--load-dials`): one query per chunk of DIALS_LOAD_SAMPLE_IDS leads
             ids = [str(10**11 + i) for i in range(min(sample_ids, DIALS_LOAD_SAMPLE_IDS))]
             out.append(("dials_load", dials_load_sql(self.config), self.dials_load_params(ids, start)))
+        if self.config.pod_mapping is not None:
+            out.append(("pod_mapping", pod_mapping_sql(self.config), []))
         for m in self.config.activity:
             out.append(
                 (

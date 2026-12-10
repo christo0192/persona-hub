@@ -18,7 +18,9 @@ ALLOWLIST_FUNCTIONS = ["admin_list_leadership", "admin_add_leadership", "admin_r
                        "admin_set_playbook_snippet_state", "admin_access_log"]
 ADMIN_ONLY = ["admin_set_user_disabled", "admin_unmatched_owners", "admin_add_owner_alias", "admin_set_work_day",
               "admin_list_users", "admin_list_people", "admin_list_work_days", "admin_ops_status",
-              "admin_resume_queue"]
+              "admin_resume_queue",
+              # 20261215002200_pod_teams
+              "admin_teams", "admin_decide_pod", "admin_set_team_source", "admin_apply_teams"]
 ALL_FUNCTIONS = LEAD_FUNCTIONS + ALLOWLIST_FUNCTIONS + ADMIN_ONLY
 
 ACTIVE = ["pa_a1", "mgr_a", "leader", "admin"]
@@ -68,6 +70,10 @@ def args_for(world: World, fn: str, key: str) -> dict:
         "admin_list_work_days": {},
         "admin_ops_status": {},
         "admin_resume_queue": {},
+        "admin_teams": {},
+        "admin_decide_pod": {"p_pod": "Pod Matrix", "p_decision": "no_leader"},
+        "admin_set_team_source": {"p_source": "hr", "p_expect_leads": 0},
+        "admin_apply_teams": {},
     }[fn]
 
 

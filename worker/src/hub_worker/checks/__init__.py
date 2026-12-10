@@ -1184,6 +1184,83 @@ def summary_call_ids(r: dict[str, Any]) -> str:
     return f"{_pct(r['share_task_ids'])} of {r['calls']} India call ids in 90 days start with 00T"
 
 
+def build_pod_mapping(ctx: CheckContext) -> list[Query]:
+    """Teams from pods: the mapping table's spellings and pods, and its join to HR by
+    PA name, as counts only. Only the two configured columns of the mapping are read."""
+    cfg = ctx.cfg
+    if cfg.pod_mapping is None or cfg.pod_mapping_columns is None:
+        raise CheckNotConfigured("needs tables.pod_mapping and pod_mapping in sources.json")
+    c = cfg.pod_mapping_columns
+    sql = f"""WITH raw AS (
+  SELECT {_norm(f"CAST(m.`{c.pa_name}` AS STRING)")} AS k,
+         NULLIF({_norm(f"CAST(m.`{c.pod}` AS STRING)")}, '') AS pod
+  FROM `{cfg.pod_mapping}` m
+),
+spell AS (
+  SELECT k, COUNT(*) AS n, COUNT(DISTINCT pod) AS pods, MIN(pod) AS pod
+  FROM raw WHERE k IS NOT NULL AND k <> '' GROUP BY k
+),
+per_pod AS (SELECT pod, COUNT(*) AS n FROM spell WHERE pods = 1 GROUP BY pod),
+hr AS (
+  SELECT {_norm("p.pa_name")} AS k,
+         NULLIF({_norm("p.pod")}, '') AS hr_pod,
+         (COALESCE(LOWER(TRIM(p.employment_status)) IN UNNEST(@active_values), FALSE)
+          AND COALESCE(COALESCE(p.actual_lwd, p.lwd) > CURRENT_TIMESTAMP(), TRUE)) AS active
+  FROM `{cfg.people}` p
+  WHERE p.email_id IS NOT NULL
+),
+joined AS (
+  SELECT hr.active, hr.hr_pod, s.pods, s.pod AS map_pod, s.k IS NOT NULL AS has_row
+  FROM hr LEFT JOIN spell s ON s.k = hr.k
+)
+SELECT
+  (SELECT COUNT(*) FROM raw) AS rows_read,
+  (SELECT COUNTIF(k IS NULL OR k = '') FROM raw) AS blank_rows,
+  (SELECT COUNT(*) FROM spell) AS spellings,
+  (SELECT COUNTIF(n > 1) FROM spell) AS duplicate_spellings,
+  (SELECT COUNTIF(pods = 0) FROM spell) AS empty_pod,
+  (SELECT COUNTIF(pods > 1) FROM spell) AS conflicts,
+  (SELECT COUNT(*) FROM per_pod) AS labels,
+  ARRAY(SELECT n FROM per_pod ORDER BY n DESC) AS spellings_per_pod,
+  (SELECT COUNT(*) FROM joined) AS hr_people,
+  (SELECT COUNTIF(has_row) FROM joined) AS hr_matched_by_pa_name,
+  (SELECT COUNTIF(active) FROM joined) AS active,
+  (SELECT COUNTIF(active AND pods = 1 AND map_pod = hr_pod) FROM joined) AS active_same_pod,
+  (SELECT COUNTIF(active AND pods = 1 AND map_pod IS DISTINCT FROM hr_pod) FROM joined) AS active_other_pod,
+  (SELECT COUNTIF(active AND NOT has_row) FROM joined) AS active_no_row,
+  (SELECT COUNTIF(active AND hr_pod IS NOT NULL AND hr_pod NOT IN (SELECT pod FROM per_pod)) FROM joined)
+    AS active_hr_pod_not_a_label
+"""
+    active = Param("active_values", "STRING", list(cfg.people_active_values), array=True)
+    return [("pod_mapping", sql, [active])]
+
+
+_POD_COUNTS = (
+    "rows_read", "blank_rows", "spellings", "duplicate_spellings", "empty_pod", "conflicts", "labels",
+    "hr_people", "hr_matched_by_pa_name", "active", "active_same_pod", "active_other_pod", "active_no_row",
+    "active_hr_pod_not_a_label",
+)  # fmt: skip
+
+
+def reduce_pod_mapping(ctx: CheckContext, res: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Counts only; pods are numbered (`pod_1` has the most spellings), never named."""
+    row = (res.get("pod_mapping") or [{}])[0]
+    out: dict[str, Any] = {k: int(row.get(k) or 0) for k in _POD_COUNTS}
+    sizes = sorted((int(n or 0) for n in (row.get("spellings_per_pod") or [])), reverse=True)
+    out["spellings_per_pod"] = [{"pod": f"pod_{i + 1}", "spellings": n} for i, n in enumerate(sizes)]
+    out["note"] = ("spellings: distinct advisor spellings (case and spaces ignored); empty_pod: no label; "
+                   "conflicts: two labels on one spelling; active_*: active HR people by their PA name")  # fmt: skip
+    return out
+
+
+def summary_pod_mapping(r: dict[str, Any]) -> str:
+    return (
+        f"{r['spellings']} names in {r['labels']} pods; {r['hr_matched_by_pa_name']} of {r['hr_people']} HR "
+        f"people found by PA name; active: {r['active_same_pod']} same pod, {r['active_other_pod']} other pod, "
+        f"{r['active_no_row']} no row"
+    )
+
+
 CHECKS: tuple[Check, ...] = (
     Check("v1", "V1 transcript lag by hour", build_v1, reduce_v1, summary_v1, ("transcripts",)),
     Check("v2", "V2 coverage of India calls per day and pod", build_v2, reduce_v2, summary_v2, ("transcripts",)),
@@ -1207,6 +1284,8 @@ CHECKS: tuple[Check, ...] = (
     Check("working_set", "Working-set size and id shape", build_working_set, reduce_working_set,
           summary_working_set),
     Check("call_ids", "Call id prefixes", build_call_ids, reduce_call_ids, summary_call_ids),
+    Check("pod_mapping", "Pod mapping: names, pods and the join to HR", build_pod_mapping, reduce_pod_mapping,
+          summary_pod_mapping, ("pod_mapping",)),
 )  # fmt: skip
 
 BY_NAME = {c.name: c for c in CHECKS}

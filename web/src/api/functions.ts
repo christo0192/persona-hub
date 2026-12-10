@@ -9,8 +9,10 @@ import type {
   AccessLogAction,
   AccessLogRow,
   AppUserRow,
+  AdminTeams,
   CallCard,
   DataFreshness,
+  DecidePodResult,
   HomeBreakdown,
   HomeCounts,
   IsoDate,
@@ -36,7 +38,10 @@ import type {
   ProgramFact,
   RecentCallRow,
   SearchRow,
+  SetTeamSourceResult,
   TaxonomyLabel,
+  TeamsApplied,
+  TeamSource,
   UnmatchedOwners,
   WorkDays,
 } from "./types";
@@ -143,6 +148,14 @@ export const api = {
   admin_ops_status: (o?: CallOptions) => call<OpsStatus>("admin_ops_status", {}, o),
   admin_resume_queue: (o?: CallOptions) =>
     write<{ ok: true; was_paused_until: Json; released: number }>("admin_resume_queue", {}, o),
+
+  // ---- teams and pods (20261215002200), admin only ----
+  admin_teams: (o?: CallOptions) => call<AdminTeams>("admin_teams", {}, o),
+  admin_decide_pod: (a: { p_pod: string; p_decision: "leader" | "no_leader" | "undecided"; p_person_id?: number | null }, o?: CallOptions) =>
+    write<DecidePodResult>("admin_decide_pod", a, o),
+  admin_set_team_source: (a: { p_source: TeamSource; p_expect_leads: number; p_batch?: number }, o?: CallOptions) =>
+    write<SetTeamSourceResult>("admin_set_team_source", a, o),
+  admin_apply_teams: (a: { p_batch?: number } = {}, o?: CallOptions) => write<TeamsApplied>("admin_apply_teams", a, o),
 } as const;
 
 /** Reference tables in schema app (select only). */

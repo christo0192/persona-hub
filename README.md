@@ -136,7 +136,7 @@ once if no browser is installed).
 One long-running Python process (`python -m hub_worker`) that keeps Postgres up to date and
 reads each sales call once with one model, through the model's command line (`codex exec`).
 It logs in as `hub_worker`, a plain login role that reaches the data only through the views in
-schema `worker` and may execute twenty-three narrow functions in that schema:
+schema `worker` and may execute twenty-five narrow functions in that schema:
 `worker.prune_retention(integer)` (the access-log days, 14 to 365, default 90),
 `worker.prune_seen(integer)` (the days final seen-transcript rows are kept, 30 to 500),
 `worker.prune_dials(integer)` (the dials' days, 30 to 730, default 183),
@@ -146,7 +146,10 @@ below: `worker.chat_claim`, `chat_set_question`, `chat_context`, `chat_group`, `
 `chat_finish`, `chat_reclaim`, `prune_chat`) and the eight of the chat's transcript store ("Call
 transcripts for the chat" below: `worker.chat_tx_plan`, `chat_tx_put`, `chat_tx_fill_done`,
 `chat_transcript`, `chat_tx_handoff_want`, `chat_tx_handoff_put`, `prune_chat_tx`,
-`chat_tx_stats`) (none of them executable by any web role). It also
+`chat_tx_stats`), and the two of teams from the pod mapping (`worker.lock_teams()`, the first
+statement of the facts run's write transaction, and `worker.apply_person_teams()`, every
+person's team for the current source; docs/api.md, "Teams and pods") (none of them executable by
+any web role). It also
 reads the database's size with the catalog function `pg_database_size` (no function of its own).
 
 What it does, as loops of one scheduler (design 7.12), from 08:00 to 22:00 IST:
@@ -265,6 +268,14 @@ private directory (shape: `worker/private.example/sources.json`; format describe
 `worker/src/hub_worker/sources/facts_config.py`). CRM activity sources are declared mappings
 in that file (table, key, lead key, time columns, kind), none by default, so adding one is
 configuration plus a test.
+
+Teams from the pod mapping (optional): `tables.pod_mapping` names the mapping table and the
+`pod_mapping` object its two columns (`pa_name`, `pod`), the label of the managers' pod
+(`managers_pod`, where leader suggestions are looked for) and the pods that have no leader
+(`no_leader_pods`). Without `tables.pod_mapping` nothing is read and teams stay on HR. With it,
+every facts run reads the mapping, places people by name and keeps the last good mapping when a
+read is empty, shrinks or fails; which source teams come from is an admin's switch in the app
+(Admin, Teams and pods; docs/runbooks/teams.md, and docs/runbooks/production-migration.md for the rollout).
 
 Every query is one read-only `SELECT` with its values as parameters, is dry-run first, carries
 `maximum_bytes_billed` (`HUB_BQ_FACTS_MAX_BYTES`, 5 GB by default) and is refused when it

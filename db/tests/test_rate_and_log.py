@@ -13,6 +13,8 @@ NEW_ADMIN = [
     "admin_list_playbook_snippets", "admin_save_playbook_snippet", "admin_set_playbook_snippet_state",
     "admin_access_log", "admin_list_users", "admin_list_people", "admin_list_work_days", "admin_ops_status",
     "admin_resume_queue",
+    # 20261215002200_pod_teams
+    "admin_teams", "admin_decide_pod", "admin_set_team_source", "admin_apply_teams",
 ]
 ACTION = {
     "list_leads": "list", "search_leads": "search", "home_counts": "home", "open_lead": "open",
@@ -150,6 +152,7 @@ def test_access_log_written_where_the_design_says(su, as_user, world, fn):
         su.execute("delete from private.owner_alias")
         su.execute("delete from private.work_calendar where day = '2026-12-25'")
         su.execute("insert into private.work_calendar (day, is_working_day) values ('2026-12-25', true)")
+        su.execute("delete from private.pod_leader")
     rows = log_rows(su, user.user_id)[before:]
     if fn in LOGGED:
         assert len(rows) == 1, rows

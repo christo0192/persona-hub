@@ -13,7 +13,8 @@ with invented names.
         "leads":  "project.dataset.view",      one row per funnel cycle
         "calls":  "project.dataset.view",      one row per dial
         "people": "project.dataset.table",     one row per employee (HR)
-        "lookup": "project.dataset.table"      optional: CRM record id per lead id
+        "lookup": "project.dataset.table",     optional: CRM record id per lead id
+        "pod_mapping": "project.dataset.table" optional: advisor name -> pod label (the teams)
       },
       "lookup_columns": {"lead_key": "...", "record_id": "...", "created_at": "..."},
       "values": {
@@ -21,6 +22,7 @@ with invented names.
         "people_active": ["..."]               lower-case HR employment statuses meaning active
       },
       "activity": [ ... ],                     CRM activity sources, none by default (below)
+      "pod_mapping": {...},                    optional, with tables.pod_mapping (below)
       "checks": { ... },                       names the data checks need (hub_worker.checks)
       "exports": {"tables": {...}}             optional: where the nightly export writes
                                                (hub_worker.app_export; without it the export is off)
@@ -41,6 +43,15 @@ An activity source is a small declared mapping, so adding one is configuration p
      "actor_email": "column or null", "actor_name": "column or null", "title": "column or null",
      "detail": {"json_key": "column"},         at most 10, values as text
      "where_equals": {"column": "value"}}      optional fixed filters, values passed as parameters
+
+The pod mapping (optional; without `tables.pod_mapping` nothing is read and teams stay as they
+are) names its two columns and, for the leader proposals, the private labels of the managers' pod
+and of the pods that have no leader:
+
+    "pod_mapping": {"pa_name": "column",      the advisor's name as written
+                    "pod": "column",          the pod label
+                    "managers_pod": "label",  optional, 1 to 100 characters, or null
+                    "no_leader_pods": [...]}  optional, at most 20 labels of 1 to 100 characters
 
 Every name is checked against a strict pattern before it is placed in SQL text, because BigQuery
 cannot take a table or column name as a parameter. Keys starting with "_" are ignored (notes).
@@ -208,6 +219,52 @@ class LookupColumns:
     created_at: str
 
 
+POD_LABEL_MAX = 100
+NO_LEADER_PODS_MAX = 20
+
+
+def _label(value: Any, what: str) -> str:
+    if not isinstance(value, str):
+        raise _err(f"{what} must be a text of 1 to {POD_LABEL_MAX} characters")
+    text = " ".join(value.split())
+    if not 0 < len(text) <= POD_LABEL_MAX:
+        raise _err(f"{what} must be a text of 1 to {POD_LABEL_MAX} characters")
+    return text
+
+
+@dataclass(frozen=True)
+class PodMappingColumns:
+    """The pod mapping's two columns and the two private label settings."""
+
+    pa_name: str
+    pod: str
+    managers_pod: str | None = None
+    no_leader_pods: tuple[str, ...] = ()
+
+    @classmethod
+    def parse(cls, data: Any) -> PodMappingColumns:
+        if not isinstance(data, dict):
+            raise _err("pod_mapping must be an object with pa_name and pod")
+        managers = data.get("managers_pod")
+        no_leader = data.get("no_leader_pods")
+        if no_leader is None:
+            labels: tuple[str, ...] = ()
+        elif not isinstance(no_leader, list) or len(no_leader) > NO_LEADER_PODS_MAX:
+            raise _err(f"pod_mapping.no_leader_pods must be a list of at most {NO_LEADER_PODS_MAX} labels")
+        else:
+            labels = tuple(_label(v, "pod_mapping.no_leader_pods entries") for v in no_leader)
+        pa_name = checked_column(data.get("pa_name"), "pod_mapping.pa_name")
+        pod = checked_column(data.get("pod"), "pod_mapping.pod")
+        if pa_name == pod:
+            raise _err("pod_mapping.pa_name and pod_mapping.pod must be two different columns")
+        return cls(
+            pa_name=pa_name,
+            pod=pod,
+            managers_pod=None if managers is None else _label(managers, "pod_mapping.managers_pod"),
+            no_leader_pods=labels,
+        )
+
+
 @dataclass(frozen=True)
 class FactsSourcesConfig:
     leads: str
@@ -220,6 +277,9 @@ class FactsSourcesConfig:
     people_active_values: tuple[str, ...] = ()
     activity: tuple[ActivityMapping, ...] = ()
     checks: dict[str, Any] = field(default_factory=dict)
+    # the pod mapping table and its columns (both or neither)
+    pod_mapping: str | None = None
+    pod_mapping_columns: PodMappingColumns | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FactsSourcesConfig:
@@ -256,6 +316,16 @@ class FactsSourcesConfig:
         checks = data.get("checks") or {}
         if not isinstance(checks, dict):
             raise _err("checks must be an object")
+        pod_table = tables.get("pod_mapping")
+        pod_cols = None
+        if pod_table is not None:
+            pod_table = _table(pod_table, "tables.pod_mapping")
+            if data.get("pod_mapping") is None:
+                raise _err("pod_mapping needs tables.pod_mapping and the pod_mapping object")
+            pod_cols = PodMappingColumns.parse(data.get("pod_mapping"))
+        elif data.get("pod_mapping") is not None:
+            # checked, so a typo shows at start, but unused: without the table nothing is read
+            PodMappingColumns.parse(data.get("pod_mapping"))
         return cls(
             leads=_table(tables.get("leads"), "tables.leads"),
             calls=_table(tables.get("calls"), "tables.calls"),
@@ -267,6 +337,8 @@ class FactsSourcesConfig:
             people_active_values=_values(values.get("people_active"), "values.people_active"),
             activity=mappings,
             checks=checks,
+            pod_mapping=pod_table,
+            pod_mapping_columns=pod_cols,
         )
 
     @classmethod
@@ -282,6 +354,7 @@ class FactsSourcesConfig:
             "lookup": self.lookup is not None,
             "activity_sources": len(self.activity),
             "activity_kinds": sorted({m.kind for m in self.activity}),
+            "pod_mapping": self.pod_mapping is not None,
         }
 
 

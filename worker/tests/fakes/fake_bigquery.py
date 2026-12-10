@@ -24,6 +24,7 @@ class Call:
     params: dict[str, Any]
     location: str
     maximum_bytes_billed: int | None = None
+    timeout_s: float | None = None  # the time the caller gave (None: none given)
 
 
 @dataclass
@@ -42,17 +43,20 @@ class FakeBigQuery:
     def _bytes(self, sql: str) -> int:
         return self.dry_bytes(sql) if callable(self.dry_bytes) else self.dry_bytes
 
-    def dry_run(self, sql: str, params: Sequence[Param], *, location: str) -> int:
-        self.calls.append(Call("dry", sql, self._params(params), location))
+    def dry_run(
+        self, sql: str, params: Sequence[Param], *, location: str, timeout_s: float | None = None
+    ) -> int:
+        self.calls.append(Call("dry", sql, self._params(params), location, timeout_s=timeout_s))
         if self.fail_dry is not None:
             raise self.fail_dry
         return self._bytes(sql)
 
     def run(
-        self, sql: str, params: Sequence[Param], *, location: str, maximum_bytes_billed: int
-    ) -> tuple[list[dict[str, Any]], int, int]:
+        self, sql: str, params: Sequence[Param], *, location: str, maximum_bytes_billed: int,
+        timeout_s: float | None = None,
+    ) -> tuple[list[dict[str, Any]], int, int]:  # fmt: skip
         p = self._params(params)
-        self.calls.append(Call("run", sql, p, location, maximum_bytes_billed))
+        self.calls.append(Call("run", sql, p, location, maximum_bytes_billed, timeout_s))
         if self.fail_run is not None:
             raise self.fail_run
         n = self._bytes(sql)

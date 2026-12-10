@@ -53,10 +53,11 @@ class World:
 
 
 class ApiError(Exception):
-    def __init__(self, sqlstate: str | None, message: str):
-        super().__init__(f"{sqlstate}: {message}")
+    def __init__(self, sqlstate: str | None, message: str, detail: str | None = None):
+        super().__init__(f"{sqlstate}: {message}" + (f" ({detail})" if detail else ""))
         self.sqlstate = sqlstate
         self.message = message
+        self.detail = detail
 
 
 class Api:
@@ -108,14 +109,14 @@ class Api:
             with self.session(rollback=rollback, setup=setup) as conn:
                 return conn.execute(query, values).fetchone()[0]
         except psycopg.Error as exc:
-            raise ApiError(exc.sqlstate, exc.diag.message_primary or str(exc)) from exc
+            raise ApiError(exc.sqlstate, exc.diag.message_primary or str(exc), exc.diag.message_detail) from exc
 
     def query(self, statement: str, params=None, rollback: bool = True):
         try:
             with self.session(rollback=rollback) as conn:
                 return conn.execute(statement, params or []).fetchall()
         except psycopg.Error as exc:
-            raise ApiError(exc.sqlstate, exc.diag.message_primary or str(exc)) from exc
+            raise ApiError(exc.sqlstate, exc.diag.message_primary or str(exc), exc.diag.message_detail) from exc
 
 
 def expect_error(message: str, fn, *args, **kwargs) -> ApiError:
