@@ -59,6 +59,51 @@ Use this if the migration applied but breaks the app.
    [database-restore.md](database-restore.md), "From your own dump".
 5. Revert the migration's commit on `main` so the next deploy does not apply it again.
 
+## Teams from the pod mapping (migration 20261215002200_pod_teams)
+
+Adds a second source of teams beside HR reporting lines: the pod mapping (advisor name to pod,
+read by every facts run), an admin-edited list of pod leaders, and the switch `team_source`
+(`hr` at deploy). Nobody's access changes until an admin flips the switch. Day-to-day use (deciding
+pods, flipping, rolling back, every message): [teams.md](teams.md). In this order:
+
+1. **Database** (this runbook). The migration fills every person's team with today's HR manager
+   and rewrites no lead row. The apply log shows `teams: 0 leads out of step in hr mode
+   (expected 0)`; any other number means some lead's manager is already stale against HR: do not
+   flip until the next facts run has brought it to 0 (Ops, "Teams" card). An older worker keeps
+   running unchanged: in HR mode nothing it writes is altered.
+2. **Web.** Admin gains "Teams and pods", Ops a "Teams" card. Until the worker reads the mapping
+   they say "The pod mapping has not been read yet"; decisions can already be recorded and change
+   nothing; the switch is blocked.
+3. **Worker**, with the `pod_mapping` block in the private `sources.json`. Each facts run reads the
+   mapping, places people and keeps the last good mapping if a read is empty, shrinks or fails.
+   Check after its first run: Admin, Teams and pods shows the mapping line with its counts, Ops
+   shows "out of step" absent (0).
+4. **An admin decides and flips** (Admin, Teams and pods):
+   - decide every pod in use: accept or correct each suggestion ("Decide"), choose "No leader"
+     for the managers' pod and the other leaderless pods; only an active manager in HR (or
+     leadership or admin) can lead a pod;
+   - read the preview ("If teams came from the pod mapping"): how many leads gain, lose or move
+     manager, and the per-manager table, with the business owner;
+   - press "Use the pod mapping for teams", type the number of leads that change manager, and
+     confirm. The leads move in batches of 5,000 with a progress line. Closing the tab is safe: the
+     page continues when it is opened again, and otherwise the next facts run brings the rest in
+     step (its count `leads_team_repaired`), so it can take until the next facts run.
+   - Pods on the leads list and the lead page follow at the next facts run.
+   Flip in a quiet hour after a facts run; the next morning, check that the nightly access check
+   passed (no `access_check_failed`) and Ops shows no "out of step".
+
+Rollback:
+- **Behaviour** (seconds, no deploy): Admin, Teams and pods, "Go back to HR reporting lines",
+  confirm. Managers return at once (in batches, as above); pods at the next facts run.
+- **Worker**: only with the switch on `hr`. An older worker then ignores the mapping; the stored
+  mapping and decisions stay.
+- **Web**: harmless at any time (the section disappears; the switch stays as it is).
+- **Database**: switch to `hr` first and let every lead come back in step (Admin, Teams and pods
+  shows no apply under way and no "Apply now"); then roll the worker back; then `action = down`.
+  The down file refuses while the switch is on `pod` ("switch teams back to HR first"), while any
+  lead does not carry its HR manager or an admin apply ran in the last 30 minutes ("finish the
+  teams apply first"), and drops the stored mapping and every pod decision.
+
 ## Chat transcripts (migration 20261214002100_chat_transcripts)
 
 The lead chat reads the lead's masked call transcripts: a store in the database, filled by the

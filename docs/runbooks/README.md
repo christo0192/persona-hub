@@ -12,6 +12,7 @@ or a commit: secrets go from a local file straight into the place that keeps the
 | [model-cli-login.md](model-cli-login.md) | The model CLI on the worker must be logged in, or logged in again |
 | [model-subscription-locked.md](model-subscription-locked.md) | Analysis stopped because the model subscription hit a limit or was locked |
 | [alerts.md](alerts.md) | An alert arrived, or you want to know which alerts exist; no alert or start came and the database may be down ("The monitor's schedule"); the database is getting close to the free plan's size limit ("Database size") |
+| [teams.md](teams.md) | Teams should come from the pod mapping, or back from it: set up the mapping, decide pod leaders, read the preview, flip, roll back, and what each Teams message means |
 | [rotate-secrets.md](rotate-secrets.md) | A secret is due for rotation (every 90 days) or may have leaked |
 | [database-restore.md](database-restore.md) | Data in the hosted database was lost or damaged |
 | [quality-gate.md](quality-gate.md) | Before launch: measure what the production reading changes (the quality gate), over several nights |

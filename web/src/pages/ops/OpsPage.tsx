@@ -3,7 +3,8 @@
  * health record, the analysis queue by state and priority, the last 7 days' throughput and
  * timing, failed jobs, transcript and call states, the database size against the hosted plan's
  * limit (the worker's last measurement), the model's weekly limit floor (the worker's newest
- * reading), and the latest sync runs. "Resume queue" (api.admin_resume_queue, design 7.9) asks
+ * reading), where teams come from with their warnings (api.admin_teams; changes are made in Admin,
+ * Teams and pods), and the latest sync runs. "Resume queue" (api.admin_resume_queue, design 7.9) asks
  * inside the page first; it clears the usage-limit pause only, never the weekly limit floor. The status re-reads every
  * 60 seconds while the tab is visible.
  */
@@ -11,7 +12,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import type { AppError } from "../../api/errors";
 import { api } from "../../api/functions";
-import type { Json, OpsStatus } from "../../api/types";
+import type { AdminTeams, Json, OpsStatus } from "../../api/types";
 import { Card } from "../../components/Card";
 import { DataTable, type Column } from "../../components/DataTable";
 import { PageHeader } from "../../components/PageHeader";
@@ -23,6 +24,7 @@ import { fmt, longDay, pct } from "../../lib/format";
 import type { Tone } from "../../lib/labels";
 import { ANALYSIS_STATE } from "../lead/logic";
 import { StatusArea, useConfirmedWrite, when } from "../admin/common";
+import { mappingLine, opsWarnings, sourceLine } from "../admin/teams";
 import { dbSize, dbSizeTone, dbSizeWord, mb } from "./dbSize";
 import { isWatermark, modelLimit, modelLimitLine, modelLimitStopped } from "./modelLimit";
 import "../admin/admin.css";
@@ -136,6 +138,7 @@ function OpsBody({ d, stale }: { d: OpsStatus; stale: AppError | null }) {
       <div className="stack">
         <ModelCard d={d} />
         <DatabaseCard d={d} />
+        <TeamsCard />
         <div className="ops-grid">
           <LanesCard d={d} />
           <QueueCard d={d} />
@@ -274,6 +277,44 @@ function DatabaseCard({ d }: { d: OpsStatus }) {
             </div>
           ) : null}
         </dl>
+      )}
+    </Card>
+  );
+}
+
+/** Where teams come from, and only the warnings above 0. Read-only: Admin, Teams and pods changes them. */
+function TeamsCard() {
+  const q = useQuery<AdminTeams, AppError>({
+    queryKey: ["admin_teams"],
+    queryFn: ({ signal }) => api.admin_teams({ signal }),
+    staleTime: 30_000,
+  });
+  const warnings = q.data ? opsWarnings(q.data) : [];
+  return (
+    <Card title="Teams" sub="Who manages which leads" testId="ops-teams">
+      {q.isPending ? (
+        <LoadingBlock rows={2} />
+      ) : q.isError ? (
+        <ErrorBlock error={q.error} onRetry={() => void q.refetch()} />
+      ) : (
+        <>
+          <p>{sourceLine(q.data)}</p>
+          <p className="sm muted mt4">{mappingLine(q.data, when)}</p>
+          {warnings.length ? (
+            <ul className="plist mt8" aria-label="Teams warnings" data-testid="ops-teams-warnings">
+              {warnings.map((w) => (
+                <li key={w.text}>
+                  <StatusDot label={w.text} tone={w.danger ? "bad" : "warn"} />
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          <p className="mt8">
+            <Link className="lk" to="/admin?tab=teams">
+              Open Teams and pods
+            </Link>
+          </p>
+        </>
       )}
     </Card>
   );

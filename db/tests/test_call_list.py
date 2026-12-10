@@ -499,6 +499,57 @@ def test_the_team_table(conn, cl, as_user):
     assert [r["person_id"] for r in api(conn, cl, "pa_c1").call("call_list_team")["rows"]] == [ids["pa_c1"]]
 
 
+def team_mode(cl, world, source: str) -> list[tuple[str, list]]:
+    """Setup statements (rolled back with the call) for a team switch value. In pod mode advisor C1
+    is in a pod led by manager A and advisor C2 in a pod led by manager C, and every lead is moved
+    to its owner's team manager, as api.admin_apply_teams does."""
+    if source == "hr":
+        return [("update private.app_flag set value = '\"hr\"' where name = 'team_source'", [])]
+    ids = cl["ids"]
+    return [
+        ("update private.app_flag set value = '\"pod\"' where name = 'team_source'", []),
+        ("update private.person set mapped_pod = 'Pod Gamma', map_state = 'pa_name' where person_id = %s",
+         [ids["pa_c1"]]),
+        ("update private.person set mapped_pod = 'Pod Delta', map_state = 'pa_name' where person_id = %s",
+         [ids["pa_c2"]]),
+        ("insert into private.pod_leader (pod_key, pod, decision, leader_person_id, decided_by) values "
+         "('pod gamma', 'Pod Gamma', 'leader', %s, 'test'), ('pod delta', 'Pod Delta', 'leader', %s, 'test')",
+         [world.person_ids["mgr_a"], ids["mgr_c"]]),
+        ("select private.apply_teams(null, 'test')", []),
+    ]
+
+
+@pytest.mark.parametrize("source", ["hr", "pod"])
+def test_my_people_follow_the_team_switch(conn, cl, as_user, world, source):
+    """A manager's people are the owners of the leads in their scope, the rule the filter options and
+    the home breakdown use: in HR mode the HR reports, in pod mode the people of the pods they lead."""
+    ids = cl["ids"]
+    setup = team_mode(cl, world, source)
+    mgr_c, mgr_a = api(conn, cl, "mgr_c"), as_user("mgr_a")
+
+    def people(who):
+        return [r["person_id"] for r in who.call("call_list_team", rollback=True, setup=setup)["rows"]]
+
+    def options(who):
+        return {p["person_id"] for p in who.call("lead_filter_options", rollback=True, setup=setup)["pas"]}
+
+    if source == "hr":
+        assert people(mgr_c) == [ids["pa_c1"], ids["pa_c2"]]
+        assert ids["pa_c1"] not in people(mgr_a)
+        expect_error("not_found", mgr_a.call, "call_list", rollback=True, setup=setup, p_pa=ids["pa_c1"])
+    else:
+        assert people(mgr_c) == [ids["pa_c2"]]
+        assert ids["pa_c1"] in people(mgr_a) and ids["pa_c2"] not in people(mgr_a)
+        expect_error("not_found", mgr_c.call, "call_list", rollback=True, setup=setup, p_pa=ids["pa_c1"])
+        moved = mgr_a.call("call_list", rollback=True, setup=setup, p_pa=ids["pa_c1"], p_all=True)
+        assert order(moved) == ORDER
+    # the same people as the Leads page's advisor filter, in both modes
+    assert set(people(mgr_c)) == options(mgr_c)
+    assert set(people(mgr_a)) == options(mgr_a)
+    # an advisor's own list does not depend on the switch
+    assert order(api(conn, cl, "pa_c1").call("call_list", rollback=True, setup=setup, p_all=True)) == ORDER
+
+
 def test_the_team_table_needs_a_pod_for_leadership_only(conn, cl, as_user):
     leader = as_user("leader")
     err = expect_error("invalid_argument", leader.call, "call_list_team")

@@ -78,3 +78,16 @@ describe("format", () => {
     expect(timeIst("2026-12-02T08:30:00Z")).toBe("14:00");
   });
 });
+
+describe("profileLines when teams come from the pod mapping", () => {
+  const mgr = { ...me, role: "manager" as const, reports: 12, manager: null, scope: "team" as const, team_source: "pod" as const };
+  it("names the pods a manager leads", () => {
+    expect(profileLines({ ...mgr, leads_pods: ["Pod Alpha"] }).where).toBe("Manager, leads Pod Alpha, 12 PAs");
+    expect(profileLines({ ...mgr, leads_pods: ["Pod Alpha", "Pod Beta"] }).where).toBe("Manager, leads Pod Alpha and Pod Beta, 12 PAs");
+    expect(profileLines({ ...mgr, reports: 0, leads_pods: [] }).where).toBe("Manager, leads no pod");
+  });
+  it("PA and HR mode unchanged", () => {
+    expect(profileLines({ ...me, team_source: "pod", leads_pods: [] }).where).toBe("PA, Pod North, reports to Manager One");
+    expect(profileLines({ ...mgr, team_source: "hr", leads_pods: [] }).where).toBe("Manager, Pod North, 12 PAs");
+  });
+});

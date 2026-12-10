@@ -93,6 +93,11 @@ def test_worker_cannot_reach_private_app_or_api_directly(wconn, statement):
         # identity columns and keys stay as they are
         "update worker.person set email = 'x@example.test'",
         "update worker.analysis_job set call_id = 'x'",
+        # teams: only SQL gives a person their team; the pod leaders are not the worker's
+        "update worker.person set team_manager_id = null",
+        "update worker.person set team_pod = 'Pod A'",
+        "update worker.person set team_from = 'hr'",
+        "update worker.pod_member set pa_key = 'x'",
     ],
 )
 def test_worker_writes_only_what_it_is_granted(wconn, statement):
@@ -195,6 +200,23 @@ def test_prune_removes_only_expired_rows(wconn, su):
     su.execute("delete from private.access_log")
 
 
+def test_the_call_list_prune_keeps_seven_days(wconn, su):
+    from hub_worker.service import Service
+
+    su.execute("insert into private.lead (lead_id, status_bucket, stage) values ('LCL', 'fu', 'followup')")
+    user = "00000000-0000-0000-0000-00000000000b"
+    for days in (8, 7, 0):
+        su.execute(
+            "insert into private.call_list_done (user_id, lead_id, day)"
+            " values (%s, 'LCL', private.today_ist() - %s)",
+            [user, days],
+        )
+    assert Service.prune_call_list(None, wconn) == {"call_list_done": 1}  # type: ignore[arg-type]
+    kept = su.execute("select private.today_ist() - day from private.call_list_done order by day").fetchall()
+    assert [k[0] for k in kept] == [7, 0]
+    su.execute("delete from private.lead where lead_id = 'LCL'")
+
+
 def test_the_worker_can_call_only_its_own_narrow_functions(su):
     rows = su.execute(
         """select n.nspname, p.proname
@@ -205,6 +227,7 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
     ).fetchall()
     assert rows == [
         ("worker", "access_check"),
+        ("worker", "apply_person_teams"),
         ("worker", "chat_claim"),
         ("worker", "chat_context"),
         ("worker", "chat_finish"),
@@ -222,6 +245,8 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
         ("worker", "export_access_log"),
         ("worker", "export_rows"),
         ("worker", "lead_open_burst"),
+        ("worker", "lock_teams"),
+        ("worker", "prune_call_list"),
         ("worker", "prune_chat"),
         ("worker", "prune_chat_tx"),
         ("worker", "prune_dials"),
@@ -257,3 +282,30 @@ def test_transient_classification():
     assert not is_transient(errors.UniqueViolation())
     assert not is_transient(errors.InsufficientPrivilege())
     assert not is_transient(ValueError("x"))
+
+
+def test_the_pod_mapping_is_writable_and_the_leaders_out_of_reach(wconn, su):
+    """worker.pod_member (select, insert, update except the key, delete), the person's
+    mapped_pod and map_state; no view on the pod leaders or the team switch."""
+    su.execute(
+        "insert into private.person (email, name, is_active)"
+        " values ('advisor.p@example.test', 'Advisor P', true)"
+    )
+    with transaction(wconn):
+        pid = wconn.execute("select person_id from worker.person").fetchone()[0]
+        wconn.execute(
+            "insert into worker.pod_member (pa_key, pa_name, pod, pod_state, match_state, person_id)"
+            " values ('advisor p', 'Advisor P', 'Pod A', 'ok', 'pa_name', %s)",
+            [pid],
+        )
+        wconn.execute("update worker.pod_member set pod = 'Pod B' where pa_key = 'advisor p'")
+        wconn.execute("update worker.person set mapped_pod = 'Pod B', map_state = 'pa_name'")
+        wconn.execute("delete from worker.pod_member")
+        names = {r[0] for r in wconn.execute("select name from worker.app_flag").fetchall()}
+    assert "team_source" not in names
+    assert not su.execute(
+        "select exists (select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace"
+        " where n.nspname = 'worker' and c.relname like 'pod_leader%')"
+    ).fetchone()[0]
+    with pytest.raises(errors.InsufficientPrivilege), transaction(wconn):
+        wconn.execute("select private.apply_person_teams()")

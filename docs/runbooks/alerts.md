@@ -161,7 +161,7 @@ the conditions (counts and times only) and its `/healthz` answers:
 | `monitor_stale`: the worker could not read its status for N minutes | The minute's reading failed (usually the database). | `fly logs`; Supabase status. |
 | `quote_pass_low`: today's share of quotes that passed the verbatim check is under the alert threshold (N%) | Today's (IST) share of quotes that passed the verbatim check is under `HUB_HEALTH_QUOTE_PASS_MIN` (97%, design 7.8), with at least `HUB_HEALTH_QUOTE_MIN_CALLS` (20) calls read today. The body carries `quote_pass_rate` and `quote_calls`. Failing quotes are never shown; the risk is a model or prompt change that makes the reads worse. | Ops page, "daily": the quote pass rate by day. If it fell on one day after a CLI or prompt change, pause the queue and compare a few calls' cards with their transcripts; if it stays low, raise it with the owner before changing the threshold. |
 | `lead_open_burst`: N user(s) opened more leads in the last hour than the alert limit (highest M) | Some user opened more than `HUB_HEALTH_LEAD_OPENS_MAX` (200, design 10.1) leads in the last hour. The body carries `lead_open_users_over` and `lead_open_max`, never who. The hard limit of 300 opens an hour still applies. | Admin page, Access log, action `open_lead`, today: find the user and ask. If it looks like scraping, press "Disable" on the Admin page (effective on their next click). |
-| `access_check_failed`: the nightly access check found N user(s) whose lead access differs from the rules (or: could not run) | The last nightly access check (design 10.2) found a user whose lead count by the access rules differs from what the API gives (`failed`), or could not run (`error`). The body carries `access_check_differences`. It stays until a later night's check passes. | Ops page, "Recent sync runs": the housekeeping run's `access_check` counts. The `sync_state` row `housekeeping` / `access_check` lists each difference as an opaque `user_key` (the first 16 hex characters of the SHA-256 of the user id) with the two counts; with database access, `select user_id, email from private.app_user where left(encode(sha256(convert_to(user_id::text, 'UTF8')), 'hex'), 16) = '<key>'`. A difference usually means a lead row's manager is stale against HR (the next facts sync fixes it) or a changed rule; treat a user who sees more than the rules give as an access incident. |
+| `access_check_failed`: the nightly access check found N user(s) whose lead access differs from the rules (or: could not run) | The last nightly access check (design 10.2) found a user whose lead count by the access rules differs from what the API gives (`failed`), or could not run (`error`). The body carries `access_check_differences`. It stays until a later night's check passes. | Ops page, "Recent sync runs": the housekeeping run's `access_check` counts. The `sync_state` row `housekeeping` / `access_check` lists each difference as an opaque `user_key` (the first 16 hex characters of the SHA-256 of the user id) with the two counts; with database access, `select user_id, email from private.app_user where left(encode(sha256(convert_to(user_id::text, 'UTF8')), 'hex'), 16) = '<key>'`. A difference usually means a lead row's manager is stale against HR (the next facts sync fixes it) or a changed rule; treat a user who sees more than the rules give as an access incident. When teams come from the pod mapping (Admin, Teams and pods), the check writes the pod rule out again: a user's expected leads are their own plus those of the members of every pod they are the confirmed leader of. Differences on the night after a flip usually mean the apply was not finished: Admin, Teams and pods continues it, or the next facts run brings those leads in step (it can take until that run). |
 | `quality_persona_low`: the weekly quality audit's high-effort re-reads matched the stored persona less often than the alert limit | Only with the weekly quality audit switched on (`HUB_QUALITY_AUDIT`). Over the last 4 weeks of re-read calls (at least `HUB_QUALITY_AUDIT_MIN_CALLS`, 20), the persona after a high-effort re-read matched the stored persona less often than `HUB_QUALITY_AUDIT_PERSONA_MIN` (85%, design 7.8). Nothing in the app changes: the audit never touches a lead. | `sync_state` row `housekeeping` / `quality_audit`: the rolling measures and counts. Rows of `private.quality_audit` with `persona_agrees = false` name the calls and both codes. Look for a CLI, model or prompt change in the weeks before; raise it with the owner before changing anything. |
 | `quality_objection_recall_low`: the weekly quality audit's high-effort re-reads found fewer of the stored objections than the alert limit | As above, for objections: of the objection categories stored on the re-read calls, fewer than `HUB_QUALITY_AUDIT_RECALL_MIN` (80%) were found again at high effort. | Same row and table (`objections_stored`, `objections_matched`). The objections list in the app is never presented as complete; raise it with the owner. |
 
@@ -346,6 +346,30 @@ step 3.
 **Already read-only?** Writes fail, so the app cannot even log a read. The hosted platform's
 documentation describes how to lift read-only for one session so that data can be deleted;
 follow it, do step 1 or 3 and the `vacuum full` in that session, then check the size again.
+
+### Teams (Ops page, "Teams" card)
+
+Not sent anywhere: the Ops page shows these from `api.admin_teams`, only when above 0. Fix them in
+Admin, Teams and pods.
+
+| Line | Meaning | What to do |
+|---|---|---|
+| "N pods in use have no leader decided: their leads are seen only by their owners, leadership and admin." (HR mode: "N pods in use are not decided yet.") | A pod in use has no decision, often a pod label renamed in the mapping (its members moved to a new pod). | Decide the pod. In HR mode it blocks the switch, nothing else. |
+| "N pod leaders are no longer active in HR." | The leader left; nobody manages the pod (fail closed). | Decide a new leader, or "No leader". |
+| "N pod leaders are not a manager in HR." | The leader's HR level or role changed. They still lead the pod. | Confirm with the business owner; decide again if needed. |
+| "N active people are not placed by the mapping (their HR pod is used)." | No row in the mapping, an empty pod, two pods, or a name shared with someone else. | Admin, Teams and pods lists them; fix the mapping sheet, or match a name to a person. |
+| "N names in the mapping match two people." | A name in the mapping is shared; nobody is placed by it. | Match the name to the right person (Admin, Teams and pods, "Match"). |
+| "Teams are being applied: N leads left." | An admin apply moved a batch in the last 30 minutes and has leads left. | Keep Admin, Teams and pods open to let it finish, or wait for the next facts run (it can take until then). |
+| "N leads are out of step with their team. This should be 0: report it." (red) | Some lead's manager differs from its team with no apply under way (or one stopped more than 30 minutes ago). | If an apply was stopped, Admin, Teams and pods, **Apply now** (it says how many leads change); otherwise report it. The next facts run also brings the leads it reads in step. If it persists, roll the behaviour back to HR. |
+
+A team change refused with "A data refresh is writing now" means a facts run holds the teams lock:
+it does for its whole write transaction (people, mapping and leads), usually a few minutes, not
+while it reads the sources. "Another admin is changing teams right now" means another admin (or
+another tab) is. The full list is in [teams.md](teams.md).
+
+The mapping line says when the last read looked wrong (empty, shrank, too many pods) or could not be
+read: the last good mapping is still used and nobody's access moves. Check the private
+`sources.json` block and the mapping sheet; the worker's own log has the counts.
 
 ## From the worker itself
 

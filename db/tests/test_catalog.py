@@ -25,6 +25,8 @@ EXPECTED_API = {
     "chat_open", "chat_ask", "chat_poll", "chat_clear",
     # 20261216002300_call_list
     "call_list", "call_list_team", "lead_brief", "call_list_mark",
+    # 20261215002200_pod_teams
+    "admin_teams", "admin_decide_pod", "admin_set_team_source", "admin_apply_teams",
 }
 
 API_ROLES = ("anon", "authenticated", "service_role")
@@ -211,6 +213,9 @@ WORKER_FUNCTIONS = {
     "worker.chat_tx_stats()": 0,
     # 20261216002300: the nightly retention of the call list's "Called" ticks
     "worker.prune_call_list()": 0,
+    # 20261215002200: the teams lock (the facts run's first statement) and the people's teams
+    "worker.lock_teams()": 0,
+    "worker.apply_person_teams()": 0,
 }
 
 

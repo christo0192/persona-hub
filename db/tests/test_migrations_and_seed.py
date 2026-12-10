@@ -181,6 +181,19 @@ def test_seed_fills_a_fresh_database(server):
             assert conn.execute("select value -> 'use' from private.app_flag where name = 'chat_transcripts'"
                                 ).fetchone()[0] is False
 
+            # 20261215002200: an invented pod mapping and decisions; teams still from HR, nothing out of step
+            assert counts["pod_members"] > 0 and counts["pod_decisions"] == 7
+            assert conn.execute("select count(*) from private.pod_leader").fetchone()[0] == 7
+            assert conn.execute("select private.team_source()").fetchone()[0] == "hr"
+            teams = Api(conn, admin).call("admin_teams")
+            assert teams["mapping"]["status"] == "ok" and teams["warnings"]["out_of_step"] == 0
+            assert teams["warnings"]["pods_undecided"] >= 2 and teams["warnings"]["people_unplaced"] >= 3
+            assert any(p["proposal"]["note"] == "name_in_managers_pod" for p in teams["pods"])
+            assert teams["unmatched_spellings"] == [
+                {"pa_name": "Synthetic Advisor 999", "pod": "Manager 03", "match_state": "none"}]
+            placed = conn.execute("select map_state, count(*) from private.person where email like 'synthetic.%' "
+                                  "group by 1").fetchall()
+            assert {s for s, _n in placed} >= {"pa_name", "alias", "no_row", "empty_pod"}
             # 20261216002300: call signals copied by the trigger, the first advisors' open leads shaped into
             # each group of today's list, a tick by the advisor's dev-stack account counted as called today
             assert counts["call_signals"] > 0 and counts["call_list_leads"] > 0
@@ -214,5 +227,104 @@ def test_seed_refuses_a_database_with_real_looking_leads(server):
             assert "refusing to seed" in str(exc)
         else:
             raise AssertionError("seed ran on a database with non-synthetic leads")
+    finally:
+        pgtest.drop_database(server, name)
+
+
+POD_TEAMS = "20261215002200_pod_teams.sql"
+RESTORED = {"api": ("me", "lead_filter_options", "home_breakdown", "admin_list_people"), "worker": ("access_check",)}
+
+
+def restored_functions(url: str) -> dict:
+    with psycopg.connect(url) as conn:
+        return {f"{s}.{n}": conn.execute(
+            """select p.prosrc, p.proacl::text, p.prosecdef, p.proconfig from pg_proc p
+               join pg_namespace ns on ns.oid = p.pronamespace where ns.nspname = %s and p.proname = %s""",
+            [s, n]).fetchall() for s, names in RESTORED.items() for n in names}
+
+
+def worker_person_grants(url: str) -> list:
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            """select column_name, privilege_type from information_schema.column_privileges
+               where table_schema = 'worker' and table_name = 'person' and grantee = 'hub_worker'
+               order by 1, 2""").fetchall()
+
+
+def test_pod_teams_down_refuses_in_pod_mode_and_restores_the_earlier_texts(server):
+    name = f"hub_test_{os.getpid()}_poddown"
+    url = pgtest.create_database(server, name)
+    try:
+        pgtest.bootstrap(url)
+        files = pgtest.migration_files()
+        down = [p for p in pgtest.down_files() if p.name == POD_TEAMS]
+        pgtest.apply_files(url, [p for p in files if p.name < POD_TEAMS])
+        before, grants = restored_functions(url), worker_person_grants(url)
+        pgtest.apply_files(url, [p for p in files if p.name == POD_TEAMS])
+        assert restored_functions(url) != before
+        assert ("map_state", "UPDATE") in worker_person_grants(url)
+        with psycopg.connect(url, autocommit=True) as conn:
+            conn.execute("""update private.app_flag set value = '"pod"' where name = 'team_source'""")
+        try:
+            pgtest.apply_files(url, down)
+        except RuntimeError as exc:  # pgtest wraps the database error
+            assert "switch teams back to HR first" in str(exc)
+        else:
+            raise AssertionError("the down file ran while teams come from the pod mapping")
+        with psycopg.connect(url, autocommit=True) as conn:
+            conn.execute("""update private.app_flag set value = '"hr"' where name = 'team_source'""")
+        pgtest.apply_files(url, down)
+        assert restored_functions(url) == before
+        assert worker_person_grants(url) == grants
+        pgtest.apply_files(url, [p for p in files if p.name == POD_TEAMS])
+    finally:
+        pgtest.drop_database(server, name)
+
+
+def test_pod_teams_down_refuses_while_an_apply_back_to_hr_is_unfinished(server):
+    """Flip to pods, flip back to HR moving one batch only: the down file refuses (leads still carry
+    pod leaders); once the apply is finished it succeeds and every lead carries its HR manager."""
+    name = f"hub_test_{os.getpid()}_podback"
+    url = pgtest.fresh_hub_database(name, server)
+    down = [p for p in pgtest.down_files() if p.name == POD_TEAMS]
+    try:
+        seed.main(["--database-url", url, "--leads", "1500", "--set-domain"])
+        with psycopg.connect(url, autocommit=True) as conn:
+            conn.execute("update private.rate_limit set per_hour = 1000000")
+            admin = User("admin", "synthetic.admin001@example.test", uid("podback-admin"), "admin")
+            conn.execute("insert into private.app_user (user_id, email) values (%s, %s)", [admin.user_id, admin.email])
+            api = Api(conn, admin)
+            for pod in api.call("admin_teams")["pods"]:
+                if pod["decision"] == "undecided":
+                    api.call("admin_decide_pod", p_pod=pod["pod"], p_decision="no_leader")
+
+            def flip(to: str, batch: int, finish: bool) -> int:
+                n = api.call("admin_teams")["preview"]["leads_changing"]
+                out = api.call("admin_set_team_source", p_source=to, p_expect_leads=n, p_batch=batch)
+                while finish and out["remaining"]:
+                    out = api.call("admin_apply_teams", p_batch=batch)
+                return n
+
+            flip("pod", 20000, True)
+            back = flip("hr", 500, False)
+            assert back > 500
+            try:
+                pgtest.apply_files(url, down)
+            except RuntimeError as exc:
+                assert "finish the teams apply first" in str(exc)
+            else:
+                raise AssertionError("the down file ran with leads still carrying pod leaders")
+            out = {"remaining": 1}
+            while out["remaining"]:
+                out = api.call("admin_apply_teams", p_batch=500)
+            assert conn.execute("select count(*) from private.app_flag where name = 'team_apply'").fetchone()[0] == 0
+        pgtest.apply_files(url, down)
+        with psycopg.connect(url) as conn:
+            wrong = conn.execute(
+                """select count(*) from private.lead l
+                   left join private.person o on o.person_id = l.owner_person_id
+                   left join private.person m on m.email = o.manager_email and m.person_id <> o.person_id
+                   where l.removed_at is null and l.manager_person_id is distinct from m.person_id""").fetchone()[0]
+            assert wrong == 0
     finally:
         pgtest.drop_database(server, name)

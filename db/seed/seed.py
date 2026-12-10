@@ -32,6 +32,14 @@ leads of the first two advisors are shaped so each group of today's list has a f
 due, a callback date, a CRM follow-up date, buying signals, new leads, leads going cold (one dialled
 today without connecting), and one lead ticked "Called" today by that advisor's dev-stack account.
 A generator of its own once more.
+
+Pod teams (when the database has them): an invented pod mapping (pods named after the first six
+managers, "Manager 01" to "Manager 06", plus the special pods "Leads", "Others" and "Left"), each
+person's place in it (by PA name, one by a manual alias, some not placed), one name that matches
+nobody, the mapping's health row (sync_state facts / pod_mapping), and leaders decided for four
+pods and the three special pods, two left undecided. Teams still come from HR (the flag is set
+back to "hr"); every person's stored team is filled for it. No random numbers, so nothing else
+changes.
 """
 
 from __future__ import annotations
@@ -160,6 +168,17 @@ def guard(conn: psycopg.Connection) -> None:
 
 
 def clear(conn: psycopg.Connection, domain: str) -> None:
+    if conn.execute("select to_regclass('private.pod_leader') is not null").fetchone()[0]:
+        # pod decisions and the mapping name synthetic people; teams go back to HR reporting lines
+        synthetic = "select person_id from private.person where email like %s"
+        conn.execute(f"delete from private.pod_leader where leader_person_id in ({synthetic}) or decided_by like %s",
+                     ["synthetic.%@" + domain, "synthetic.%@" + domain])
+        conn.execute(f"delete from private.pod_member where person_id in ({synthetic}) or pa_key like 'synth%%'",
+                     ["synthetic.%@" + domain])
+        conn.execute(f"update private.person set team_manager_id = null where team_manager_id in ({synthetic})",
+                     ["synthetic.%@" + domain])
+        conn.execute("""update private.app_flag set value = '"hr"', updated_at = now() where name = 'team_source'""")
+        conn.execute("delete from private.app_flag where name = 'team_apply'")
     conn.execute("delete from private.lead where lead_id like %s", [PREFIX + "%"])
     conn.execute("delete from private.india_lead_id where lead_id like %s", [PREFIX + "%"])
     conn.execute("delete from private.leadership_allowlist where email like %s", ["synthetic.%@" + domain])
@@ -427,6 +446,7 @@ def seed(conn: psycopg.Connection, n_leads: int, rnd: random.Random, domain: str
         )
     reference = seed_reference(conn, rnd, today, leads, personas, exchanges, calls)
     reference.update(seed_chat(conn, n_leads, today, leads, insights, calls, ids, domain))
+    reference.update(seed_pods(conn, people, ids, domain))
     reference.update(seed_call_list(conn, n_leads, today, ids, domain))
     return {"people": len(people), "leads": len(leads), "calls": len(calls), "dials": sum(len(d[3]) for d in dials),
             "items": len(items),
@@ -665,6 +685,75 @@ def seed_call_list(conn, n_leads, today, ids, domain) -> dict[str, int]:
     signals = conn.execute(
         "select count(*) from private.lead_signal where callback_on is not null or discount_ask").fetchone()[0]
     return {"call_list_leads": shaped, "call_list_ticks": ticks, "call_signals": signals}
+
+
+POD_LABELS = [f"Manager {m:02d}" for m in range(1, 7)]
+MANAGERS_POD, OTHERS_POD, LEFT_POD = "Leads", "Others", "Left"
+
+
+def seed_pods(conn, people, ids, domain) -> dict[str, int]:
+    """Invented pod mapping, places and leader decisions; teams stay on HR."""
+    if not conn.execute("select to_regclass('private.pod_leader') is not null").fetchone()[0]:
+        return {"pod_members": 0, "pod_decisions": 0}
+    members: list[tuple[str, str, str | None, str | None]] = []  # spelling, pod, person email, how placed
+    for person in people:
+        name, email = person["name"], person["email"]
+        if person["level"] == "L4":
+            members.append((name, MANAGERS_POD, email, "pa_name"))
+            continue
+        p = int(email.split("advisor")[1].split("@")[0])
+        if p <= 50:
+            members.append((name, POD_LABELS[(p - 1) % 6], email, "pa_name"))
+        elif p == 54:
+            members.append((name, None, email, "empty_pod"))  # a row with no pod: the HR pod is used
+        elif p in (55, 56):
+            members.append((name, OTHERS_POD, email, "pa_name"))
+        elif p == 57:
+            members.append((f"Synth Advisor {p:03d}", POD_LABELS[3], email, "alias"))  # another spelling
+        elif p == 58:
+            members.append((name, LEFT_POD, email, "pa_name"))
+        elif p in (59, 60):
+            members.append((name, POD_LABELS[1], email, "pa_name"))
+        # 51 to 53: no row in the mapping (the HR pod is used)
+    members.append(("Synthetic Advisor 999", POD_LABELS[2], None, None))  # matches nobody
+    alias = next(m for m in members if m[3] == "alias")
+    conn.execute("insert into private.owner_alias (alias, person_id, source) values (%s, %s, 'manual')",
+                 [alias[0], ids[alias[2]]])
+    for spelling, pod, email, how in members:
+        placed = how in ("pa_name", "alias")
+        conn.execute(
+            """insert into private.pod_member (pa_key, pa_name, pod, pod_state, match_state, person_id)
+               values (%s, %s, %s, %s, %s, %s)""",
+            [" ".join(spelling.split()).lower(), spelling, pod, "ok" if pod else "empty",
+             how if placed else "none" if email is None else "pa_name", ids.get(email) if email else None],
+        )
+        if email:
+            conn.execute("update private.person set mapped_pod = %s, map_state = %s where email = %s",
+                         [pod if placed else None, how, email])
+    conn.execute("update private.person set map_state = 'no_row' where email like %s and map_state = 'not_loaded'",
+                 ["synthetic.%@" + domain])
+    with_pod = sum(1 for m in members if m[1])
+    labels = sorted({m[1] for m in members if m[1]})
+    now = datetime.now(IST).isoformat()
+    conn.execute(
+        """insert into private.sync_state (lane, source, detail) values ('facts', 'pod_mapping', %s)
+           on conflict (lane, source) do update set detail = excluded.detail, updated_at = now()""",
+        [Jsonb({"status": "ok", "reason": None, "read_at": now, "last_good_at": now, "spellings": len(members),
+                "with_pod": with_pod, "empty": len(members) - with_pod, "conflicts": 0, "labels": len(labels),
+                "good_with_pod": with_pod, "team_source": "hr", "managers_pod": MANAGERS_POD,
+                "no_leader_pods": [MANAGERS_POD, OTHERS_POD, LEFT_POD], "synthetic": "true"})],
+    )
+    by = f"synthetic.admin001@{domain}"
+    decisions = [(POD_LABELS[m - 1], "leader", ids[f"synthetic.manager{m:03d}@{domain}"]) for m in range(1, 5)]
+    decisions += [(label, "no_leader", None) for label in (MANAGERS_POD, OTHERS_POD, LEFT_POD)]
+    for label, decision, leader in decisions:
+        conn.execute(
+            """insert into private.pod_leader (pod_key, pod, decision, leader_person_id, decided_by)
+               values (%s, %s, %s, %s, %s)""",
+            [label.lower(), label, decision, leader, by],
+        )
+    conn.execute("select private.apply_person_teams()")
+    return {"pod_members": len(members), "pod_decisions": len(decisions)}
 
 
 def wilson(enrolled: int, n: int, z: float = 1.96) -> tuple[float, float]:

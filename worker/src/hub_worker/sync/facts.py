@@ -38,6 +38,15 @@ Rules applied here (design 4.1, 4.5):
 - leads under erasure suppression are never loaded;
 - people absent from HR, or marked inactive there, are set inactive (leavers);
 - a change of lead status or owner on a lead that already exists writes an `activity_event`;
+- the pod mapping (optional, `sync.pods`): read after HR, outside any transaction; a failed,
+  empty, shrunken or odd read keeps the last good mapping (`worker.pod_member`) and the run goes
+  on. In the write transaction the teams lock is taken first, the mapping and the people's places
+  are stored under a savepoint (a failure there is counted, never fatal), and
+  `worker.apply_person_teams()` gives every person their team for the current switch; a lead's
+  manager is its owner's team manager and its pod the owner's team pod when there is one (HR
+  mode: today's HR manager and the CRM pod). Without the key nothing is read or stored;
+- the run beats its loop's heartbeat between stages and, from a helper thread, while a stage
+  waits on BigQuery or the database (`sync.beat`);
 - with HUB_FACTS_DIALS=on the source hands over every dial with `kept` set: the kept rows are the
   calls above, unchanged (and the calls watermark is theirs); the others are the lead's dials
   without a call row, written right after the calls into `lead_dial` by replacing, per lead, the
@@ -52,12 +61,13 @@ import hashlib
 import json
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from typing import Any
 
 import psycopg
+from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
 from hub_worker import db_size
@@ -71,11 +81,16 @@ from hub_worker.sources.facts import (
     FactsSource,
     LeadRow,
     PersonRow,
+    PodMappingUnavailable,
+    PodMapRow,
     call_rank,
     dials_on,
+    read_pod_mapping,
 )
 from hub_worker.status_map import StatusMap, StatusMapper
 from hub_worker.sync import dials as dialmod
+from hub_worker.sync import pods as podmod
+from hub_worker.sync.beat import Beater, as_beater
 from hub_worker.sync.settings import FactsSettings
 
 log = get_logger(__name__)
@@ -88,6 +103,8 @@ _SF_ID_RE = re.compile(r"[A-Za-z0-9]{15,18}")
 _EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+")
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _ACTIVITY_SOURCES = ("salesforce", "transcript")
+_REASON_RE = re.compile(r"[^A-Za-z0-9_.]")
+POD_STATE = "pod_mapping"  # sync_state facts / pod_mapping: the mapping's health
 
 
 class SourceShrank(RuntimeError):
@@ -105,6 +122,8 @@ class FactsReport:
     bq: dict[str, Any] | None = None
     # the database-size measurement at the end of the run (hub_worker.db_size); None when off
     db_size: dict[str, Any] | None = None
+    # the pod mapping's and the teams' text fields for sync_run.rows (codes only, never a name)
+    pods: dict[str, Any] = field(default_factory=dict)
 
     @property
     def rows_written(self) -> int:
@@ -318,7 +337,7 @@ on conflict (alias) do update
 
 _LEADS_EXISTING = """
 select lead_id, row_hash, lead_status, owner_name_raw, owner_person_id, manager_person_id,
-       missing_since, missing_runs, removed_at
+       missing_since, missing_runs, removed_at, pod
   from worker.lead
 """
 
@@ -347,12 +366,49 @@ on conflict (lead_id) do update
        row_hash = excluded.row_hash, synced_at = excluded.synced_at
  where t.row_hash is distinct from excluded.row_hash
     or t.missing_since is not null or t.missing_runs <> 0 or t.removed_at is not null
+    or (t.owner_person_id, t.manager_person_id, t.pod)
+       is distinct from (excluded.owner_person_id, excluded.manager_person_id, excluded.pod)
 """
 
+# a lead this run did not read: its owner, its manager (the owner's team manager) and, when the
+# owner has a team pod (pod mode), its pod; with no team pod the pod is left as it is
 _LEAD_OWNER_FIX = """
-update worker.lead set owner_person_id = %s, manager_person_id = %s
+update worker.lead set owner_person_id = %s, manager_person_id = %s, pod = coalesce(%s::text, pod)
  where lead_id = %s
-   and (owner_person_id, manager_person_id) is distinct from (%s::bigint, %s::bigint)
+   and (owner_person_id, manager_person_id, pod)
+       is distinct from (%s::bigint, %s::bigint, coalesce(%s::text, pod))
+"""
+
+# the teams: the lock first, then every person's team for the current switch
+_LOCK_TEAMS = "select worker.lock_teams()"
+_APPLY_PERSON_TEAMS = "select worker.apply_person_teams()"
+_PERSON_TEAMS = "select person_id, team_manager_id, team_pod from worker.person"
+
+_POD_MEMBERS = "select pa_key, pa_name, pod, pod_state, match_state, person_id from worker.pod_member"
+_POD_PEOPLE = "select person_id, email, name, pa_name, is_active, mapped_pod, map_state from worker.person"
+_POD_ALIASES = "select alias, person_id, source from worker.owner_alias"
+
+_POD_MEMBER_UPSERT = """
+insert into worker.pod_member as t (pa_key, pa_name, pod, pod_state, match_state, person_id, synced_at)
+values (%s, %s, %s, %s, %s, %s, %s)
+on conflict (pa_key) do update
+   set pa_name = excluded.pa_name, pod = excluded.pod, pod_state = excluded.pod_state,
+       match_state = excluded.match_state, person_id = excluded.person_id, synced_at = excluded.synced_at
+ where (t.pa_name, t.pod, t.pod_state, t.match_state, t.person_id)
+       is distinct from
+       (excluded.pa_name, excluded.pod, excluded.pod_state, excluded.match_state, excluded.person_id)
+"""
+
+_POD_MEMBER_MATCH = """
+update worker.pod_member set match_state = %s, person_id = %s
+ where pa_key = %s and (match_state, person_id) is distinct from (%s::text, %s::bigint)
+"""
+
+_POD_MEMBER_DELETE = "delete from worker.pod_member where pa_key = any(%s)"
+
+_PERSON_POD = """
+update worker.person set mapped_pod = %s, map_state = %s
+ where person_id = %s and (mapped_pod, map_state) is distinct from (%s::text, %s::text)
 """
 
 _LEAD_PRESENT = """
@@ -516,6 +572,7 @@ def run_facts_sync(
     timeouts: Timeouts | None = None,
     allow_shrink: bool = False,
     pull_ids: Iterable[str] = (),
+    beat: Callable[[], None] | Beater | None = None,
 ) -> FactsReport:
     """One facts run. Returns the report of a successful run; on failure the run is logged as
     failed in `sync_run` and the exception is raised again (the caller decides on retries with
@@ -524,8 +581,13 @@ def run_facts_sync(
     `pull_ids`: lead ids an operator asks to have looked up directly in this run, exactly like the
     ids a pending transcript names (`analysis_import pull-leads`): only those in this run's India
     id list, outside the working set, not yet stored and not erased are looked up. Empty (the
-    ordinary run): nothing changes, not even the counts."""
+    ordinary run): nothing changes, not even the counts.
+
+    `beat`: the loop's heartbeat (`ctx.beat`), called between the run's stages and, while a stage
+    waits on the source or the database, at least every 20 s (`sync.beat`). `allow_shrink` also
+    accepts a shrunken pod mapping once."""
     settings = settings or FactsSettings()
+    beater = as_beater(beat)
     asked = {(i or "").strip() for i in pull_ids} - {""}
     write_timeouts = timeouts or Timeouts(
         statement_ms=300_000, lock_ms=30_000, idle_in_transaction_ms=600_000
@@ -549,19 +611,24 @@ def run_facts_sync(
             states["activity"].watermark - settings.overlap if states["activity"].watermark else None
         )
         with_dials = dials_on(source)
-        # the window the calls read covers: its stored dials are replaced by what the read returns
-        window = source.calls_window(calls_since) if with_dials else None
-        people_read, leads_read, india_read = source.people(), source.leads(), source.india_lead_ids()
-        calls_read = source.calls(calls_since)
-        window_moved = False
-        if window is not None:
-            # with no calls watermark the window starts from the source's clock (its working-set
-            # start); asked again after the read, a different answer means the day turned during
-            # the read, so which of the two the read used is not known: this run only adds dials
-            after = source.calls_window(calls_since)
-            if after != window:
-                window_moved = True
-                window = (min(window[0], after[0]), None if None in (window[1], after[1]) else window[1])
+        with beater.stage("facts source read"):
+            # the window the calls read covers: its stored dials are replaced by what the read returns
+            window = source.calls_window(calls_since) if with_dials else None
+            people_read = source.people()
+            pod_read, pod_error = _read_pods(source)
+            leads_read, india_read = source.leads(), source.india_lead_ids()
+            calls_read = source.calls(calls_since)
+            window_moved = False
+            if window is not None:
+                # with no calls watermark the window starts from the source's clock (its working-set
+                # start); asked again after the read, a different answer means the day turned during
+                # the read, so which of the two the read used is not known: this run only adds dials
+                after = source.calls_window(calls_since)
+                if after != window:
+                    window_moved = True
+                    window = (min(window[0], after[0]), None if None in (window[1], after[1]) else window[1])
+            activity_read = source.activity(activity_since)
+        beater()
         kept_calls, unkept = _split_kept(calls_read, with_dials)
         snap = _trim_ids(
             _Snapshot(
@@ -569,7 +636,7 @@ def run_facts_sync(
                 leads=leads_read,
                 india_ids=india_read,
                 calls=kept_calls,
-                activity=source.activity(activity_since),
+                activity=activity_read,
                 dials=unkept,
             )
         )
@@ -592,6 +659,7 @@ def run_facts_sync(
         # transcript (or asked for by an operator, `pull_ids`), and leads about to be removed (the
         # lookup must confirm they are gone).
         working = {r.lead_id for r in leads if _LEAD_ID_RE.fullmatch(r.lead_id)}
+        beater()
         with transaction(conn, DEFAULT_TIMEOUTS):
             existing_rows = conn.execute(
                 "select lead_id, missing_runs, removed_at from worker.lead"
@@ -607,12 +675,14 @@ def run_facts_sync(
             and lead_id not in india_ids
             and runs + 1 >= settings.missing_runs_to_remove
         )
-        looked_up = (
-            [replace(r, lead_id=(r.lead_id or "").strip()) for r in source.lookup_leads(to_pull + to_confirm)]
-            if (to_pull or to_confirm)
-            else []
-        )
-        found = {r.lead_id for r in looked_up}
+        with beater.stage("facts lookups"):
+            wanted = to_pull + to_confirm
+            looked_up = (
+                [replace(r, lead_id=(r.lead_id or "").strip()) for r in source.lookup_leads(wanted)]
+                if wanted
+                else []
+            )
+            found = {r.lead_id for r in looked_up}
         # A lead the direct lookup finds is present in the view (so an India lead), even when the
         # full read missed it; it is refreshed from the looked-up row and never counted missing.
         pulled_rows, _ = dedupe_leads(
@@ -620,25 +690,50 @@ def run_facts_sync(
         )
         pulled_ids = {r.lead_id for r in pulled_rows}
         india_ids |= pulled_ids
-        pulled_read = _trim_calls(source.lookup_calls(sorted(pulled_ids))) if pulled_ids else []
+        with beater.stage("facts lookups"):
+            pulled_read = _trim_calls(source.lookup_calls(sorted(pulled_ids))) if pulled_ids else []
         pulled_calls, pulled_dials = _split_kept(pulled_read, with_dials)
         confirmed_gone = set(to_confirm) - found
 
         mapper = StatusMapper(status_map)
-        with transaction(conn, write_timeouts):
+        beater()
+        with beater.stage("facts write"), transaction(conn, write_timeouts):
+            # the teams lock first, before any person or lead row: an admin team change never
+            # runs beside this transaction (admins only try the lock)
+            conn.execute(_LOCK_TEAMS)
             person_ids = _write_people(conn, people, now, settings, report)
             owner_of = _write_aliases(conn, people, person_ids, ambiguous_names, now, settings, report)
-            manager_of = {
-                person_ids[p.email]: person_ids.get(p.manager_email) if p.manager_email else None
-                for p in people
-                if p.email in person_ids
-            }
-            # People who stay in the table but are not in this HR snapshot keep their manager link.
-            for pid, manager in conn.execute(
-                "select p.person_id, m.person_id from worker.person p"
-                " left join worker.person m on m.email = p.manager_email"
-            ).fetchall():
-                manager_of.setdefault(pid, manager)
+            pod_detail = None
+            if pod_read is not None or pod_error is not None:
+                pod_detail = _write_pods(
+                    conn, pod_read, pod_error, _pod_labels(source), now, settings, allow_shrink, report
+                )
+            else:
+                report.pods["pod_map_status"] = "off"
+                # the key was removed after a mapping was read: say so (the stored mapping and the
+                # people's places stay as they are); never read before, nothing is written
+                prev = bookkeeping.get_state(conn, LANE, POD_STATE).detail
+                if prev:
+                    pod_detail = {**prev, "status": "off", "reason": None}
+            # every person's team for the current switch (HR mode: today's HR manager, no pod)
+            teams = conn.execute(_APPLY_PERSON_TEAMS).fetchone()[0]  # type: ignore[index]
+            teams = teams if isinstance(teams, dict) else {}
+            team_source = teams.get("team_source") if teams.get("team_source") in ("hr", "pod") else "hr"
+            report.pods["team_source"] = team_source
+            report.counts["teams_people_changed"] = int(teams.get("people_changed") or 0)
+            if pod_detail is not None:
+                bookkeeping.put_state(
+                    conn, LANE, POD_STATE, watermark=None, detail={**pod_detail, "team_source": team_source}
+                )
+                if report.pods["pod_map_status"] != "off":
+                    _log_pods(run_id, report)
+            # a lead's manager is its owner's team manager; its pod the owner's team pod, if any
+            manager_of: dict[int, int | None] = {}
+            team_pod_of: dict[int, str] = {}
+            for pid, manager, team_pod in conn.execute(_PERSON_TEAMS).fetchall():
+                manager_of[pid] = manager
+                if team_pod:
+                    team_pod_of[pid] = team_pod
 
             lead_ids_now = _write_leads(
                 conn,
@@ -653,6 +748,7 @@ def run_facts_sync(
                 now,
                 settings,
                 report,
+                team_pod_of=team_pod_of,
             )
             report.counts["leads_pulled"] = len(pulled_ids - working)
             if asked:
@@ -727,6 +823,7 @@ def run_facts_sync(
 
 def _run_rows(report: FactsReport) -> dict[str, Any]:
     rows: dict[str, Any] = dict(sorted(report.counts.items()))
+    rows.update(sorted(report.pods.items()))
     if report.unknown_statuses:
         rows["unknown_status_values"] = [[s, n] for s, n in report.unknown_statuses]
     if report.bq:
@@ -852,12 +949,16 @@ def stored_owner_lookup(conn: psycopg.Connection) -> dict[str, int | None]:
 
 
 def _resolve_owner(
-    owner_name: str | None, owner_of: dict[str, int | None], manager_of: dict[int, int | None]
-) -> tuple[int | None, int | None]:
+    owner_name: str | None,
+    owner_of: dict[str, int | None],
+    manager_of: dict[int, int | None],
+    team_pod_of: dict[int, str] | None = None,
+) -> tuple[int | None, int | None, str | None]:
+    """(owner, the owner's team manager, the owner's team pod or None)."""
     owner = owner_of.get(alias_key(owner_name) or "")
     if owner is None:
-        return None, None
-    return owner, manager_of.get(owner)
+        return None, None, None
+    return owner, manager_of.get(owner), (team_pod_of or {}).get(owner)
 
 
 def _lead_values(
@@ -865,6 +966,7 @@ def _lead_values(
     owner_of: dict[str, int | None],
     manager_of: dict[int, int | None],
     mapper: StatusMapper,
+    team_pod_of: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     for name in ("cycle_created_at", "first_attempt_at", "last_attempt_at", "last_connected_at"):
         _aware(getattr(row, name), f"lead {name}")
@@ -872,14 +974,15 @@ def _lead_values(
     status = _clip(row.lead_status, 200)
     result = mapper.classify(status, enrolled)
     owner_raw = _clip(row.owner_name, 200)
-    owner, manager = _resolve_owner(owner_raw, owner_of, manager_of)
+    owner, manager, team_pod = _resolve_owner(owner_raw, owner_of, manager_of, team_pod_of)
     sf_id = (row.sf_record_id or "").strip()
     return {
         "sf_record_id": sf_id if _SF_ID_RE.fullmatch(sf_id) else None,
         "owner_name_raw": owner_raw,
         "owner_person_id": owner,
         "manager_person_id": manager,
-        "pod": _clip(row.pod, 100),
+        # the owner's team pod (pod mode), else the CRM row's pod (HR mode: always the CRM pod)
+        "pod": team_pod or _clip(row.pod, 100),
         "lead_status": status,
         "status_bucket": result.bucket,
         "stage": result.stage,
@@ -917,24 +1020,36 @@ def _write_leads(
     now: datetime,
     settings: FactsSettings,
     report: FactsReport,
+    *,
+    team_pod_of: dict[int, str] | None = None,
 ) -> set[str]:
     """Upsert the given lead rows; mark the rest present, missing or removed. Returns every lead
-    id in the table afterwards."""
+    id in the table afterwards. `manager_of` and `team_pod_of`: each person's team manager and
+    team pod (`worker.apply_person_teams`)."""
     existing = {r[0]: r[1:] for r in conn.execute(_LEADS_EXISTING).fetchall()}
     writes, events = [], []
-    rejected = 0
+    rejected = team_repairs = 0
     for row in rows:
         lead_id = (row.lead_id or "").strip()
         if not _LEAD_ID_RE.fullmatch(lead_id):
             rejected += 1
             continue
-        values = _lead_values(row, owner_of, manager_of, mapper)
+        values = _lead_values(row, owner_of, manager_of, mapper, team_pod_of)
         row_hash = lead_row_hash(values)
         old = existing.get(lead_id)
         if old is not None:
-            old_hash, old_status, old_owner, old_owner_id, _, missing_since, missing_runs, removed_at = old
+            old_hash, old_status, old_owner, old_owner_id, old_manager = old[:5]
+            missing_since, missing_runs, removed_at, old_pod = old[5:]
+            # the hash describes the row as this worker last wrote it; an admin's team apply (or the
+            # team trigger) changes the manager without it, so the stored owner, manager and pod are
+            # compared too: a lead they differ on is written again (no extra query: `old` is loaded)
+            team_same = (old_owner_id, old_manager, old_pod) == (
+                values["owner_person_id"], values["manager_person_id"], values["pod"]
+            )
             if old_hash == row_hash and missing_since is None and missing_runs == 0 and removed_at is None:
-                continue
+                if team_same:
+                    continue
+                team_repairs += 1
             if old_status != values["lead_status"]:
                 events.append(
                     (
@@ -969,6 +1084,8 @@ def _write_leads(
     report.counts["leads_inserted"] = sum(1 for w in writes if w[0] not in existing)
     report.counts["leads_updated"] = sum(1 for w in writes if w[0] in existing)
     report.counts["leads_unchanged"] = len(rows) - rejected - len(writes)
+    # leads written only because their stored owner, manager or pod was not this run's
+    report.counts["leads_team_repaired"] = team_repairs
     _executemany(conn, _LEAD_UPSERT, writes, settings.batch_size)
     _executemany(conn, _EVENT_INSERT, events, settings.batch_size)
     report.counts["status_change_events_written"] = sum(1 for e in events if e[3] == "status_change")
@@ -976,7 +1093,8 @@ def _write_leads(
 
     # Leads not refreshed by this run.
     present, missing, owner_fixes = [], [], []
-    for lead_id, (_, _, owner_raw, owner_id, manager_id, missing_since, runs, removed_at) in existing.items():
+    for lead_id, old in existing.items():
+        _, _, owner_raw, owner_id, manager_id, missing_since, runs, removed_at, pod = old
         if lead_id in present_rows:
             continue
         if lead_id in india_ids:
@@ -985,9 +1103,9 @@ def _write_leads(
         elif removed_at is None:
             missing.append(lead_id)
         if removed_at is None or lead_id in india_ids:
-            owner, manager = _resolve_owner(owner_raw, owner_of, manager_of)
-            if (owner, manager) != (owner_id, manager_id):
-                owner_fixes.append((owner, manager, lead_id, owner, manager))
+            owner, manager, team_pod = _resolve_owner(owner_raw, owner_of, manager_of, team_pod_of)
+            if (owner, manager) != (owner_id, manager_id) or (team_pod is not None and team_pod != pod):
+                owner_fixes.append((owner, manager, team_pod, lead_id, owner, manager, team_pod))
     if present:
         conn.execute(_LEAD_PRESENT, [present])
     if missing:
@@ -1005,6 +1123,169 @@ def _write_leads(
     report.counts["leads_missing"] = len(missing)
     report.counts["lead_owners_updated"] = len(owner_fixes)
     return set(existing) | {w[0] for w in writes}
+
+
+def _read_pods(source: FactsSource) -> tuple[list[PodMapRow] | None, str | None]:
+    """The pod mapping read: (rows, None); (None, None) when not configured; (None,
+    reason) when the read failed, the reason a code (the error's class name)."""
+    try:
+        return read_pod_mapping(source), None
+    except PodMappingUnavailable as exc:
+        reason = _REASON_RE.sub("_", str(exc) or type(exc).__name__)[:80] or "PodMappingUnavailable"
+        return None, reason
+
+
+def _pod_labels(source: FactsSource) -> tuple[str | None, list[str]]:
+    """The managers' pod and the pods with no leader (sources.json), copied to the mapping's
+    sync_state so the database can make its leader proposals."""
+    take = getattr(source, "pod_mapping_labels", None)
+    if not callable(take):
+        return None, []
+    managers, no_leader = take()
+    return managers, list(no_leader)
+
+
+def _count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _write_pods(
+    conn: psycopg.Connection,
+    rows: list[PodMapRow] | None,
+    error: str | None,
+    labels: tuple[str | None, list[str]],
+    now: datetime,
+    settings: FactsSettings,
+    allow_shrink: bool,
+    report: FactsReport,
+) -> dict[str, Any]:
+    """Judge the read, store the mapping (an `ok` verdict only) and every person's place, under a
+    savepoint: a failure here is counted and logged, the mapping stored before stays, and the run
+    goes on. Returns the detail for sync_state facts / pod_mapping (without `team_source`)."""
+    prev = bookkeeping.get_state(conn, LANE, POD_STATE).detail
+    good_with_pod = _count(prev.get("good_with_pod"))
+    fresh: list[podmod.MemberRow] | None = None
+    read_counts: Counter[str] | None = None
+    if error is not None:
+        status, reason = "error", error
+    else:
+        fresh, read_counts = podmod.normalise_mapping(rows or [])
+        status, reason = podmod.mapping_verdict(fresh, good_with_pod, settings, allow_shrink)
+    try:
+        with conn.transaction():  # a savepoint inside the run's transaction
+            stored_counts = _store_pods(conn, fresh if status == "ok" else None, now, settings, report)
+    except Exception as exc:
+        if conn.info.transaction_status != TransactionStatus.INTRANS:
+            raise  # the connection itself failed: the run fails as any other
+        status, reason = "error", _REASON_RE.sub("_", f"write_{type(exc).__name__}")[:80]
+        stored_counts = Counter()
+        log.warning("facts run: the pod mapping could not be stored (%s); the stored one stays", reason)
+    ok = status == "ok"
+    shown = read_counts if read_counts is not None else Counter(
+        {k: _count(prev.get(k)) for k in ("spellings", "with_pod", "empty", "conflicts", "labels")}
+    )
+    report.pods["pod_map_status"] = status
+    report.pods["pod_map_reason"] = reason
+    for key in ("spellings", "with_pod", "empty", "conflicts", "labels", "rejected"):
+        report.counts[f"pod_map_{key}"] = int((read_counts or Counter()).get(key, 0))
+    report.counts.update(stored_counts)
+    managers, no_leader = labels
+    return {
+        "status": status,
+        "reason": reason,
+        "read_at": _jsonable(now),
+        "last_good_at": _jsonable(now) if ok else prev.get("last_good_at"),
+        "spellings": shown["spellings"],
+        "with_pod": shown["with_pod"],
+        "empty": shown["empty"],
+        "conflicts": shown["conflicts"],
+        "labels": shown["labels"],
+        "good_with_pod": shown["with_pod"] if ok else good_with_pod,
+        "managers_pod": managers,
+        "no_leader_pods": no_leader,
+    }
+
+
+def _store_pods(
+    conn: psycopg.Connection,
+    fresh: list[podmod.MemberRow] | None,
+    now: datetime,
+    settings: FactsSettings,
+    report: FactsReport,
+) -> Counter[str]:
+    """`fresh` (an ok read) replaces the stored mapping; None keeps it and only refreshes how each
+    spelling matches (new HR people, new aliases). Then every person's place: written only once
+    some mapping is stored (before that every person stays `not_loaded`)."""
+    stored = {r[0]: tuple(r[1:]) for r in conn.execute(_POD_MEMBERS).fetchall()}
+    if fresh is not None:
+        members = fresh
+    else:
+        members = [podmod.MemberRow(k, v[0], v[1], v[2]) for k, v in sorted(stored.items())]
+    people_rows = conn.execute(_POD_PEOPLE).fetchall()
+    persons = [podmod.PersonInfo(r[0], r[1], r[2], r[3], bool(r[4])) for r in people_rows]
+    aliases = [podmod.AliasInfo(r[0], r[1], r[2]) for r in conn.execute(_POD_ALIASES).fetchall()]
+    result = podmod.match_people(members, persons, aliases)
+    counts: Counter[str] = Counter(result.counts)
+    deleted = 0
+    if fresh is not None:
+        gone = sorted(set(stored) - {m.pa_key for m in members})
+        for chunk in _chunks(gone, settings.batch_size):
+            conn.execute(_POD_MEMBER_DELETE, [list(chunk)])
+        deleted = len(gone)
+        writes = []
+        for m in members:
+            match, pid = result.members[m.pa_key]
+            values = (m.pa_name, m.pod, m.pod_state, match, pid)
+            if stored.get(m.pa_key) != values:
+                writes.append((m.pa_key, *values, now))
+        _executemany(conn, _POD_MEMBER_UPSERT, writes, settings.batch_size)
+    else:
+        writes = [
+            (match, pid, key, match, pid)
+            for key, (match, pid) in sorted(result.members.items())
+            if stored[key][3:5] != (match, pid)
+        ]
+        _executemany(conn, _POD_MEMBER_MATCH, writes, settings.batch_size)
+    counts["pod_members_written"] = len(writes)
+    counts["pod_members_deleted"] = deleted
+    if members:
+        changed = [
+            (pod, state, r[0], pod, state)
+            for r in people_rows
+            for pod, state in [result.people[r[0]]]
+            if (r[5], r[6]) != (pod, state)
+        ]
+        _executemany(conn, _PERSON_POD, changed, settings.batch_size)
+        counts["people_pod_updated"] = len(changed)
+    else:
+        # no mapping stored yet: every person stays not_loaded, so nobody is counted as unplaced
+        counts.update({name: 0 for name in podmod.COUNT_NAMES})
+        counts["people_pod_updated"] = 0
+    return counts
+
+
+def _log_pods(run_id: int, report: FactsReport) -> None:
+    """One line per run, counts and codes only; a held or failed read adds a warning."""
+    c, t = report.counts, report.pods
+    placed = c["active_by_pa_name"] + c["active_by_alias"]
+    unplaced = c["active_no_row"] + c["active_empty_pod"] + c["active_conflict"] + c["active_ambiguous"]
+    log.info(
+        "facts run %d: pod mapping %s: %d names, %d with a pod, %d pods; active people placed %d, "
+        "not placed %d; teams from %s, %d people changed team",
+        run_id, t.get("pod_map_status"), c["pod_map_spellings"], c["pod_map_with_pod"], c["pod_map_labels"],
+        placed, unplaced, t.get("team_source"), c["teams_people_changed"],
+    )  # fmt: skip
+    if t.get("pod_map_status") == "held":
+        log.warning(
+            "facts run %d: pod mapping held (%s): %d names with a pod read; the last good mapping stays",
+            run_id, t.get("pod_map_reason"), c["pod_map_with_pod"],
+        )  # fmt: skip
+    elif t.get("pod_map_status") == "error":
+        log.warning(
+            "facts run %d: pod mapping not read (%s); the last good mapping stays",
+            run_id,
+            t.get("pod_map_reason"),
+        )
 
 
 def _write_india_ids(

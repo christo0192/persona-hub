@@ -60,6 +60,10 @@ export interface Me {
   leads_in_scope: number;
   maintenance: boolean;
   today: IsoDate;
+  /** Where teams come from. Absent from a server older than 20261215002200. */
+  team_source?: TeamSource;
+  /** Pod mode: the pods this person is the confirmed leader of. Absent from an older server. */
+  leads_pods?: string[];
 }
 
 export interface DataFreshness {
@@ -796,6 +800,13 @@ export interface PersonRow {
   leads: number;
   signed_in: boolean;
   disabled: boolean;
+  /** 20261215002200: the person's team for the current source (absent from an older server). */
+  team_pod?: string | null;
+  team_manager_id?: number | null;
+  team_manager_name?: string | null;
+  team_from?: "hr" | "mapping" | "hr_fallback" | "none" | null;
+  mapped_pod?: string | null;
+  map_state?: MapState;
 }
 
 export interface WorkDays {
@@ -1226,4 +1237,120 @@ export interface CallListMarkResult {
   done: boolean;
   day: IsoDate;
   called_today: number;
+}
+
+// ---------------------------------------------------------------------------
+// Teams and pods (20261215002200): admin_teams, admin_decide_pod, admin_set_team_source,
+// admin_apply_teams
+// ---------------------------------------------------------------------------
+
+export type TeamSource = "hr" | "pod";
+export type MapState = "not_loaded" | "pa_name" | "alias" | "no_row" | "empty_pod" | "conflict" | "ambiguous";
+export type PodDecision = "leader" | "no_leader" | "undecided";
+
+export interface TeamPreview {
+  to: TeamSource;
+  leads_checked: number;
+  leads_changing: number;
+  leads_gain_manager: number;
+  leads_lose_manager: number;
+  leads_move: number;
+  /** pod mode only */
+  leads_pod_changing: number | null;
+  people_changing: number;
+  managers: {
+    person_id: number;
+    name: string | null;
+    is_active: boolean;
+    signed_in: boolean;
+    leads_now: number;
+    leads_after: number;
+    leads_in: number;
+    leads_out: number;
+  }[];
+}
+
+export interface PodTeamRow {
+  pod: string;
+  pod_key: string;
+  in_use: boolean;
+  active_members: number;
+  owned_leads: number;
+  decision: PodDecision;
+  leader: { person_id: number; name: string | null; is_active: boolean; role: AppRole | "none" } | null;
+  decided_by: string | null;
+  decided_at: IsoTime | null;
+  proposal: {
+    kind: "leader" | "no_leader" | "none";
+    person_id: number | null;
+    name: string | null;
+    note: "configured_no_leader" | "name_in_managers_pod" | "no_candidate" | "several_candidates";
+  };
+  warnings: ("undecided" | "leader_inactive" | "leader_not_manager")[];
+}
+
+export interface AdminTeams {
+  team_source: TeamSource;
+  mapping: {
+    configured: boolean;
+    status: "ok" | "held" | "error" | "off";
+    reason: string | null;
+    read_at: IsoTime | null;
+    last_good_at: IsoTime | null;
+    spellings: number | null;
+    with_pod: number | null;
+    empty: number | null;
+    conflicts: number | null;
+    labels: number | null;
+  };
+  people: {
+    active: number;
+    placed_by_pa_name: number;
+    placed_by_alias: number;
+    no_row: number;
+    empty_pod: number;
+    conflict: number;
+    ambiguous: number;
+    not_loaded: number;
+    pod_differs_from_hr: number;
+  };
+  pods: PodTeamRow[];
+  unmapped_people: { person_id: number; name: string | null; map_state: MapState; hr_pod: string | null }[];
+  unmatched_spellings: { pa_name: string; pod: string | null; match_state: "none" | "ambiguous" }[];
+  warnings: {
+    pods_undecided: number;
+    leaders_inactive: number;
+    leaders_not_manager: number;
+    people_unplaced: number;
+    spellings_ambiguous: number;
+    /** leads whose manager differs from their team: 0 unless an apply is under way */
+    out_of_step: number;
+    mapping_held: boolean;
+  };
+  /** an admin apply under way: the Admin page continues it until remaining is 0 */
+  apply: { pending: boolean; since: IsoTime | null; remaining: number };
+  /** towards the other source */
+  preview: TeamPreview;
+}
+
+export interface TeamsApplied {
+  ok: true;
+  team_source: TeamSource;
+  people_changed: number;
+  applied: number;
+  remaining: number;
+}
+
+export interface DecidePodResult extends TeamsApplied {
+  pod: string;
+  decision: PodDecision;
+  person_id: number | null;
+  leads_changed: number;
+}
+
+export interface SetTeamSourceResult extends TeamsApplied {
+  changed: boolean;
+  from: TeamSource;
+  source: TeamSource;
+  leads_changing: number;
 }

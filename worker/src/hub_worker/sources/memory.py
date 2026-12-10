@@ -7,7 +7,17 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from hub_worker.sources.facts import ActivityRow, CallKeep, CallRow, LeadRow, PersonRow, keep_calls, mark_kept
+from hub_worker.sources.facts import (
+    ActivityRow,
+    CallKeep,
+    CallRow,
+    LeadRow,
+    PersonRow,
+    PodMappingUnavailable,
+    PodMapRow,
+    keep_calls,
+    mark_kept,
+)
 from hub_worker.sources.transcripts import TranscriptKey, TranscriptRow, TranscriptText
 
 
@@ -106,6 +116,12 @@ class InMemoryFactsSource:
     activity_since: list[datetime | None] = field(default_factory=list)
     lookups: list[tuple[str, ...]] = field(default_factory=list)
     dial_loads: list[tuple[tuple[str, ...], datetime]] = field(default_factory=list)
+    # the pod mapping, one row per spelling (None: not configured); `fail_on="pod_mapping"` makes
+    # its read fail as the BigQuery source's does (`PodMappingUnavailable`)
+    pod_rows: list[PodMapRow] | None = None
+    pod_reads: int = 0
+    pod_managers_pod: str | None = None
+    pod_no_leader_pods: tuple[str, ...] = ()
 
     def _check(self, name: str) -> None:
         if self.fail_on == name:
@@ -170,3 +186,14 @@ class InMemoryFactsSource:
         return mark_kept(
             [c for c in self.call_rows if c.lead_id in ids and c.started_at >= cutoff], self.call_keep
         )
+
+    def pod_mapping(self) -> list[PodMapRow] | None:
+        if self.pod_rows is None:
+            return None
+        self.pod_reads += 1
+        if self.fail_on == "pod_mapping":
+            raise PodMappingUnavailable("RuntimeError")
+        return list(self.pod_rows)
+
+    def pod_mapping_labels(self) -> tuple[str | None, tuple[str, ...]]:
+        return self.pod_managers_pod, tuple(self.pod_no_leader_pods)

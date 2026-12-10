@@ -59,7 +59,14 @@ export function LeadSummary({ data, canMark }: { data: OpenLead; canMark: boolea
             {ownerText}
             {lead.owner_name == null && lead.owner_name_raw ? <span className="cs">Not matched to anyone in HR</span> : null}
           </Row>
-          <Row label="Manager">{lead.manager_name ?? none}</Row>
+          <Row label="Manager" testId="lf-manager">
+            {lead.manager_name ?? (
+              <>
+                {none}
+                <span className="cs">{lead.owner_person_id != null ? "Seen by the owner, leadership and admin" : "Seen by leadership and admin"}</span>
+              </>
+            )}
+          </Row>
           <Row label="Pod">{lead.pod ?? none}</Row>
           <Row label="Calls dialled" testId="lf-calls">
             <span className="num">{fmt(lead.calls)}</span>

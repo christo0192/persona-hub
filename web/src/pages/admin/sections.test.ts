@@ -7,7 +7,7 @@ describe("Admin sections by role (docs/api.md)", () => {
   });
 
   it("admins see every section", () => {
-    expect(adminSections("admin").map((s) => s.id)).toEqual(["leadership", "people", "owners", "days", "facts", "snippets", "log"]);
+    expect(adminSections("admin").map((s) => s.id)).toEqual(["leadership", "people", "teams", "owners", "days", "facts", "snippets", "log"]);
   });
 
   it("PAs and managers see none", () => {
@@ -20,6 +20,8 @@ describe("Admin sections by role (docs/api.md)", () => {
     expect(pickSection("leadership", "people")).toBe("leadership");
     expect(pickSection("leadership", "log")).toBe("log");
     expect(pickSection("admin", "days")).toBe("days");
+    expect(pickSection("admin", "teams")).toBe("teams");
+    expect(pickSection("leadership", "teams")).toBe("leadership");
     expect(pickSection("admin", null)).toBe("leadership");
     expect(pickSection("pa", "log")).toBeNull();
   });
