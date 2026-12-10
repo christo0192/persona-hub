@@ -3,9 +3,11 @@
  * call-list functions: api.call_list, api.call_list_team, api.lead_brief and api.call_list_mark
  * (and api.personas, for known long names) are intercepted and answered with invented fixtures,
  * so the screen can be checked against a known list. Checks: the five groups; one line per lead at
- * 1357 and 1440 wide, in both looks, with the brief open and closed, on rows that carry the longest
- * sentence every reason code can produce (found through lib/callReasons.ts, never hand-written) and
- * the longest persona name; the table never scrolling sideways and "Called" staying in view; the brief with "Next lead" and Escape; "Called" only on
+ * 1024, 1280, 1357, 1440 and 1920 wide, in both looks, with the brief open and closed, for the
+ * advisor's list and a manager's drill-down, on rows that carry the longest sentence every reason
+ * code can produce (found through lib/callReasons.ts, never hand-written) and the longest persona
+ * name: every reason whole, nothing clipped (the app's own check, unmodified), the table never
+ * scrolling sideways and "Called" staying in view; the brief with "Next lead" and Escape; "Called" only on
  * the person's own leads; one call_list read per page load; nothing else on Home moving while the
  * brief is open and the page not jumping when it opens, for every role; the manager's table and
  * drill-down; leadership's pod picker. No assertion here
@@ -164,32 +166,62 @@ async function lineCheck(page: Page): Promise<{ multi: string[]; heights: Record
   });
 }
 
-async function expectOneLine(page: Page, label: string) {
-  // every code's longest sentence is on screen, whole in the cell's title
+async function expectOneLine(page: Page, label: string, withCalled = true) {
+  // every code's longest sentence is on screen whole: its text, and no cell holds more than it shows
   for (const l of LONGEST) {
     const cell = leadRow(page, l.lead).locator("td.cl-w");
-    await expect(cell, `${label} ${l.code}`).toHaveAttribute("title", l.text);
     await expect(cell, `${label} ${l.code}`).toHaveText(l.text);
+    const fitsCell = await cell.evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
+    expect(fitsCell, `${label} ${l.code}: the whole reason fits its column`).toBe(true);
   }
-  await expect(card(page).locator("td.cl-pe").filter({ hasText: LONG_NAME }).first()).toBeVisible();
+  // the long persona name is there, as words or as the mark's accessible name
+  await expect(card(page).locator(`td.cl-pe[title="${LONG_NAME}"]`).first()).toBeVisible();
+  const density = await card(page).locator("table").getAttribute("data-density");
+  if (density === "full") await expect(card(page).getByText(LONG_NAME).first()).toBeVisible();
+  else await expect(card(page).getByRole("img", { name: LONG_NAME }).first()).toBeVisible();
   const { multi, heights } = await lineCheck(page);
   expect(Object.keys(heights), label).toHaveLength(12);
   expect(multi, label).toEqual([]);
   const hs = Object.values(heights);
   // the last row of each group has no bottom border, so allow a pixel and a half
   expect(Math.max(...hs) - Math.min(...hs), label).toBeLessThanOrEqual(1.5);
-  // the table never scrolls sideways, and the first row's "Called" is inside the card and the window
+  // the table never scrolls sideways
   const fits = await card(page).locator(".tw").evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
   expect(fits, `${label}: the table fits its card`).toBe(true);
-  const called = (await leadRow(page, FIRST).getByRole("button", { name: /as called today/ }).boundingBox())!;
-  const box = (await card(page).boundingBox())!;
-  const vp = page.viewportSize()!;
-  expect(called.x, label).toBeGreaterThanOrEqual(box.x);
-  expect(called.x + called.width, label).toBeLessThanOrEqual(box.x + box.width);
-  expect(called.x + called.width, label).toBeLessThanOrEqual(vp.width);
-  // the reason (and a very long persona name) may end in an ellipsis by design; nothing else may clip
-  const clipped = (await clippedText(page)).filter((c) => !/^td\.cl-w|^span\.pn/.test(c));
-  expect(clipped, label).toEqual([]);
+  if (withCalled) {
+    // the first row's "Called" is inside the card and the window
+    const called = (await leadRow(page, FIRST).getByRole("button", { name: /as called today/ }).boundingBox())!;
+    const box = (await card(page).boundingBox())!;
+    const vp = page.viewportSize()!;
+    expect(called.x, label).toBeGreaterThanOrEqual(box.x);
+    expect(called.x + called.width, label).toBeLessThanOrEqual(box.x + box.width);
+    expect(called.x + called.width, label).toBeLessThanOrEqual(vp.width);
+  }
+  // the app's own rule, unmodified: no text anywhere is clipped or ends in an ellipsis
+  expect(await clippedText(page), label).toEqual([]);
+}
+
+/** Every width the app's clipping test uses, plus 1357 (a common laptop), in a look. */
+const WIDTHS = [
+  [1024, 900],
+  [1280, 900],
+  [1357, 688],
+  [1440, 900],
+  [1920, 900],
+] as const;
+
+async function everyWidth(page: Page, label: string, withCalled: boolean) {
+  for (const [w, h] of WIDTHS) {
+    await page.setViewportSize({ width: w, height: h });
+    await page.waitForTimeout(150);
+    await expectOneLine(page, `${label} ${w} closed`, withCalled);
+    await leadRow(page, FIRST).locator("td.cl-w").click();
+    await expect(page.getByTestId("brief-panel")).toContainText(`Before you call ${FIRST}`);
+    await page.waitForTimeout(150);
+    await expectOneLine(page, `${label} ${w} open`, withCalled);
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("brief-panel")).toHaveCount(0);
+  }
 }
 
 /** The window's scroll, and whether the panel's heading and a row are inside the window. */
@@ -249,23 +281,21 @@ test("the 'Calls to make today' figure leads to the list on Home", async ({ page
 });
 
 for (const look of ["Dark", "Bold"] as const) {
-  test(`one line per lead at 1357 and 1440 wide, every code's longest reason, brief open and closed (${look})`, async ({ page }) => {
+  test(`advisor: one whole line per lead, nothing clipped, at 1024 to 1920 wide, brief open and closed (${look})`, async ({ page }) => {
     await openHome(page);
     await setLook(page, look);
-    for (const [w, h] of [
-      [1357, 688],
-      [1440, 900],
-    ] as const) {
-      await page.setViewportSize({ width: w, height: h });
-      await page.waitForTimeout(150);
-      await expectOneLine(page, `${look} ${w} closed`);
-      await leadRow(page, FIRST).locator("td.cl-w").click();
-      await expect(page.getByTestId("brief-panel")).toContainText(`Before you call ${FIRST}`);
-      await page.waitForTimeout(150);
-      await expectOneLine(page, `${look} ${w} open`);
-      await page.keyboard.press("Escape");
-      await expect(page.getByTestId("brief-panel")).toHaveCount(0);
-    }
+    await everyWidth(page, `advisor ${look}`, true);
+  });
+
+  test(`manager's drill-down: one whole line per lead, nothing clipped, at 1024 to 1920 wide, brief open and closed (${look})`, async ({ page }) => {
+    await mockCallList(page, null);
+    await signIn(page, USERS.manager);
+    await expect(page.getByTestId("home-manager")).toBeVisible();
+    await setLook(page, look);
+    await page.getByTestId("calls-team-table").getByRole("link", { name: "Advisor 19" }).click();
+    await expect(card(page).locator("tr[data-lead]")).toHaveCount(12);
+    await expect(card(page).getByRole("button", { name: /as called today/ })).toHaveCount(0);
+    await everyWidth(page, `manager ${look}`, false);
   });
 }
 
@@ -383,7 +413,7 @@ test("a manager sees one row per advisor and opens an advisor's list read only",
   await expect(page.getByTestId("home-manager")).toBeVisible();
   const table = page.getByTestId("calls-team-table");
   await expect(table.locator("tbody tr")).toHaveCount(3);
-  await expect(table.locator("tbody tr").first()).toContainText("Overdue promise: send the fee breakup");
+  await expect(table.locator("tbody tr").first()).toContainText("Your promise overdue: send the fee breakup");
   await expect(table.locator("tbody tr").last()).toContainText("Nothing due today");
   await expect(page.getByTestId("calls-team-foot")).toContainText("Team: 29 to call today, 3 overdue promises, 15 called so far.");
   await expect(page.getByTestId("stat-calls-today-value")).toHaveText("29");

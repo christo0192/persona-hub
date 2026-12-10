@@ -48,7 +48,8 @@ export function promiseLine(p: LeadBriefPromise | null): string {
   if (!p) return "No open promise.";
   const what = lowerFirst(p.what.trim().replace(/[.!]+$/, ""));
   const due = shortDay(p.due);
-  let out = p.made_by === "advisor" ? `You promised to ${what} by ${due}.` : `They said they would ${what} by ${due}.`;
+  // the promise's words after a label, so any text reads naturally (not only a verb phrase)
+  let out = `${p.made_by === "advisor" ? "Your" : "Their"} promise: ${what}, due ${due}.`;
   if (p.days_overdue > 0) out += ` It is ${p.days_overdue} ${p.days_overdue === 1 ? "day" : "days"} overdue.`;
   else if (p.days_overdue === 0) out += " It is due today.";
   if (p.more > 0) out += ` +${p.more} more`;

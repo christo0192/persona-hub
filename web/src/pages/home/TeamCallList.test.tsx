@@ -45,7 +45,7 @@ describe("today's calls by advisor (manager)", () => {
     const rows = within(table).getAllByRole("row").slice(1);
     expect(rows).toHaveLength(7);
     expect(rows[0]).toHaveTextContent("Advisor 12 (you)");
-    expect(rows[0]).toHaveTextContent("Overdue promise: send the fee breakup");
+    expect(rows[0]).toHaveTextContent("Your promise overdue: send the fee breakup");
     expect(rows[6]).toHaveTextContent("Nothing due today");
     expect(within(table).getAllByRole("columnheader").map((h) => h.textContent)).toEqual([
       "Advisor",

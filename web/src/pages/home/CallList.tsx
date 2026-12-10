@@ -14,7 +14,7 @@
  * calmly and the rest of Home is untouched; a failed re-read keeps the list on screen.
  * Everything shown is plain text from the API (React escapes it); nothing about a lead is logged.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useLocation } from "react-router-dom";
 import { useCallList, useMarkCalled, useRefreshCallLists } from "../../api/callList";
 import { toAppError, type AppError } from "../../api/errors";
@@ -318,6 +318,56 @@ export function refreshWords(nextRefreshAt: string | null, today: string): strin
   return `New work arrives with the next data refresh, on ${shortDay(day)} at ${at}.`;
 }
 
+// ---------------------------------------------------------------------------
+// Making room: every reason shows whole on one line, nothing is ever cut off
+// ---------------------------------------------------------------------------
+
+/**
+ * How much the list shows besides the reason, for the whole table at once:
+ *   full     persona mark and name, last call
+ *   marks    persona as its coloured mark only (the name is its accessible name and tooltip)
+ *   compact  marks, and no "Last call" column (the brief shows the last call)
+ * Rank, lead ID, reason and "Called" always stay.
+ */
+export type Density = "full" | "marks" | "compact";
+const NEXT_DENSITY: Record<Density, Density | null> = { full: "marks", marks: "compact", compact: null };
+
+/** Does a reason (or, at "full", a persona name) need more room than its column gives? CSS px both. */
+export function tableOverflows(table: HTMLElement, density: Density): boolean {
+  const sel = density === "full" ? "td.cl-w, td.cl-pe" : "td.cl-w";
+  return Array.from(table.querySelectorAll<HTMLElement>(sel)).some((c) => c.scrollWidth > c.clientWidth + 1);
+}
+
+/**
+ * The density for the table in `el`: start at "full" whenever the list or the room changes (the
+ * brief opening, the window resizing), then step down, before paint, while any reason would not
+ * fit. It measures the table's own room, not the window, since the brief changes that room.
+ */
+export function useDensity(el: HTMLElement | null, key: unknown): Density {
+  const [density, setDensity] = useState<Density>("full");
+  const [round, setRound] = useState(0);
+  useLayoutEffect(() => {
+    setDensity("full");
+  }, [key, round]);
+  // after the table renders at a density (a new list, a new room, or the step before), measure it
+  useLayoutEffect(() => {
+    const next = NEXT_DENSITY[density];
+    if (el && next && tableOverflows(el, density)) setDensity(next);
+  }, [density, el, key, round]);
+  useEffect(() => {
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let last = -1;
+    const ro = new ResizeObserver((entries) => {
+      const w = Math.round(entries[0]?.contentRect.width ?? 0);
+      if (last >= 0 && w !== last) setRound((r) => r + 1);
+      last = w;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [el]);
+  return density;
+}
+
 export function CallListCard({
   link,
   pa,
@@ -342,10 +392,12 @@ export function CallListCard({
   const paused = useWritesPaused();
   const { names } = usePersonaNames();
 
+  const [tableEl, setTableEl] = useState<HTMLDivElement | null>(null);
   const shownQ = showAll && full.data ? full : capped;
   const data: CallList | undefined = shownQ.data;
   const rows = useMemo(() => data?.rows ?? [], [data]);
   const ids = useMemo(() => rows.map((r) => r.lead_id), [rows]);
+  const density = useDensity(tableEl, rows);
 
   const { report } = link;
   useEffect(() => {
@@ -394,13 +446,14 @@ export function CallListCard({
 
   const groups = groupRows(rows);
   const markable = rows.some((r) => canTick(r, myPersonId));
-  const cols = markable ? 6 : 5;
+  const lastCol = density !== "compact";
+  const cols = 4 + (lastCol ? 1 : 0) + (markable ? 1 : 0);
   const more = data.total - rows.length;
 
   return card(
     <>
-      <div className="tw cl">
-        <table className="dt cl-t">
+      <div className="tw cl" ref={setTableEl}>
+        <table className={`dt cl-t d-${density}`} data-density={density}>
           <caption className="vh">{title}</caption>
           <thead>
             <tr>
@@ -413,11 +466,13 @@ export function CallListCard({
               </th>
               <th scope="col">Why call now</th>
               <th scope="col" className="cl-pe">
-                Persona
+                {density === "full" ? "Persona" : <span className="vh">Persona</span>}
               </th>
-              <th scope="col" className="cl-d">
-                Last call
-              </th>
+              {lastCol ? (
+                <th scope="col" className="cl-d">
+                  Last call
+                </th>
+              ) : null}
               {markable ? (
                 <th scope="col" className="cl-act">
                   <span className="vh">Mark as called</span>
@@ -440,6 +495,7 @@ export function CallListCard({
                   names={names}
                   on={link.openId === r.lead_id}
                   column={markable}
+                  density={density}
                   canMark={canTick(r, myPersonId)}
                   paused={paused}
                   link={link}
@@ -533,17 +589,29 @@ function RowPersona({ row, names }: { row: CallListRow; names: Map<string, strin
   return <PersonaCell code={row.persona_code} suggested={row.persona_suggested} names={names} />;
 }
 
+/** The persona as its coloured mark only; its name is the accessible name and the tooltip. */
+function PersonaMarkOnly({ row, label }: { row: CallListRow; label: string }) {
+  const prov = row.persona_code === "PROV" && !!row.persona_suggested;
+  return (
+    <span className={prov ? "cl-pm low" : "cl-pm"} role="img" aria-label={label} title={label}>
+      <PersonaMark code={prov ? row.persona_suggested : row.persona_code} />
+    </span>
+  );
+}
+
 function CallRow({
   row,
   today,
   names,
   on,
   column,
+  density,
   canMark,
   paused,
   link,
 }: {
   row: CallListRow;
+  density: Density;
   today: string;
   names: Map<string, string>;
   on: boolean;
@@ -573,13 +641,11 @@ function CallRow({
           {id}
         </button>
       </th>
-      <td className="cl-w" title={reason}>
-        {reason}
-      </td>
+      <td className="cl-w">{reason}</td>
       <td className="cl-pe" title={persona}>
-        <RowPersona row={row} names={names} />
+        {density === "full" ? <RowPersona row={row} names={names} /> : <PersonaMarkOnly row={row} label={persona} />}
       </td>
-      <td className="cl-d">{lastCallText(row, today)}</td>
+      {density !== "compact" ? <td className="cl-d">{lastCallText(row, today)}</td> : null}
       {column ? (
         <td className="cl-act">
           {canMark ? (

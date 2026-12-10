@@ -40,7 +40,7 @@ describe("the pre-call brief", () => {
     await within(panel).findByTestId("brief-lines");
     expect(lines(panel)).toEqual([
       ["Last call", "3 Dec, 18 minutes. Went through fees and the weekend batch; asked for the fee breakup in writing."],
-      ["Open promise", "You promised to send the fee breakup in writing by 7 Dec. It is 2 days overdue."],
+      ["Open promise", "Your promise: send the fee breakup in writing, due 7 Dec. It is 2 days overdue."],
       ["Their words", "“Four years in the same pay band, I can't do a fifth.” “Weekends are the only time I have.”"],
       ["Expect", "Fees. Last time: “It is a big amount to pay at one go.”"],
       ["What worked", `Show the monthly plan beside the raise they are aiming for.${WORKED_NOTE.playbook}`],
@@ -173,13 +173,13 @@ describe("brief lines", () => {
   });
   it("open promise: theirs, due today, not yet due, more than one", () => {
     expect(promiseLine({ made_by: "lead", what: "Decide after the appraisal.", due: "2026-12-09", days_overdue: 0, more: 0 })).toBe(
-      "They said they would decide after the appraisal by 9 Dec. It is due today.",
+      "Their promise: decide after the appraisal, due 9 Dec. It is due today.",
     );
     expect(promiseLine({ made_by: "advisor", what: "share batch dates", due: "2026-12-12", days_overdue: -3, more: 1 })).toBe(
-      "You promised to share batch dates by 12 Dec. +1 more",
+      "Your promise: share batch dates, due 12 Dec. +1 more",
     );
     expect(promiseLine({ made_by: "advisor", what: "call back", due: "2026-12-08", days_overdue: 1, more: 0 })).toBe(
-      "You promised to call back by 8 Dec. It is 1 day overdue.",
+      "Your promise: call back, due 8 Dec. It is 1 day overdue.",
     );
   });
   it("expect: by basis, without a quote, unknown label", () => {

@@ -1,9 +1,9 @@
 /**
  * Today's call list: the reason code and its facts (api.call_list) as the one short sentence a
  * row shows, as TODO_REASON does for the older queue. Every sentence stays under ten words and
- * at most MAX_REASON_CHARS characters, so it fits the list's reason column with the brief open:
- * the fixed words are short ("Overdue promise: ...") and a promise's own words fill what is left,
- * cut at a word with an ellipsis (the brief shows the promise in full). Sentences are plain text;
+ * at most MAX_REASON_CHARS characters, and always shows in full on one line (the list makes room
+ * for it). The fixed words are short ("Your promise overdue: ...") and a promise's own words fill
+ * what is left, cut at a word with an ellipsis (the brief shows the promise in full). Sentences are plain text;
  * React escapes them.
  */
 import type { CallListGroup, CallReasonCode, CallReasonFacts, StatusBucket } from "../api/types";
@@ -78,42 +78,20 @@ function dayWord(on: string, today: string): string {
   return shortDay(on);
 }
 
-const WEEKDAY = new Intl.DateTimeFormat("en-GB", { weekday: "long", timeZone: "UTC" });
-function weekday(on: string): string {
-  return WEEKDAY.format(new Date(`${on.slice(0, 10)}T12:00:00Z`));
-}
-
-function promiseTheirs(f: CallReasonFacts, today: string): string {
-  const due = f.due ?? null;
-  // "They said they would decide by Monday, 7 Dec" while it fits; then without the weekday; then
-  // the shorter "They promised to ... by 7 Dec", cutting their words only when even that is full
-  const datePart = (withDay: boolean) => {
-    if (!due) return "";
-    const rel = dayWord(due, today);
-    if (rel === "today" || rel === "yesterday" || rel === "tomorrow") return ` by ${rel}`;
-    return withDay ? ` by ${weekday(due)}, ${shortDay(due)}` : ` by ${shortDay(due)}`;
-  };
-  const raw = lowerFirst((f.what ?? "").trim().replace(/[.!]+$/, ""));
-  if (!raw) return due ? theirDue(due, today) : "Their promise is due";
-  const shapes: [string, boolean][] = [
-    ["They said they would", true],
-    ["They said they would", false],
-    ["They promised to", false],
-  ];
-  for (const [lead, withDay] of shapes) {
-    const tail = datePart(withDay);
-    const whole = `${lead} ${raw}${tail}`;
-    if (wordCount(whole) <= MAX_REASON_WORDS && whole.length <= MAX_REASON_CHARS) return whole;
-  }
-  const tail = datePart(false);
-  const what = fit(raw, `They promised to${tail}`);
-  return what ? `They promised to ${what}${tail}` : due ? theirDue(due, today) : "Their promise is due";
-}
-
-function theirDue(due: string, today: string): string {
-  const d = daysBetween(due, today);
-  if (d === 0) return "Their promise is due today";
-  return d > 0 ? `Their promise was due ${shortDay(due)}` : `Their promise is due ${shortDay(due)}`;
+/**
+ * A promise reason: "Your promise overdue: send the fee breakup", "Their promise due today: decide
+ * after the appraisal". The promise's own words follow a short label, so any text reads naturally
+ * (no "they would" in front of words that are not a verb phrase). If the words do not fit the
+ * budget they are cut at a word and end in "…" (the brief shows them in full).
+ */
+function promiseReason(whose: "Your" | "Their", f: CallReasonFacts, today: string, mine: "overdue" | "today" | null): string {
+  let state: string;
+  if (mine) state = mine === "today" ? "due today" : "overdue";
+  else if (!f.due) state = "due";
+  else state = daysBetween(f.due, today) > 0 ? "overdue" : daysBetween(f.due, today) === 0 ? "due today" : `due ${shortDay(f.due)}`;
+  const label = `${whose} promise ${state}`;
+  const what = fit(lowerFirst(f.what ?? ""), `${label}:`);
+  return what ? `${label}: ${what}` : whose === "Your" ? `Your promise is ${state}` : `Their promise is ${state}`;
 }
 
 function coldReason(bucket: StatusBucket | null | undefined, days: number | null | undefined): string {
@@ -136,17 +114,13 @@ export function reasonText(
 ): string {
   const f = facts ?? {};
   switch (reason) {
-    // the promise's own words are what tells two rows apart, so the fixed words stay short
-    case "promise_mine_overdue": {
-      const what = fit(lowerFirst(f.what ?? ""), "Overdue promise:");
-      return what ? `Overdue promise: ${what}` : "Your promise is overdue";
-    }
-    case "promise_mine_today": {
-      const what = fit(lowerFirst(f.what ?? ""), "Promise due today:");
-      return what ? `Promise due today: ${what}` : "Your promise is due today";
-    }
+    // the promise's own words are what tells two rows apart, so the label in front stays short
+    case "promise_mine_overdue":
+      return promiseReason("Your", f, today, "overdue");
+    case "promise_mine_today":
+      return promiseReason("Your", f, today, "today");
     case "promise_theirs_due":
-      return promiseTheirs(f, today);
+      return promiseReason("Their", f, today, null);
     case "callback_asked":
       if (!f.on) return "Asked to be called back";
       if (f.on === today) return "Asked to be called back today";

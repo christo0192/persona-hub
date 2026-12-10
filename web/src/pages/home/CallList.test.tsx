@@ -1,12 +1,11 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { AppError } from "../../api/errors";
 import type { CallList } from "../../api/types";
 import { CL_BRIEF, CL_NONE, CL_PERSONAS, CL_ROWS, CL_TWO, clList, clListAll } from "../../test/callListFixtures";
 import { fakeApi, renderApp, type Handlers } from "../../test/fakes";
 import { groupRows, lastCallText, refreshWords, shownWords } from "./CallList";
 import { wordCount } from "../../lib/callReasons";
-import { longestReason } from "../../test/longestReasons";
 
 beforeAll(() => {
   window.matchMedia ??= ((q: string) => ({
@@ -56,8 +55,8 @@ describe("today's call list", () => {
     const heads = Array.from(card().querySelectorAll("tr.grp th")).map((th) => th.textContent);
     expect(heads).toEqual(["Promises", "Asked to be called", "Buying signals", "New leads", "Going cold"]);
     expect(dataRows().map((r) => r.cells[0]?.textContent)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]);
-    expect(rowFor("SYN-000301")).toHaveTextContent("Overdue promise: send the fee breakup");
-    expect(rowFor("SYN-000302")).toHaveTextContent("They said they would decide by Monday, 7 Dec");
+    expect(rowFor("SYN-000301")).toHaveTextContent("Your promise overdue: send the fee breakup");
+    expect(rowFor("SYN-000302")).toHaveTextContent("Their promise overdue: decide");
     expect(rowFor("SYN-000312")).toHaveTextContent("Tried 11:40 today");
     expect(rowFor("SYN-000307")).toHaveTextContent("Not analysed yet");
     expect(rowFor("SYN-000307")).toHaveTextContent("No call yet");
@@ -73,18 +72,6 @@ describe("today's call list", () => {
       expect(tr.querySelector(".cs, br, p, div")).toBeNull();
       expect(wordCount(tr.querySelector(".cl-w")?.textContent ?? "")).toBeLessThan(10);
     }
-  });
-
-  it("keeps the whole reason and persona in the cells' titles (the columns may end them in an ellipsis)", async () => {
-    home({ call_list: () => clList([{ ...CL_ROWS[0]!, facts: { what: longestReason("promise_mine_overdue").facts.what } }, ...CL_ROWS.slice(1)]) });
-    await loaded();
-    const cell = rowFor("SYN-000301")!.querySelector("td.cl-w")!;
-    expect(cell).toHaveAttribute("title", longestReason("promise_mine_overdue").text);
-    expect(cell.textContent).toBe(longestReason("promise_mine_overdue").text);
-    expect(rowFor("SYN-000301")!.querySelector("td.cl-pe")).toHaveAttribute("title", "Pay-gap climber");
-    expect(rowFor("SYN-000310")!.querySelector("td.cl-pe")).toHaveAttribute("title", "Pay-gap climber, provisional");
-    // the fixed-width columns are named, so the reason is the one that gives way
-    expect(Array.from(card().querySelectorAll("thead th")).map((th) => th.className)).toEqual(["cl-rk", "cl-id", "", "cl-pe", "cl-d", "cl-act"]);
   });
 
   it("shows the first 12 and the rest behind 'Show N more'", async () => {
@@ -338,6 +325,76 @@ describe("today's call list", () => {
     await loaded();
     expect(card().querySelector(".cl-w b")).toBeNull();
     expect(card()).toHaveTextContent("<b>send</b> it");
+  });
+});
+
+describe("making room: nothing is cut off, the whole table steps down", () => {
+  /**
+   * jsdom does no layout, so the room each column gives is stubbed: a reason needs NEED px and its
+   * column gives ROOM[density] px (read from the table's data-density). A persona name always fits.
+   */
+  const NEED = 400;
+  function stubRoom(room: Record<string, number>) {
+    const table = (el: Element) => el.closest("table")?.getAttribute("data-density") ?? "full";
+    Object.defineProperty(HTMLElement.prototype, "scrollWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.matches("td.cl-w") ? NEED : this.matches("td.cl-pe") ? 100 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.matches("td.cl-w") ? (room[table(this)] ?? 0) : this.matches("td.cl-pe") ? 100 : 0;
+      },
+    });
+  }
+  afterEach(() => {
+    delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollWidth;
+    delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientWidth;
+  });
+
+  it("shows persona names and the last call when every reason fits", async () => {
+    stubRoom({ full: 500, marks: 600, compact: 700 });
+    home();
+    await loaded();
+    const t = card().querySelector("table")!;
+    expect(t).toHaveAttribute("data-density", "full");
+    expect(within(rowFor("SYN-000301")!).getByText("Pay-gap climber")).toBeInTheDocument();
+    expect(within(card()).getAllByRole("columnheader").map((h) => h.textContent)).toEqual(["#Rank", "Lead ID", "Why call now", "Persona", "Last call", "Mark as called"]);
+  });
+
+  it("shows the persona as its mark only, named for screen readers and in its tooltip, when a reason needs the room", async () => {
+    stubRoom({ full: 300, marks: 450, compact: 700 });
+    home();
+    await loaded();
+    await waitFor(() => expect(card().querySelector("table")).toHaveAttribute("data-density", "marks"));
+    const mark = within(rowFor("SYN-000301")!).getByRole("img", { name: "Pay-gap climber" });
+    expect(mark).toHaveAttribute("title", "Pay-gap climber");
+    expect(within(rowFor("SYN-000310")!).getByRole("img", { name: "Pay-gap climber, provisional" })).toHaveClass("low");
+    expect(within(rowFor("SYN-000307")!).getByRole("img", { name: "Not analysed yet" })).toBeInTheDocument();
+    expect(within(rowFor("SYN-000301")!).queryByText("Pay-gap climber")).not.toBeInTheDocument();
+    // the column keeps its name for screen readers; "Last call" stays
+    expect(within(card()).getAllByRole("columnheader").map((h) => h.textContent)).toEqual(["#Rank", "Lead ID", "Why call now", "Persona", "Last call", "Mark as called"]);
+    expect(rowFor("SYN-000301")).toHaveTextContent("3 Dec");
+    // the whole table steps together: every row has the same cells
+    for (const tr of dataRows()) expect(tr.cells).toHaveLength(6);
+  });
+
+  it("drops the 'Last call' column when marks alone are not enough; rank, lead ID, reason and 'Called' stay", async () => {
+    stubRoom({ full: 300, marks: 350, compact: 450 });
+    home();
+    await loaded();
+    await waitFor(() => expect(card().querySelector("table")).toHaveAttribute("data-density", "compact"));
+    expect(within(card()).getAllByRole("columnheader").map((h) => h.textContent)).toEqual(["#Rank", "Lead ID", "Why call now", "Persona", "Mark as called"]);
+    for (const tr of dataRows()) expect(tr.cells).toHaveLength(5);
+    const r = rowFor("SYN-000301")!;
+    expect(r).toHaveTextContent("1");
+    expect(within(r).getByRole("button", { name: "Brief for lead SYN-000301" })).toBeInTheDocument();
+    expect(r).toHaveTextContent("Your promise overdue: send the fee breakup");
+    expect(within(r).getByRole("button", { name: "Mark lead SYN-000301 as called today" })).toBeInTheDocument();
+    expect(within(r).getByRole("img", { name: "Pay-gap climber" })).toBeInTheDocument();
+    expect(card().querySelector("tr.grp th")).toHaveAttribute("colspan", "5");
   });
 });
 

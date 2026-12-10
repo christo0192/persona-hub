@@ -4,9 +4,9 @@
 
 /* ---------- the list: one line per lead, five plain groups ----------
    Fixed columns, so no text can widen the table: rank, lead ID, persona, last call and "Called"
-   have set widths; the reason takes the rest and, if it is ever longer than that, ends in an
-   ellipsis (the full sentence is the cell's title, and the brief shows the promise in full).
-   A very long persona name ends the same way. The table never scrolls sideways. */
+   have set widths and the reason takes the rest. Nothing is ever cut off: when a reason (or a
+   persona name) needs more room, the whole table steps down (CallList.tsx useDensity): first the
+   persona shows as its mark only, then the "Last call" column goes. */
 .cl .dt{table-layout:fixed}
 .cl .dt th,.cl .dt td{padding-left:10px;padding-right:10px}
 .cl .dt tr>:first-child{padding-left:var(--pad)}
@@ -24,11 +24,8 @@
 .cl .dt .cl-pe{width:236px}
 .cl .dt .cl-d{width:136px}
 .cl .dt .cl-act{width:88px}
-.cl .dt td.cl-w{overflow:hidden;text-overflow:ellipsis}
-.cl .dt td.cl-pe{overflow:hidden}
-.cl .dt td.cl-pe>.pchip{max-width:100%}
-.cl .dt td.cl-pe .pn{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cl .dt td.cl-pe>span.muted{display:block;overflow:hidden;text-overflow:ellipsis}
+.cl .dt.d-marks .cl-pe,.cl .dt.d-compact .cl-pe{width:52px}
+.cl-pm{display:inline-flex;vertical-align:middle}
 .dt tr.grp>th{padding:14px 16px 6px var(--pad);font-size:var(--fs-xs);line-height:16px;font-weight:500;color:var(--mut);border-bottom:1px solid var(--line);background:none;white-space:nowrap}
 .dt tbody tr.grp:first-child>th{padding-top:8px}
 .cl .dt tbody+tbody tr.grp>th{border-top:1px solid var(--line);padding-top:14px}
@@ -90,5 +87,5 @@
   .dt tr.grp>th::before{content:none}
   .dt td.cl-act{text-align:left}
   .cl .dt .cl-rk,.cl .dt .cl-id,.cl .dt .cl-pe,.cl .dt .cl-d,.cl .dt .cl-act{width:auto}
-  .cl .dt td.cl-w,.cl .dt td.cl-pe .pn{overflow:visible;white-space:normal}
+  .cl .dt.d-marks .cl-pe,.cl .dt.d-compact .cl-pe{width:auto}
 }
