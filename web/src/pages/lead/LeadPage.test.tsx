@@ -616,7 +616,7 @@ describe("skill gaps on the lead page", () => {
     fireEvent.click(screen.getByRole("tab", { name: /^Prepare/ }));
     const said = await screen.findByTestId("lead-items");
     expect(said).not.toHaveTextContent("Synthetic assessed line");
-    expect(said).toHaveTextContent("No quoted items yet");
+    expect(said).toHaveTextContent("Nothing said on pains, reasons, outcomes or pay yet");
   });
 });
 

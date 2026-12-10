@@ -3,10 +3,13 @@
  * opens one native radio group:
  *   All dates · M0 · M-1 · M-2 · M-3 and older · No formatted date (only when some lead has none)
  *   · Custom range (native From / To date inputs and Apply)
- * A month chosen by a click, Space or Enter applies at once; a month reached with the arrow keys
- * applies after a short pause, so moving through the options reads the list once, not once per
- * option passed. A custom range applies on Apply (or Enter in a date field). Month names and counts
- * come from the server's options (lead_filter_options.entry_months), never from the browser's clock.
+ * The option chosen shows as checked at once, before the address catches up. A month chosen with a
+ * click or Space applies at once; a month reached with the arrow keys applies after a short pause
+ * (Enter applies it at once), so moving through the options reads the list once, not once per option
+ * passed. A month still waiting is dropped when the panel closes (Escape, a click outside) or the
+ * filter changes from outside (Clear filters, Back). A custom range applies on Apply (or Enter in a
+ * date field). Month names and counts come from the server's options
+ * (lead_filter_options.entry_months), never from the browser's clock.
  */
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import type { EntryMonth, EntryMonthOption, IsoDate, LeadFilters } from "../api/types";
@@ -55,15 +58,18 @@ export function DateRangeFilter({
   const [from, setFrom] = useState(value.entry_from ?? "");
   const [to, setTo] = useState(value.entry_to ?? "");
   const [tried, setTried] = useState(false);
-  // a month reached with the arrow keys, shown as checked while it waits to apply
-  const [pending, setPending] = useState<Choice | null>(null);
+  // the option chosen here, shown as checked until the address names it (or names something else)
+  const [picked, setPicked] = useState<Choice | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // the filter a month reached with the arrow keys will apply
+  const waiting = useRef<EntryFilter | null>(null);
   // set by an arrow key press, read by the change it causes
   const byArrow = useRef(false);
 
   const cancel = () => {
     if (timer.current != null) clearTimeout(timer.current);
     timer.current = null;
+    waiting.current = null;
   };
 
   // nothing applies after the filter is gone
@@ -75,10 +81,18 @@ export function DateRangeFilter({
     setFrom(value.entry_from ?? "");
     setTo(value.entry_to ?? "");
     setTried(false);
-    setPending(null);
+    setPicked(null);
+    cancel();
   }, [value.entry_month, value.entry_from, value.entry_to]);
 
-  const chosen: Choice = custom ? "range" : (pending ?? applied);
+  // closing the panel drops a month that is still waiting (it was never applied)
+  useEffect(() => {
+    if (open || timer.current == null) return;
+    cancel();
+    setPicked(null);
+  }, [open]);
+
+  const chosen: Choice = custom ? "range" : (picked ?? applied);
   const shown = ENTRY_MONTHS.map((code) => options.find((o) => o.code === code)).filter(
     (o): o is EntryMonthOption => !!o && (o.code !== "none" || o.leads > 0 || value.entry_month === "none"),
   );
@@ -97,23 +111,32 @@ export function DateRangeFilter({
     byArrow.current = false;
     cancel();
     if (c === "range") {
-      setPending(null);
+      setPicked(null);
       setCustom(true);
       return;
     }
     setCustom(false);
+    setPicked(c);
     const next: EntryFilter = c === "all" ? {} : { entry_month: c };
     if (!delayed) {
-      setPending(null);
       onChange(next);
       return;
     }
-    setPending(c);
+    waiting.current = next;
     timer.current = setTimeout(() => {
       timer.current = null;
-      setPending(null);
+      waiting.current = null;
       onChange(next);
     }, ARROW_APPLY_MS);
+  };
+
+  /** Enter on a month still waiting applies it now. */
+  const applyWaiting = () => {
+    const next = waiting.current;
+    if (!next) return false;
+    cancel();
+    onChange(next);
+    return true;
   };
 
   const apply = () => {
@@ -147,6 +170,7 @@ export function DateRangeFilter({
         checked={chosen === c}
         onKeyDown={(e) => {
           byArrow.current = ARROWS.has(e.key);
+          if (e.key === "Enter" && applyWaiting()) e.preventDefault();
         }}
         onChange={() => pick(c)}
         aria-label={count != null ? `${text}, ${fmt(count)} ${pl(count, "lead")}` : undefined}

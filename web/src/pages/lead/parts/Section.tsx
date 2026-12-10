@@ -3,7 +3,25 @@
  * it, an optional right-hand slot (filters, a note) and a one-line sub line under the heading.
  * `flush` lets a table or a list of rows run edge to edge.
  */
-import { forwardRef, useId, type ReactNode } from "react";
+import { forwardRef, useEffect, useId, useRef, type ReactNode } from "react";
+
+/**
+ * A heading that can be jumped to from another tab: when `active`, it is scrolled into view (the
+ * page's scroll padding keeps it clear of the pinned bar) and takes focus, then `onDone` is called.
+ */
+export function useJumpTarget(active: boolean, onDone: () => void) {
+  const ref = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (!active) return;
+    const h = ref.current;
+    if (h) {
+      h.scrollIntoView?.({ block: "start" });
+      h.focus({ preventScroll: true });
+    }
+    onDone();
+  }, [active, onDone]);
+  return ref;
+}
 
 export const Section = forwardRef<
   HTMLHeadingElement,

@@ -10,7 +10,7 @@ import { AppError } from "../../api/errors";
 import type { OpenLead } from "../../api/types";
 import { writeGate } from "../../state/writeGate";
 import { ME, fakeApi, renderApp } from "../../test/fakes";
-import { BUSY_PLAYBOOK, busyLead, emptyLead, LABEL_ROWS } from "../../test/leadFixtures";
+import { BUSY_PLAYBOOK, busyLead, emptyLead, LABEL_ROWS, worstLead } from "../../test/leadFixtures";
 
 beforeAll(() => {
   window.matchMedia ??= ((q: string) => ({
@@ -57,7 +57,7 @@ describe("the busy lead: nothing is left out", () => {
     expect(within(said).getAllByTestId("ev-tag").length).toBeGreaterThan(0);
     const holding = screen.getByTestId("ne-summary");
     expect(holding).toHaveTextContent("Fee too high for the current budget");
-    expect(holding).toHaveTextContent("3 quotes");
+    expect(holding).toHaveTextContent("3 items of evidence");
     expect(within(holding).getByRole("link", { name: /Evidence in Coaching/ })).toHaveAttribute("href", "/leads/SYN-000301?tab=coaching");
     expect(await screen.findByTestId("playbook")).toHaveTextContent("Start from the lead's current work");
   });
@@ -119,7 +119,7 @@ describe("the tabs", () => {
     await screen.findByTestId("tab-prepare");
     expect(tab(/^Prepare/)).toHaveAccessibleName("Prepare 3 open promises");
     expect(tab(/^Objections/)).toHaveAccessibleName("Objections and questions 22 items");
-    expect(tab(/^Calls/)).toHaveAccessibleName("Calls 6 of 15 dialled");
+    expect(tab(/^Calls/)).toHaveAccessibleName("Calls 15 dialled");
     expect(tab(/^Coaching/)).toHaveAccessibleName("Coaching 10 items");
     expect(tab(/^Facts/)).toHaveAccessibleName("Facts and activity 14+ entries");
   });
@@ -358,5 +358,102 @@ describe("the quiet states", () => {
     expect(await screen.findByTestId("ne-summary")).toHaveTextContent("This assessment is from an earlier read.");
     fireEvent.click(tab(/^Coaching/));
     expect(await screen.findByTestId("ne-stale")).toBeInTheDocument();
+  });
+});
+
+describe("whose words they are", () => {
+  it("objection and question rows say when the words are the advisor's, and draw them as the advisor's", async () => {
+    openLead(busyLead(), "?tab=objections");
+    const rows = await screen.findAllByTestId("objection-row");
+    await waitFor(() => expect(rows.find((r) => r.textContent?.includes("Wants a free trial"))).toBeTruthy());
+    const trial = rows.find((r) => r.textContent?.includes("Wants a free trial"))!;
+    expect(trial).toHaveTextContent("Said by the advisor“Can I sit in one class first before paying?”");
+    expect(trial.querySelector(".aw")).not.toBeNull();
+    expect(trial.querySelector(".lw")).toBeNull();
+    const notice = rows.find((r) => r.textContent?.includes("Notice period too long"))!;
+    expect(notice).toHaveTextContent("Advisor's summary, confirmed by the lead“I have a ninety-day notice");
+    expect(notice.querySelector(".aw")).not.toBeNull();
+    const fee = rows.find((r) => r.textContent?.includes("Fee too high"))!;
+    expect(fee.querySelector(".lw")).not.toBeNull();
+    const questions = screen.getAllByTestId("question-row");
+    expect(questions.find((q) => q.textContent?.includes("Advisor's summary, confirmed by the lead"))).toHaveTextContent("sessions are recorded");
+    expect(questions.find((q) => q.textContent?.includes("Said by the advisor"))).toHaveTextContent("share your profile");
+  });
+
+  it("the analysis' own words, where nothing was quoted, are plain text without quote marks, on every tab", async () => {
+    openLead(busyLead(), "?tab=objections");
+    const job = (await screen.findAllByTestId("objection-row")).find((r) => r.textContent?.includes("Worried that even product roles are being cut"))!;
+    expect(job.querySelector(".anl")).toHaveTextContent(/^Worried that even product roles are being cut$/);
+    expect(job.querySelector(".lw, .aw")).toBeNull();
+    expect(job).not.toHaveTextContent("“");
+    const ask = screen.getAllByTestId("question-row").find((r) => r.textContent?.includes("Asked whether the price can be negotiated"))!;
+    expect(ask.querySelector(".anl")).not.toBeNull();
+    expect(ask).not.toHaveTextContent("“");
+    fireEvent.click(tab(/^Prepare/));
+    const outcomes = await screen.findByTestId("items-outcome");
+    const band = within(outcomes).getByText("Wants to reach the next salary band and would count that as worth it");
+    expect(band).toHaveClass("anl");
+    expect(band.closest("li")).not.toHaveTextContent("“Wants");
+    fireEvent.click(tab(/^Coaching/));
+    const lead = within(await screen.findByTestId("ne-ev-lead")).getByText("Layoffs on the lead's floor");
+    expect(lead).toHaveClass("anl");
+    const gap = within(screen.getByTestId("lead-gaps")).getByText("Gets stuck in system design rounds");
+    expect(gap).toHaveClass("anl");
+  });
+});
+
+describe("a call the dial rows leave out", () => {
+  it("keeps its own block with its summary and everything said on it", async () => {
+    openLead(worstLead(), "?tab=calls");
+    const left = await screen.findByTestId("calls-unlisted");
+    const call = within(left).getByTestId("unlisted-call");
+    expect(call).toHaveAttribute("aria-label", "Call 123");
+    expect(call).toHaveTextContent("Fee and EMI dominated");
+    expect(within(call).getAllByTestId("on-call")).toHaveLength(8);
+    expect(call).toHaveTextContent("min 121.25");
+    expect(screen.queryByTestId("calls-orphan")).not.toBeInTheDocument();
+  });
+});
+
+describe("moving between tabs", () => {
+  it("ArrowLeft on the first tab selects the last one and writes it in the address", async () => {
+    const { router } = openLead(busyLead());
+    await screen.findByTestId("tab-prepare");
+    fireEvent.keyDown(tab(/^Prepare/), { key: "ArrowLeft" });
+    await screen.findByTestId("tab-facts");
+    expect(tab(/^Facts/)).toHaveAttribute("aria-selected", "true");
+    expect(router.state.location.search).toBe("?tab=facts");
+  });
+
+  it("keys pressed before the address catches up are not lost", async () => {
+    const { router } = openLead(busyLead(), "?tab=facts");
+    await screen.findByTestId("tab-facts");
+    // three keys in one go: Facts -> Prepare (wraps) -> Facts (wraps back) -> Coaching
+    act(() => {
+      fireEvent.keyDown(tab(/^Facts/), { key: "ArrowRight" });
+      fireEvent.keyDown(tab(/^Prepare/), { key: "ArrowLeft" });
+      fireEvent.keyDown(tab(/^Facts/), { key: "ArrowLeft" });
+    });
+    await screen.findByTestId("tab-coaching");
+    await waitFor(() => expect(router.state.location.search).toBe("?tab=coaching"));
+  });
+
+  it("Evidence in Coaching opens Coaching with focus on the full assessment", async () => {
+    const { router } = openLead(busyLead());
+    const link = await screen.findByTestId("to-coaching");
+    fireEvent.click(link);
+    await screen.findByTestId("tab-coaching");
+    expect(router.state.location.search).toBe("?tab=coaching");
+    expect(router.state.historyAction).toBe("PUSH");
+    const heading = within(screen.getByTestId("not-enrolled")).getByRole("heading", { name: "What is holding this lead back" });
+    await waitFor(() => expect(heading).toHaveFocus());
+  });
+
+  it("one state, one word: the holding-back side reads the same in the tile, the summary and Coaching", async () => {
+    openLead(busyLead());
+    expect(await screen.findByTestId("tile-holding")).toHaveTextContent("Both sides");
+    expect(screen.getByTestId("ne-summary")).toHaveTextContent("Both sides");
+    fireEvent.click(tab(/^Coaching/));
+    expect(await screen.findByTestId("ne-side")).toHaveTextContent("Both sides");
   });
 });

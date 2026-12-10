@@ -23,16 +23,26 @@
 .lead-page .cb-f dt{font-size:var(--fs-xs);line-height:16px;color:var(--mut)}
 .lead-page .cb-f dd{font-weight:600;line-height:20px;overflow-wrap:anywhere}
 .lead-page .cb-f dd .sw{font-weight:500}
+/* narrower screens (under 1280 real px): each fact on one line, label then value, so the pinned bar
+   stays low; nothing is shortened, the facts wrap to a second line when they must */
+@media (max-width:1599px){
+  .lead-page .cb{gap:4px 20px;padding:8px var(--pad)}
+  .lead-page .cb-f{flex-direction:row;flex-wrap:wrap;align-items:baseline;gap:0 6px}
+  .lead-page .cb-f dt{line-height:20px}
+  .lead-page .lead-tabs .tab{min-height:40px;padding:6px 12px}
+}
 /* the open promises: amber, red when one is overdue */
-.lead-page .pa{display:flex;flex-wrap:wrap;align-items:center;gap:6px 20px;padding:8px var(--pad);background:var(--warn-s);border:1px solid var(--line);border-top:0}
+/* the count on the left, the promises and the link flowing on the right: no line for the count alone */
+.lead-page .pa{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start;gap:0 16px;padding:6px var(--pad);background:var(--warn-s);border:1px solid var(--line);border-top:0}
 .lead-page .pa.pa-bad{background:var(--bad-s)}
-.lead-page .pa-h{display:inline-flex;align-items:center;gap:8px;flex:none}
+.lead-page .pa-h{display:inline-flex;align-items:center;gap:8px;min-height:28px}
+.lead-page .pa-r{display:flex;flex-wrap:wrap;align-items:center;gap:0 20px;min-width:0}
 .lead-page .pa-h b{font-weight:600}
 .lead-page .pa-warn .pa-h .ic{color:var(--warn-t)}
 .lead-page .pa-bad .pa-h .ic{color:var(--bad-t)}
 /* the items flow on the same lines as the count and the link */
 .lead-page .pa-l{display:contents}
-.lead-page .pa-i{display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px 8px;min-width:0}
+.lead-page .pa-i{display:inline-flex;flex-wrap:wrap;align-items:center;gap:0 8px;min-width:0;min-height:28px}
 .lead-page .pa-w{font-weight:600;overflow-wrap:anywhere}
 .lead-page .pa-m{font-size:var(--fs-xs);line-height:16px;color:var(--tx2)}
 .lead-page .pa-go{display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:0;border:0;background:none;cursor:pointer;font:inherit;font-weight:600}
@@ -86,6 +96,9 @@
 .lead-page .sw-bad>i{background:var(--bad)}
 .lead-page .sw-warn>i{background:var(--warn)}
 .lead-page .sw-ok>i{background:var(--ok)}
+/* Bold: an amber dot on the red alert band is under 3:1 against it, so it gets an inner ring in the
+   amber text colour (6.4:1 there); same size, same hue */
+:root[data-finish=bold] .lead-page .pa-bad .sw-warn>i{box-shadow:inset 0 0 0 1.5px var(--warn-t)}
 .lead-page .sw-ring>i{background:transparent;border:2px solid var(--mut)}
 .lead-page .sw-tag{padding:0 8px;border-radius:var(--r-tag)}
 .lead-page .sw-tag.sw-bad{background:var(--bad-s);color:var(--bad-t)}
@@ -98,6 +111,9 @@
 .lead-page .tg-ev .ic{color:var(--bad-t)}
 .lead-page .cat{font-weight:600;color:var(--tx);overflow-wrap:anywhere}
 .lead-page .cat.cat-none{font-weight:400;color:var(--mut)}
+/* the analysis own words where nothing was quoted: plain text, no quote marks or rule */
+.lead-page .anl{color:var(--tx);overflow-wrap:anywhere}
+.lead-page .il .anl{grid-column:1 / -1}
 
 /* ---------- words people said: the lead's in a quote block, the advisor's with a dotted rule ---------- */
 .lead-page .said{display:flex;flex-direction:column;gap:2px;min-width:0}
@@ -107,8 +123,12 @@
 .lead-page .aw-q{color:var(--tx2);overflow-wrap:anywhere}
 .lead-page .spk{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:2px 12px;margin-bottom:3px}
 /* call, date and minute: three aligned columns */
-.lead-page .cref{display:inline-grid;grid-template-columns:minmax(52px,auto) minmax(46px,auto) minmax(50px,auto);gap:0 6px;font-size:var(--fs-xs);line-height:20px;color:var(--tx2);white-space:nowrap;font-variant-numeric:tabular-nums}
+.lead-page .cref{display:inline-grid;grid-template-columns:repeat(3,max-content);gap:0 6px;font-size:var(--fs-xs);line-height:20px;color:var(--tx2);white-space:nowrap;font-variant-numeric:tabular-nums}
 .lead-page .cref b{font-weight:600;color:var(--tx)}
+/* fixed minimum widths keep the three columns aligned down a list; longer values widen them */
+.lead-page .cref>:nth-child(1){min-width:52px}
+.lead-page .cref>:nth-child(2){min-width:46px}
+.lead-page .cref>:nth-child(3){min-width:50px}
 .lead-page a.cref-l,.lead-page a.cref-l b{color:var(--link)}
 .lead-page .ci-m{font-size:var(--fs-xs);line-height:20px;color:var(--tx2);white-space:nowrap;font-variant-numeric:tabular-nums;text-align:right}
 
@@ -179,10 +199,13 @@
 .lead-page .rep{color:var(--mut)}
 .lead-page .tile-pc{display:flex;align-items:flex-start;gap:8px;font-weight:500;overflow-wrap:anywhere}
 .lead-page .tile-pc .pmark{margin-top:0}
-.lead-page .story-p{display:flex;flex-direction:column;gap:10px;max-width:80ch;color:var(--tx)}
+/* the story fills its card: one column of readable lines, two side by side when the card is wide */
+.lead-page .story-p{columns:auto 36em;column-gap:40px;color:var(--tx)}
+.lead-page .story-p>p{break-inside:avoid}
+.lead-page .story-p>p+p{margin-top:10px}
 .lead-page .chg{margin-top:14px;padding:10px 14px;border-left:3px solid var(--tab);border-radius:var(--r-ctl);background:var(--s2)}
 .lead-page .chg h3{font-size:13px;line-height:20px;font-weight:600;color:var(--tx);margin-bottom:2px}
-.lead-page .chg p{max-width:80ch}
+.lead-page .chg p{max-width:none}
 .lead-page .cbc li{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 16px;padding:8px 0;border-top:1px solid var(--line)}
 .lead-page .cbc li:first-child{border-top:0;padding-top:0}
 .lead-page .ins{display:grid;grid-template-columns:minmax(0,1fr);gap:22px 32px}
@@ -219,13 +242,15 @@
 .lead-page .cr.s-ok{box-shadow:inset 4px 0 0 var(--ok)}
 .lead-page .cr.s-neu{box-shadow:inset 4px 0 0 var(--line2)}
 .lead-page .cr-orph{border-top:1px solid var(--line)}
+.lead-page .crs-un{border-top:1px solid var(--line)}
+.lead-page .crs-h{padding:10px var(--pad) 0;font-size:13px;line-height:20px;font-weight:600;color:var(--tx2)}
 .lead-page .cm{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0}
 .lead-page .cm-no{font-size:17px;line-height:24px;font-weight:600;overflow-wrap:anywhere}
 .lead-page .cm-d{font-weight:600}
 .lead-page .cm-x{font-size:13px;line-height:20px;color:var(--tx2);overflow-wrap:anywhere}
 .lead-page .cb-body{min-width:0}
 .lead-page .csum{max-width:80ch;margin-bottom:12px}
-.lead-page .ci li{display:grid;grid-template-columns:84px minmax(0,1fr) 56px auto;gap:2px 10px;align-items:start;padding:5px 0;border-bottom:1px solid var(--line);font-size:13px;line-height:20px;break-inside:avoid}
+.lead-page .ci li{display:grid;grid-template-columns:84px minmax(0,1fr) minmax(56px,max-content) auto;gap:2px 10px;align-items:start;padding:5px 0;border-bottom:1px solid var(--line);font-size:13px;line-height:20px;break-inside:avoid}
 .lead-page .ci .k{display:flex;align-items:center;gap:6px;font-size:var(--fs-xs);line-height:20px;font-weight:600;color:var(--tx2)}
 .lead-page .ci .k i{flex:none;width:8px;height:8px;border-radius:2px;background:var(--bar2)}
 .lead-page .ci .k-objection i{background:var(--hi)}
@@ -318,3 +343,8 @@
   .lead-page .il li{grid-template-columns:minmax(0,1fr)}
 }
 @media (max-width:767px){:root:has(.lead-page){scroll-padding-top:12px}}
+/* 768 to 1023 px: the maintenance banner scrolls away there, so the bars sit right under the top bar */
+@media (min-width:768px) and (max-width:1023px){
+  .lead-page .case{top:calc(56px + env(safe-area-inset-top,0px))}
+  :root:has(.lead-page){scroll-padding-top:calc(56px + var(--lead-sticky-h, 0px) + 12px)}
+}

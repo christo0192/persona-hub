@@ -74,6 +74,14 @@ export function CallsTab({
         ) : (
           <p className="muted lx-pad">{empty}</p>
         )}
+        {v.unlisted.length ? (
+          <div className="crs crs-un" data-testid="calls-unlisted">
+            <p className="crs-h">Calls stored for this lead that the dial list leaves out</p>
+            {v.unlisted.map((r) => (
+              <CallBlock key={r.key} row={r} testId="unlisted-call" />
+            ))}
+          </div>
+        ) : null}
         {v.orphan.length ? <Orphans lines={v.orphan} /> : null}
         {v.more || v.latestNote || v.notMarkedShown || note || (!v.complete && data.calls.length >= CALL_LIST_LIMIT) ? (
           <div className="lx-foot lx-notes">
@@ -103,10 +111,10 @@ export function CallsTab({
   );
 }
 
-function CallBlock({ row }: { row: CallRow }) {
+function CallBlock({ row, testId = "dial-row" }: { row: CallRow; testId?: string }) {
   const tone = row.connected ? "ok" : "neu";
   return (
-    <article className={`cr s-${tone}`} data-testid="dial-row" data-kind="call" aria-label={row.callNo != null ? `Call ${row.callNo}` : "Call"}>
+    <article className={`cr s-${tone}`} data-testid={testId} data-kind="call" aria-label={row.callNo != null ? `Call ${row.callNo}` : "Call"}>
       <div className="cm">
         <span className="cm-no">
           {row.callId && row.callNo != null ? (

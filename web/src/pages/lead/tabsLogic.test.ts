@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { LeadDial, LeadItem, ObjectionExchange, OpenLead } from "../../api/types";
-import { BUSY_CALLS, busyLead, emptyLead, LABEL_ROWS } from "../../test/leadFixtures";
+import { BUSY_CALLS, busyLead, emptyLead, LABEL_ROWS, worstLead } from "../../test/leadFixtures";
 import {
   briefTiles,
   callGroups,
@@ -9,6 +9,7 @@ import {
   filterObjections,
   filterQuestions,
   objectionCounts,
+  onCallLines,
   pairObjections,
   parseLeadTab,
   questionRows,
@@ -85,7 +86,8 @@ describe("pairObjections", () => {
     expect(rows[0]).toMatchObject({
       itemId: "o1",
       topic: "OBJ_C01",
-      words: "quote o1",
+      quote: "quote o1",
+      what: null,
       callNo: 1,
       minute: 5,
       paired: true,
@@ -107,13 +109,18 @@ describe("pairObjections", () => {
   it("keeps an exchange with no item: no minute, no tags, its own call number", () => {
     const rows = pairObjections([], [exch("x9", { call_id: "C-OLD", call_no: 7, outcome: null })], callNo);
     expect(rows).toEqual([
-      expect.objectContaining({ itemId: null, topic: "OBJ_C09", words: "exchange quote x9", callNo: 7, minute: null, paired: true, result: null, main: false, provisional: false, evidence: false }),
+      expect.objectContaining({ itemId: null, topic: "OBJ_C09", quote: "exchange quote x9", what: null, callNo: 7, minute: null, paired: true, result: null, main: false, provisional: false, evidence: false }),
     ]);
   });
 
   it("falls back to the exchange's theme and quote when the item has neither", () => {
     const rows = pairObjections([objItem("o1", { category: null, quote: null, what: null })], [exch("o1")], callNo);
-    expect(rows[0]).toMatchObject({ topic: "OBJ_C09", words: "exchange quote o1" });
+    expect(rows[0]).toMatchObject({ topic: "OBJ_C09", quote: "exchange quote o1", what: null });
+    // the analysis words stay apart from the words said
+    const said = pairObjections([objItem("o2", { quote: null, what: "Worried about the fee" })], [exch("o2")], callNo);
+    expect(said[0]).toMatchObject({ quote: "exchange quote o2", what: "Worried about the fee" });
+    const unsaid = pairObjections([objItem("o3", { quote: null, what: "Worried about the fee", source: "advisor_turn" })], [], callNo);
+    expect(unsaid[0]).toMatchObject({ quote: null, what: "Worried about the fee", source: "advisor_turn" });
   });
 
   it("pairs each exchange once when ids repeat, and keeps every row", () => {
@@ -121,6 +128,11 @@ describe("pairObjections", () => {
     expect(rows).toHaveLength(3);
     expect(new Set(rows.map((r) => r.key)).size).toBe(3);
     expect(rows.filter((r) => r.itemId === "d" && r.paired)).toHaveLength(1);
+  });
+
+  it("keeps an exchange whose id names a question, not an objection, as its own row", () => {
+    const rows = pairObjections([objItem("q1", { kind: "question" })], [exch("q1")], callNo);
+    expect(rows).toEqual([expect.objectContaining({ itemId: null, topic: "OBJ_C09", paired: true })]);
   });
 
   it("sorts by result, then the newest call, then the earlier minute", () => {
@@ -321,6 +333,19 @@ describe("callGroups", () => {
     expect(v.orphan).toEqual([]);
   });
 
+  it("keeps a stored call the dial rows leave out, with everything said on it", () => {
+    const w = worstLead();
+    const objs = pairObjections(w.items, w.exchanges, callNumbers(w), evidenceIds(w.not_enrolled));
+    const v = callGroups(w, "all", false, objs, evidenceIds(w.not_enrolled));
+    expect(v.groups.some((g) => g.kind === "call" && g.callNo === 123)).toBe(false);
+    expect(v.unlisted.map((r) => [r.callNo, r.summary?.slice(0, 20), r.lines.length])).toEqual([[123, "Fee and EMI dominate", 8]]);
+    expect(v.unlisted[0]!.lines.find((l) => l.kind === "objection" && l.minute === 121.25)).toBeTruthy();
+    expect(v.orphan).toEqual([]);
+    // every line said on a call is shown once, in a call block, the left-out call or the last group
+    const shown = [...v.groups.flatMap((g) => (g.kind === "call" ? g.lines : [])), ...v.unlisted.flatMap((r) => r.lines), ...v.orphan];
+    expect(shown).toHaveLength(onCallLines(w, objs, evidenceIds(w.not_enrolled)).length);
+  });
+
   it("puts what was said on an unlisted call, or on no call, in a last group", () => {
     const items = [...data.items, { ...data.items[0]!, item_id: "old", call_id: "C-OLD", minute: 4 }, { ...data.items[0]!, item_id: "none", call_id: null, minute: null }];
     const v = callGroups({ ...data, items }, "all", false, objections);
@@ -358,7 +383,7 @@ describe("tabCounts", () => {
     expect(tabCounts(data, objections, { loaded: 14, more: true })).toEqual({
       prepare: { text: "3 open", words: "promises" },
       objections: { text: "22", words: "items" },
-      calls: { text: "6 of 15", words: "dialled" },
+      calls: { text: "15", words: "dialled" },
       coaching: { text: "10", words: "items" },
       facts: { text: "14+", words: "entries" },
     });
@@ -368,11 +393,12 @@ describe("tabCounts", () => {
     expect(tabCounts(data, [], { loaded: 0, more: false })).toEqual({
       prepare: null,
       objections: { text: "0", words: "items" },
-      calls: { text: "0", words: "calls" },
+      calls: { text: "0", words: "dialled" },
       coaching: { text: "0", words: "items" },
       facts: { text: "0", words: "entries" },
     });
-    expect(tabCounts({ ...data, lead: { ...data.lead, calls: 4 } }, [], { loaded: 0, more: false }).calls).toEqual({ text: "0 of 4", words: "dialled" });
+    // without every dial, the stored calls
+    expect(tabCounts({ ...busyLead(), dials: undefined }, [], { loaded: 0, more: false }).calls).toEqual({ text: "6", words: "connected" });
     expect(BUSY_CALLS).toHaveLength(6);
   });
 });

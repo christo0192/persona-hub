@@ -135,6 +135,77 @@ describe("DateRangeFilter", () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  /** A filter whose address lags behind: the parent applies a change only when told to. */
+  function lagging(start: EntryFilter = {}) {
+    const sent: EntryFilter[] = [];
+    let land: (v: EntryFilter) => void = () => undefined;
+    function Harness() {
+      const [value, setValue] = useState<EntryFilter>(start);
+      land = setValue;
+      return <DateRangeFilter options={ENTRY_MONTH_OPTIONS} dates={ENTRY_DATES} value={value} onChange={(next) => sent.push(next)} />;
+    }
+    render(<Harness />);
+    fireEvent.click(screen.getByRole("button", { name: /^Formatted date:/ }));
+    const group = screen.getByRole("group", { name: "Formatted date" });
+    const radio = (name: RegExp | string) => within(group).getByRole("radio", { name });
+    return { sent, radio, land: (v: EntryFilter) => act(() => land(v)) };
+  }
+
+  it("shows the option chosen as checked at once, before the address names it; then the address decides", () => {
+    const { sent, radio, land } = lagging();
+    fireEvent.click(radio(/^M-1,/));
+    expect(sent).toEqual([{ entry_month: "m1" }]);
+    expect(radio(/^M-1,/)).toBeChecked();
+    expect(radio("All dates")).not.toBeChecked();
+    land({ entry_month: "m1" });
+    expect(radio(/^M-1,/)).toBeChecked();
+    // the address ends up somewhere else (Back, a link): it wins
+    land({ entry_month: "m2" });
+    expect(radio(/^M-2,/)).toBeChecked();
+  });
+
+  it("the month the arrow keys are on shows as checked at once; only the list read waits", () => {
+    vi.useFakeTimers();
+    const { sent, radio } = lagging();
+    fireEvent.keyDown(radio("All dates"), { key: "ArrowDown" });
+    fireEvent.click(radio(/^M0,/));
+    expect(radio(/^M0,/)).toBeChecked();
+    expect(sent).toEqual([]);
+    act(() => vi.advanceTimersByTime(ARROW_APPLY_MS));
+    expect(sent).toEqual([{ entry_month: "m0" }]);
+    expect(radio(/^M0,/)).toBeChecked();
+  });
+
+  it("Enter applies a month still waiting at once", () => {
+    vi.useFakeTimers();
+    const { sent, radio } = lagging();
+    fireEvent.keyDown(radio("All dates"), { key: "ArrowDown" });
+    fireEvent.click(radio(/^M0,/));
+    fireEvent.keyDown(radio(/^M0,/), { key: "Enter" });
+    expect(sent).toEqual([{ entry_month: "m0" }]);
+    act(() => vi.advanceTimersByTime(1000));
+    expect(sent).toHaveLength(1);
+  });
+
+  it("drops a month still waiting when the panel closes or the filter changes from outside", () => {
+    vi.useFakeTimers();
+    const { sent, radio, land } = lagging({ entry_month: "m2" });
+    fireEvent.keyDown(radio(/^M-2,/), { key: "ArrowUp" });
+    fireEvent.click(radio(/^M-1,/));
+    fireEvent.keyDown(document, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(1000));
+    expect(sent).toEqual([]);
+    // reopen: the applied month is checked again
+    fireEvent.click(screen.getByRole("button", { name: /^Formatted date:/ }));
+    expect(radio(/^M-2,/)).toBeChecked();
+    fireEvent.keyDown(radio(/^M-2,/), { key: "ArrowUp" });
+    fireEvent.click(radio(/^M-1,/));
+    land({}); // Clear filters
+    act(() => vi.advanceTimersByTime(1000));
+    expect(sent).toEqual([]);
+    expect(radio("All dates")).toBeChecked();
+  });
+
   it("Custom range shows From and To and applies only on Apply or Enter", () => {
     const { sent, button, openPanel } = setup({ entry_month: "m0" });
     const group = openPanel();

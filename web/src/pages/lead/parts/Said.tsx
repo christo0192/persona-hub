@@ -23,6 +23,27 @@ export function AdvisorWords({ text, who = "The advisor said" }: { text: string;
   );
 }
 
+/** The analysis' own words for something nobody was quoted on: plain text, no quote marks. */
+export function AnalysisWords({ text }: { text: string }) {
+  return <p className="anl">{text}</p>;
+}
+
+type ItemSource = "stated" | "confirmed_summary" | "advisor_turn" | "ai_assessed" | null;
+
+/**
+ * An item's words: what was said, verbatim and labelled by who said it (the lead, the advisor's
+ * summary the lead confirmed, or the advisor); or, when nothing was quoted, the analysis' own words
+ * as plain text.
+ */
+export function ItemWords({ quote, what, source }: { quote: string | null; what: string | null; source: ItemSource }) {
+  if (quote) {
+    if (source === "confirmed_summary") return <AdvisorWords text={quote} who="Advisor's summary, confirmed by the lead" />;
+    if (source === "advisor_turn") return <AdvisorWords text={quote} who="Said by the advisor" />;
+    return <LeadWords text={quote} />;
+  }
+  return what ? <AnalysisWords text={what} /> : null;
+}
+
 /** Whose words they are, on one line with where they were said (right). */
 export function Speaker({ who, children }: { who: string; children?: ReactNode }) {
   return (

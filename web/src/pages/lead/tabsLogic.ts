@@ -44,6 +44,9 @@ export const LEAD_TABS: { id: LeadTab; label: string }[] = [
   { id: "facts", label: "Facts and activity" },
 ];
 
+/** A section another tab can send the reader to, with focus on its heading. */
+export type JumpTarget = "promises" | "holding";
+
 /** Tab names of the earlier page, so old links and bookmarks still land somewhere sensible. */
 const LEGACY_TABS: Record<string, LeadTab> = { activity: "facts", overview: "prepare" };
 
@@ -145,8 +148,10 @@ export interface ObjectionRow {
   itemId: string | null;
   /** the taxonomy code of the objection (the item's category, else the exchange's theme) */
   topic: string | null;
-  /** the lead's words */
-  words: string | null;
+  /** the words said, verbatim (the item's quote, else the exchange's) */
+  quote: string | null;
+  /** the analysis' own words, shown only when nothing was quoted */
+  what: string | null;
   callId: string | null;
   callNo: number | null;
   date: string | null;
@@ -187,6 +192,9 @@ export function pairObjections(
   callNo: Map<string, number | null>,
   evidence: Set<string> = new Set(),
 ): ObjectionRow[] {
+  // Each exchange pairs with at most one objection item. A second exchange with the same id, or an
+  // exchange whose id names no objection item (a question, an item past the item limit), keeps a row
+  // of its own: nothing is dropped, at the cost of one more row in the count.
   const byId = new Map<string, ObjectionExchange>();
   for (const x of exchanges) if (!byId.has(x.exchange_id)) byId.set(x.exchange_id, x);
   const used = new Set<ObjectionExchange>();
@@ -201,7 +209,8 @@ export function pairObjections(
       key: `i:${i.item_id}:${n}`,
       itemId: i.item_id,
       topic: i.category ?? x?.objection_theme ?? null,
-      words: i.quote ?? i.what ?? x?.lead_quote ?? null,
+      quote: i.quote ?? x?.lead_quote ?? null,
+      what: i.what,
       callId: i.call_id ?? x?.call_id ?? null,
       callNo: i.call_id ? (callNo.get(i.call_id) ?? x?.call_no ?? null) : (x?.call_no ?? null),
       date: i.call_started_at ?? x?.call_started_at ?? null,
@@ -222,7 +231,8 @@ export function pairObjections(
       key: `x:${x.exchange_id}:${n}`,
       itemId: null,
       topic: x.objection_theme,
-      words: x.lead_quote,
+      quote: x.lead_quote,
+      what: null,
       callId: x.call_id,
       callNo: x.call_id ? (callNo.get(x.call_id) ?? x.call_no) : x.call_no,
       date: x.call_started_at,
@@ -275,7 +285,8 @@ export interface QuestionRow {
   key: string;
   itemId: string;
   topic: string | null;
-  words: string | null;
+  quote: string | null;
+  what: string | null;
   callId: string | null;
   callNo: number | null;
   date: string | null;
@@ -299,7 +310,8 @@ export function questionRows(items: LeadItem[], callNo: Map<string, number | nul
       key: `q:${i.item_id}:${n}`,
       itemId: i.item_id,
       topic: i.category,
-      words: i.quote ?? i.what,
+      quote: i.quote,
+      what: i.what,
       callId: i.call_id,
       callNo: i.call_id ? (callNo.get(i.call_id) ?? null) : null,
       date: i.call_started_at,
@@ -346,13 +358,6 @@ export interface BriefTile {
   persona?: { code: string | null; name: string; provisional: boolean; group: boolean };
   lines: TileLine[];
 }
-
-const TILE_SIDE: Record<string, string> = {
-  lead: "From the lead's side",
-  advisor: "From the advisor's side",
-  both: "Both sides",
-  unclear: "Not clear from the calls",
-};
 
 function promiseTile(data: OpenLead): BriefTile {
   const all = data.promises;
@@ -402,7 +407,7 @@ function holdingTile(data: OpenLead): BriefTile {
   return {
     key: "holding",
     label: "Holding back",
-    state: stateOf(TILE_SIDE[data.not_enrolled.assessment.side] ?? a.side.label, a.side.tone),
+    state: stateOf(a.side.label, a.side.tone),
     lines: [
       { text: "Lead: ", strong: a.leadReason },
       { text: "Advisor: ", strong: a.advisorReason },
@@ -545,6 +550,8 @@ export interface CallsView {
   notMarkedShown: boolean;
   /** what was said on calls that are not listed (older than the calls kept, or with no call) */
   orphan: OnCallLine[];
+  /** stored calls the dial rows leave out (the server caps them), each with what was said on it */
+  unlisted: CallRow[];
 }
 
 function sortLines(lines: OnCallLine[]): OnCallLine[] {
@@ -636,13 +643,30 @@ export function callGroups(
     list.push(l);
     byCall.set(l.callId, list);
   }
-  const known = new Set<string>(data.calls.map((c) => c.call_id));
   const stored = new Map(data.calls.map((c) => [c.call_id, c]));
   const linesOf = (id: string | null) => (id ? sortLines(byCall.get(id) ?? []) : []);
+  const storedRow = (c: LeadCall): CallRow => ({
+    kind: "call",
+    key: `c:${c.call_id}`,
+    callId: c.call_id,
+    callNo: c.call_no,
+    startedAt: c.started_at,
+    durationMs: c.duration_ms,
+    paName: c.pa_name,
+    words: dialCallWords({ kind: "call", call_no: c.call_no, connected: c.connected, duration_ms: c.duration_ms }),
+    connected: c.connected,
+    analysis: analysisOf(c.analysis_state),
+    summary: sum.get(c.call_id) ?? null,
+    lines: linesOf(c.call_id),
+  });
 
   if (dialsComplete(data.dials)) {
     const d = data.dials;
-    for (const r of d.rows) if (r.call_id) known.add(r.call_id);
+    // the calls the dial rows list; a stored call they leave out keeps its own block below them
+    const listed = new Set<string>();
+    for (const r of d.rows) if (r.call_id) listed.add(r.call_id);
+    const unlisted = data.calls.filter((c) => !listed.has(c.call_id));
+    const known = new Set<string>([...listed, ...unlisted.map((c) => c.call_id)]);
     const v = dialListView(d, filter, expanded);
     const groups: (CallRow | AttemptGroup)[] = [];
     let pending: AttemptGroup | null = null;
@@ -686,23 +710,12 @@ export function callGroups(
       latestNote: v.latestNote,
       notMarkedShown: v.notMarkedShown,
       orphan: sortLines(lines.filter((l) => !l.callId || !known.has(l.callId))),
+      unlisted: unlisted.map(storedRow),
     };
   }
 
-  const groups: CallRow[] = data.calls.map((c) => ({
-    kind: "call",
-    key: `c:${c.call_id}`,
-    callId: c.call_id,
-    callNo: c.call_no,
-    startedAt: c.started_at,
-    durationMs: c.duration_ms,
-    paName: c.pa_name,
-    words: dialCallWords({ kind: "call", call_no: c.call_no, connected: c.connected, duration_ms: c.duration_ms }),
-    connected: c.connected,
-    analysis: analysisOf(c.analysis_state),
-    summary: sum.get(c.call_id) ?? null,
-    lines: linesOf(c.call_id),
-  }));
+  const known = new Set<string>(data.calls.map((c) => c.call_id));
+  const groups: CallRow[] = data.calls.map(storedRow);
   return {
     complete: false,
     groups,
@@ -713,6 +726,7 @@ export function callGroups(
     latestNote: null,
     notMarkedShown: false,
     orphan: sortLines(lines.filter((l) => !l.callId || !known.has(l.callId))),
+    unlisted: [],
   };
 }
 
@@ -740,7 +754,8 @@ export function tabCounts(
   return {
     prepare: open > 0 ? { text: `${fmt(open)} open`, words: pl(open, "promise") } : null,
     objections: { text: fmt(objections.length + questions), words: "items" },
-    calls: calls === 0 && data.lead.calls === 0 ? { text: "0", words: "calls" } : { text: `${fmt(calls)} of ${fmt(data.lead.calls)}`, words: "dialled" },
+    // the rows the tab lists: every dial when the dials are complete, else the stored calls
+    calls: dialsComplete(data.dials) ? { text: fmt(data.dials.listed), words: "dialled" } : { text: fmt(calls), words: "connected" },
     coaching: { text: fmt(factors + gaps), words: "items" },
     facts: { text: `${fmt(activity.loaded)}${activity.more ? "+" : ""}`, words: "entries" },
   };
@@ -751,7 +766,7 @@ export function tabCounts(
 // ---------------------------------------------------------------------------
 
 /** Words whose period does not end a sentence. */
-const ABBREVIATIONS = new Set(["dr", "mr", "mrs", "ms", "st", "vs", "etc", "e.g", "i.e", "approx", "jr", "sr", "inc", "ltd"]);
+const ABBREVIATIONS = new Set(["dr", "mr", "mrs", "ms", "st", "vs", "etc", "e.g", "i.e", "approx", "u.s", "u.k", "u.a.e", "jr", "sr", "inc", "ltd"]);
 
 const PARA_SENTENCES = 2;
 const PARA_CHARS = 320;

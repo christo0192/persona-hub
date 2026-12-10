@@ -462,16 +462,6 @@ th[aria-sort] .sortb,th[aria-sort] .sortb .ic{color:var(--tx)}
 .ctx li:last-child{border-bottom:0;padding-bottom:0}
 .ctx .who{font-size:13px;line-height:20px;color:var(--mut)}
 .ctx li.us .who{color:var(--tx2)}
-.tl li{position:relative;display:grid;grid-template-columns:16px minmax(0,1fr);gap:12px;padding-bottom:16px}
-.tl li::before{content:"";position:absolute;left:7.5px;top:24px;bottom:4px;width:1px;background:var(--line)}
-.tl li:last-child{padding-bottom:0}
-.tl li:last-child::before{display:none}
-.tl-i{color:var(--mut);padding-top:2px}
-.tl-i.pr{color:var(--prom-ic)}
-.tl-h{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 12px}
-.tl-h b{font-weight:500}
-.tl-m{font-size:var(--fs-xs);line-height:16px;color:var(--mut)}
-.tl p{margin-top:4px;color:var(--tx2)}
 .play .sect+.sect{margin-top:20px}
 .play .sect>h3{font-size:var(--fs-xs);line-height:16px;color:var(--mut);font-weight:400;margin-bottom:4px}
 .pl-h{display:flex;gap:12px;align-items:flex-start}

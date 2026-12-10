@@ -43,6 +43,7 @@ import {
   tabCounts,
   tabSearch,
   type AnsweredFilter,
+  type JumpTarget,
   type LeadTab,
   type ResultFilter,
 } from "./tabsLogic";
@@ -111,7 +112,14 @@ function LeadError({ error, onRetry, leadId }: { error: AppError; onRetry: () =>
 function LeadRecord({ data }: { data: OpenLead }) {
   const me = useCurrentUser();
   const [search, setSearch] = useSearchParams();
-  const { tab, rewrite } = parseLeadTab(search);
+  const { tab: fromAddress, rewrite } = parseLeadTab(search);
+  const here = search.toString();
+  // A tab chosen here shows at once; the address catches up a moment later (navigation renders as a
+  // transition). Until it does, a second key press must start from the tab now shown, not from the
+  // one the address still names, or it is lost. Once the address changes, the address decides.
+  const [chosen, setChosen] = useState<{ tab: LeadTab; from: string } | null>(null);
+  const tab = chosen && chosen.from === here ? chosen.tab : fromAddress;
+  useEffect(() => setChosen(null), [here]);
   const { lead } = data;
   const canMark = canMarkPromises(me, lead);
   const sub = [lead.role_domain, lead.experience_band, lead.city ? `in ${lead.city}` : null].filter(Boolean).join(", ");
@@ -122,7 +130,7 @@ function LeadRecord({ data }: { data: OpenLead }) {
   const [dialsExpanded, setDialsExpanded] = useState(false);
   const [objFilter, setObjFilter] = useState<ResultFilter>("all");
   const [qFilter, setQFilter] = useState<AnsweredFilter>("all");
-  const [focusPromises, setFocusPromises] = useState(false);
+  const [jump, setJump] = useState<JumpTarget | null>(null);
   const pages = useActivityPages(data);
 
   const evidence = useMemo(() => evidenceIds(data.not_enrolled), [data.not_enrolled]);
@@ -135,34 +143,37 @@ function LeadRecord({ data }: { data: OpenLead }) {
     if (rewrite) setSearch(tabSearch(search, tab), { replace: true });
   }, [rewrite, search, setSearch, tab]);
 
-  const onTab = (id: string, via: TabVia) => {
+  const select = (id: LeadTab, replace: boolean) => {
     if (id === tab) return;
-    setSearch(tabSearch(search, id as LeadTab), { replace: via === "key" });
+    setChosen({ tab: id, from: here });
+    setSearch(tabSearch(search, id), { replace });
   };
+  const onTab = (id: string, via: TabVia) => select(id as LeadTab, via === "key");
 
-  const openPromises = () => {
-    if (tab !== "prepare") setSearch(tabSearch(search, "prepare"));
-    setFocusPromises(true);
+  /** Another tab's section, with focus on its heading ("Open in Prepare", "Evidence in Coaching"). */
+  const goTo = (id: LeadTab, target: JumpTarget) => {
+    select(id, false);
+    setJump(target);
   };
-  const promisesFocused = useCallback(() => setFocusPromises(false), []);
+  const jumped = useCallback(() => setJump(null), []);
 
   // after a switch, a panel that starts above the pinned bar is brought up to just under it
   const shownTab = useRef(tab);
   useEffect(() => {
     if (shownTab.current === tab) return;
     shownTab.current = tab;
-    if (focusPromises) return;
+    if (jump) return;
     const panel = document.getElementById(`lead-tab-panel-${tab}`);
     const bar = document.querySelector<HTMLElement>("[data-testid=case-bar]");
     if (!panel || !bar || getComputedStyle(bar).position !== "sticky") return;
     if (cssRect(panel).top < cssRect(bar).bottom) panel.scrollIntoView?.({ block: "start" });
-  }, [tab, focusPromises]);
+  }, [tab, jump]);
 
   return (
     <div className="lead-page" data-testid="lead-page">
       {/* the actions slot is kept empty on purpose, so actions can be added without moving anything */}
       <PageHeader title={`Lead ${lead.lead_id}`} sub={sub || undefined} crumbs={[{ label: "Leads", to: "/leads" }, { label: `Lead ${lead.lead_id}` }]} actions={<></>} />
-      <CaseBar data={data} onOpenPromises={openPromises}>
+      <CaseBar data={data} onOpenPromises={() => goTo("prepare", "promises")}>
         <Tabs label="Lead" tabs={tabs} selected={tab} onSelect={onTab} idPrefix="lead-tab" className="lead-tabs" />
       </CaseBar>
       <div className="lead-panels">
@@ -174,8 +185,9 @@ function LeadRecord({ data }: { data: OpenLead }) {
             evidence={evidence}
             showClosed={showClosed}
             onShowClosed={setShowClosed}
-            focusPromises={focusPromises}
-            onPromisesFocused={promisesFocused}
+            jump={jump}
+            onJumped={jumped}
+            onJump={goTo}
           />
         </TabPanel>
         <TabPanel id="objections" selected={tab} idPrefix="lead-tab">
@@ -193,7 +205,7 @@ function LeadRecord({ data }: { data: OpenLead }) {
           />
         </TabPanel>
         <TabPanel id="coaching" selected={tab} idPrefix="lead-tab">
-          <CoachingTab data={data} evidence={evidence} />
+          <CoachingTab data={data} evidence={evidence} jump={jump} onJumped={jumped} />
         </TabPanel>
         <TabPanel id="facts" selected={tab} idPrefix="lead-tab">
           <FactsTab data={data} canMark={canMark} pages={pages} />

@@ -597,7 +597,7 @@ export const NOT_ENROLLED_EMPTY = "No assessment yet. It is written when the nex
 export const NOT_ENROLLED_SIDE: Record<NotEnrolledSide, { label: string; tone: Tone; line: string }> = {
   lead: { label: "From the lead's side", tone: "neu", line: "What holds the lead back comes from the lead, not from how the calls went." },
   advisor: { label: "From the advisor's side", tone: "warn", line: "What holds the lead back comes from something the advisor said or did not do." },
-  both: { label: "Both", tone: "warn", line: "Something on the lead's side and something the advisor said or did not do." },
+  both: { label: "Both sides", tone: "warn", line: "Something on the lead's side and something the advisor said or did not do." },
   unclear: { label: "Not clear from the calls", tone: "neu", line: "The calls do not show clearly what holds the lead back." },
 };
 

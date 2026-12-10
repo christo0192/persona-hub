@@ -109,7 +109,7 @@ export function LeadSummary({ data, canMark }: { data: OpenLead; canMark: boolea
   const rows = facts.filter((f): f is Fact => f != null);
 
   return (
-    <Section title="Lead facts" count={rows.length} testId="lead-summary">
+    <Section title="Lead facts" testId="lead-summary">
       <dl className="fg">
         {rows.map((f) => (
           <div key={f.label} data-testid={f.testId}>

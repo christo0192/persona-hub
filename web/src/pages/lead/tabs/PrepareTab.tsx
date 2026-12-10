@@ -2,22 +2,21 @@
  * Prepare (the lead page's first tab): six brief tiles, the promises, then the story so far and
  * what the lead said (left) beside what is holding the lead back and the persona playbook (right).
  */
-import { useEffect, useRef } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { usePersonaNames, useTaxonomyLabels } from "../../../api/queries";
-import type { CardQuote, LeadItem, OpenLead } from "../../../api/types";
+import type { CardQuote, OpenLead } from "../../../api/types";
 import { Icon } from "../../../components/Icon";
 import { PersonaMark } from "../../../components/PersonaMark";
 import { fmt, pl, shortDay, shortDayOf } from "../../../lib/format";
 import { ITEM_KINDS, notEnrolledView, NOT_ENROLLED_EMPTY, storyView } from "../logic";
 import { CallRef } from "../parts/CallRef";
-import { AdvisorWords, LeadWords } from "../parts/Said";
-import { Section } from "../parts/Section";
+import { ItemWords, LeadWords } from "../parts/Said";
+import { Section, useJumpTarget } from "../parts/Section";
 import { ItemTags, StateWord } from "../parts/StateWord";
 import { Topic } from "../parts/Topic";
 import { PersonaPanel } from "../PersonaPanel";
 import { PromisesCard } from "../Promises";
-import { briefTiles, callNumbers, storyParagraphs, tabSearch, type BriefTile, type ObjectionRow, type TileLine } from "../tabsLogic";
+import { briefTiles, callNumbers, storyParagraphs, tabSearch, type BriefTile, type JumpTarget, type LeadTab, type ObjectionRow, type TileLine } from "../tabsLogic";
 
 export const STORY_LABEL = "AI summary of the calls. The quotes below are the evidence.";
 
@@ -28,8 +27,9 @@ export function PrepareTab({
   evidence,
   showClosed,
   onShowClosed,
-  focusPromises,
-  onPromisesFocused,
+  jump,
+  onJumped,
+  onJump,
 }: {
   data: OpenLead;
   canMark: boolean;
@@ -37,20 +37,13 @@ export function PrepareTab({
   evidence: Set<string>;
   showClosed: boolean;
   onShowClosed: (shown: boolean) => void;
-  /** "Open in Prepare" was chosen: bring the promises into view and focus their heading */
-  focusPromises: boolean;
-  onPromisesFocused: () => void;
+  /** a section to bring into view and focus (from "Open in Prepare") */
+  jump: JumpTarget | null;
+  onJumped: () => void;
+  /** go to a section on another tab */
+  onJump: (tab: LeadTab, target: JumpTarget) => void;
 }) {
-  const heading = useRef<HTMLHeadingElement>(null);
-  useEffect(() => {
-    if (!focusPromises) return;
-    const h = heading.current;
-    if (h) {
-      h.scrollIntoView?.({ block: "start" });
-      h.focus({ preventScroll: true });
-    }
-    onPromisesFocused();
-  }, [focusPromises, onPromisesFocused]);
+  const heading = useJumpTarget(jump === "promises", onJumped);
 
   return (
     <div className="lp" data-testid="tab-prepare">
@@ -62,7 +55,7 @@ export function PrepareTab({
           <SaidSection data={data} evidence={evidence} />
         </div>
         <div className="stack">
-          <HoldingBackSummary data={data} />
+          <HoldingBackSummary data={data} onJump={onJump} />
           <PersonaPanel persona={data.persona} calls={data.calls} />
         </div>
       </div>
@@ -216,14 +209,6 @@ function StorySection({ data }: { data: OpenLead }) {
 
 // ---------------------------------------------------------------------------
 
-function ItemWords({ item }: { item: Pick<LeadItem, "quote" | "what" | "source"> }) {
-  const text = item.quote ?? item.what;
-  if (!text) return null;
-  if (item.source === "confirmed_summary") return <AdvisorWords text={text} who="Advisor's summary, confirmed by the lead" />;
-  if (item.source === "advisor_turn") return <AdvisorWords text={text} who="Said by the advisor" />;
-  return <LeadWords text={text} />;
-}
-
 function SaidSection({ data, evidence }: { data: OpenLead; evidence: Set<string> }) {
   const callNo = callNumbers(data);
   const card = data.insight?.card ?? null;
@@ -250,7 +235,7 @@ function SaidSection({ data, evidence }: { data: OpenLead; evidence: Set<string>
                         <ItemTags main={i.is_primary} provisional={i.provisional} evidence={evidence.has(i.item_id)} />
                       </div>
                       <CallRef callNo={i.call_id ? (callNo.get(i.call_id) ?? null) : null} date={i.call_started_at} minute={i.minute} noCall="On a call" />
-                      <ItemWords item={i} />
+                      <ItemWords quote={i.quote} what={i.what} source={i.source} />
                     </li>
                   ))}
                 </ul>
@@ -282,7 +267,7 @@ function SaidSection({ data, evidence }: { data: OpenLead; evidence: Set<string>
           </div>
         </div>
       ) : (
-        <p className="muted">{data.insight ? "No quoted items yet" : "No call has been analysed yet"}</p>
+        <p className="muted">{data.insight ? "Nothing said on pains, reasons, outcomes or pay yet" : "No call has been analysed yet"}</p>
       )}
     </Section>
   );
@@ -290,7 +275,7 @@ function SaidSection({ data, evidence }: { data: OpenLead; evidence: Set<string>
 
 // ---------------------------------------------------------------------------
 
-function HoldingBackSummary({ data }: { data: OpenLead }) {
+function HoldingBackSummary({ data, onJump }: { data: OpenLead; onJump: (tab: LeadTab, target: JumpTarget) => void }) {
   const [search] = useSearchParams();
   const v = notEnrolledView(data.not_enrolled, data.lead);
   if (!v) return null;
@@ -314,20 +299,30 @@ function HoldingBackSummary({ data }: { data: OpenLead }) {
               <span className="side-k">On the lead&apos;s side</span>
               <b className="side-v">{a.leadReason}</b>
               <span className="cs">
-                {fmt(a.leadEvidence.length)} {pl(a.leadEvidence.length, "quote")}
+                {fmt(a.leadEvidence.length)} {pl(a.leadEvidence.length, "item")} of evidence
               </span>
             </div>
             <div className="side">
               <span className="side-k">On the advisor&apos;s side</span>
               <b className="side-v">{a.advisorReason}</b>
               <span className="cs">
-                {fmt(a.advisorEvidence.length)} {pl(a.advisorEvidence.length, "quote")}
+                {fmt(a.advisorEvidence.length)} {pl(a.advisorEvidence.length, "item")} of evidence
               </span>
             </div>
           </div>
           <p className="ailbl">{a.note}</p>
           <p className="mt8">
-            <Link className="lk lk-i" to={{ search: `?${tabSearch(search, "coaching").toString()}` }} data-testid="to-coaching">
+            <Link
+              className="lk lk-i"
+              to={{ search: `?${tabSearch(search, "coaching").toString()}` }}
+              onClick={(e) => {
+                // a plain click switches tab here and moves focus to the full assessment
+                if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                e.preventDefault();
+                onJump("coaching", "holding");
+              }}
+              data-testid="to-coaching"
+            >
               Evidence in Coaching
               <Icon name="arrowR" size={16} />
             </Link>

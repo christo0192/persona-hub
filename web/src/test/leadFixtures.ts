@@ -172,7 +172,8 @@ const MOTIVATIONS = [
 ];
 const OUTCOMES = [
   item("outcome", "OUT_C01", 1, 11, "In two years I see myself running a product area, even a small one."),
-  item("outcome", "OUT_C02", 5, 10.3, "If I get to the next band I will feel it was worth it."),
+  // no quote: only the analysis' own words
+  item("outcome", "OUT_C02", 5, 10.3, "", { quote: null, what: "Wants to reach the next salary band and would count that as worth it" }),
   item("outcome", "OUT_C03", 3, 18.8, "I just want to walk into a design round and not freeze."),
 ];
 
@@ -181,15 +182,15 @@ const OBJ_SPEC: [string, number, number, string, string | null, string | null, O
   ["OBJ_C02", 6, 33, "How much extra do I end up paying with the EMI?", null, null, "unanswered", {}],
   ["OBJ_C03", 6, 35.1, "Can you send me the refund policy in writing?", null, null, "unanswered", {}],
   ["OBJ_C04", 5, 24.6, "What happens if I finish and still don't get calls?", null, null, "unanswered", {}],
-  ["OBJ_C05", 4, 5, "Even product people are getting laid off now, no?", null, null, "unanswered", {}],
+  ["OBJ_C05", 4, 5, "Even product people are getting laid off now, no?", null, null, "unanswered", { quote: null, what: "Worried that even product roles are being cut" }],
   ["OBJ_C06", 6, 29.4, "Another institute quoted me half of this.", "Said the price is fixed and the offer ends Saturday.", "APP_C01", "pushback", {}],
   ["OBJ_C07", 3, 28.7, "Everyone is selling new content now, how is this different?", "Talked about the new module in general terms.", "APP_C02", "pushback", { provisional: true }],
   ["OBJ_C08", 4, 8.8, "I leave office at nine most days, when will I study?", "Explained weekend batches and recorded sessions.", "APP_C03", "neutral", {}],
-  ["OBJ_C09", 2, 2.1, "Can I sit in one class first before paying?", "Invited the lead to the free webinar instead.", "APP_C04", "neutral", {}],
+  ["OBJ_C09", 2, 2.1, "Can I sit in one class first before paying?", "Invited the lead to the free webinar instead.", "APP_C04", "neutral", { source: "advisor_turn" }],
   ["OBJ_C10", 1, 14.9, "I've bought three courses already and finished none of them.", "Pointed to live mentoring and weekly checkpoints.", "APP_C05", "neutral", {}],
   ["OBJ_C11", 6, 37.5, "I'll have to talk to my wife before I commit to anything.", "Offered a joint call on Saturday.", "APP_C06", "advanced", {}],
   ["OBJ_C01", 5, 22.1, "The fee is close to what I save in a whole year.", "Broke the fee into monthly EMI and set it against one band's raise.", "APP_C07", "advanced", { is_primary: true }],
-  ["OBJ_C12", 5, 30.2, "I have a ninety-day notice, so switching fast won't happen anyway.", "Explained the program runs alongside the notice period.", "APP_C08", "advanced", {}],
+  ["OBJ_C12", 5, 30.2, "I have a ninety-day notice, so switching fast won't happen anyway.", "Explained the program runs alongside the notice period.", "APP_C08", "advanced", { source: "confirmed_summary" }],
   ["OBJ_C13", 4, 19.2, "Your Saturday slot is exactly when I have my kid's classes.", "Offered the Sunday cohort.", "APP_C03", "advanced", {}],
   ["OBJ_C14", 3, 25, "Is this even meant for testers, or only for developers?", "Shared two alumni paths from testing into product.", "APP_C09", "advanced", {}],
 ];
@@ -220,10 +221,10 @@ const BUSY_EXCHANGES: ObjectionExchange[] = OBJ_SPEC.flatMap(([cat, call, , quot
 const QUESTIONS = [
   item("question", "Q_C01", 6, 33.4, "What is the final number after the discount?", { detail: { answered: false } }),
   item("question", "Q_C02", 6, 34.2, "If there's any offer running, will you tell me?", { detail: { answered: false } }),
-  item("question", null, 1, 9.3, "Is there any room to negotiate on that?", { detail: { answered: false } }),
+  item("question", null, 1, 9.3, "", { quote: null, what: "Asked whether the price can be negotiated", detail: { answered: false } }),
   item("question", "Q_C01", 5, 23.4, "Is there a cheaper plan without the mentoring?", { detail: { answered: true } }),
-  item("question", "Q_C03", 4, 19.9, "Are the sessions recorded if I miss one?", { detail: { answered: true } }),
-  item("question", "Q_C04", 3, 26.1, "Do you share my profile with companies directly?", { detail: { answered: true } }),
+  item("question", "Q_C03", 4, 19.9, "So you want to know if the sessions are recorded when you miss one?", { source: "confirmed_summary", detail: { answered: true } }),
+  item("question", "Q_C04", 3, 26.1, "You'll also ask whether we share your profile with companies directly, right?", { source: "advisor_turn", detail: { answered: true } }),
   item("question", null, 1, 8, "How long is the program, end to end?", { detail: { answered: true } }),
   item("question", "Q_C01", 1, 8.4, "And how much do you charge for that?", { detail: { answered: true } }),
 ];
@@ -231,7 +232,7 @@ const QUESTIONS = [
 const GAP_ITEMS = [
   item("gap", "GAP_C01", 3, 16, "You'll need a proper framework, like a page-object setup, to move up.", { source: "stated", detail: { gap_source: "advisor_diagnosed" } }),
   item("gap", "GAP_C01", 1, 6.9, "I've never built a framework end to end.", { detail: { gap_source: "self_stated" } }),
-  item("gap", "GAP_C02", 3, 18.5, "Design rounds are where I always get stuck.", { detail: { gap_source: "self_stated" } }),
+  item("gap", "GAP_C02", 3, 18.5, "", { quote: null, what: "Gets stuck in system design rounds", detail: { gap_source: "self_stated" } }),
   item("gap", "GAP_C03", 1, 10.9, "I mostly do what the ticket says.", { source: "ai_assessed", detail: { gap_source: "ai_assessed" } }),
   item("gap", "GAP_C04", 5, 12.2, "Product roles will expect you to pull your own data.", { detail: { gap_source: "advisor_diagnosed" } }),
 ];
@@ -357,7 +358,7 @@ export const BUSY_ACTIVITY: ActivityRow[] = [
 
 /** The busy lead, owned by the fake signed-in person (person 13). */
 export function busyLead(over: Partial<OpenLead> = {}): OpenLead {
-  const assessmentLead = [ev(OBJECTIONS[10]!, "advanced"), ev(OBJECTIONS[9]!, "advanced"), ev(PAINS[2]!)];
+  const assessmentLead = [ev(OBJECTIONS[10]!, "advanced"), ev(OBJECTIONS[9]!, "advanced"), { ...ev(PAINS[2]!), quote: null, what: "Layoffs on the lead's floor" }];
   return {
     today: TODAY,
     lead: {
@@ -518,3 +519,58 @@ export const BUSY_PLAYBOOK: PersonaPage = {
   facts: [],
   in_scope: { placed: 1, provisional: 0 },
 };
+
+/**
+ * The busy lead pushed further, for the layout checks: five open promises with long words, long
+ * names, three-digit call numbers, a minute past 120, and the newest call missing from the dial rows
+ * (the server caps the dial rows).
+ */
+export function worstLead(): OpenLead {
+  const b = busyLead();
+  const n = (x: number | null) => (x == null ? x : x + 117);
+  const words = [
+    "Send the updated fee breakup with every EMI option, the refund policy in writing and the batch calendar",
+    "Call back on Saturday morning after the family has talked it over at home",
+    "Share two alumni stories from testing into product roles, with their first ninety days",
+    "Send the sample practice-interview recording and the schedule of the Sunday cohort",
+    "Confirm whether the notice period overlaps the first module",
+  ];
+  const day = (d: number) => `2026-12-${String(d).padStart(2, "0")}`;
+  const newest = b.calls[0]!.call_id;
+  const rows = b.dials!.rows.filter((r) => r.call_id !== newest).map((r) => ({ ...r, call_no: n(r.call_no) }));
+  return {
+    ...b,
+    lead: { ...b.lead, lead_status: "Follow-up call booked after the family discussion", owner_name: "Advisor 12 of Pod North East", owner_name_raw: "Advisor 12 of Pod North East" },
+    calls: b.calls.map((c) => ({ ...c, call_no: n(c.call_no) })),
+    dials: { ...b.dials!, listed: rows.length, rows },
+    items: b.items.map((i) => (i.kind === "question" && i.minute === 23.4 ? { ...i, minute: 120.5 } : i.kind === "objection" && i.minute === 37.5 ? { ...i, minute: 121.25 } : i)),
+    exchanges: b.exchanges.map((x) => ({ ...x, call_no: n(x.call_no) })),
+    promises: words.map((what, i) => ({
+      ...b.promises[0]!,
+      promise_key: `pk-worst-${i}`,
+      made_by: i % 2 ? ("lead" as const) : ("advisor" as const),
+      what,
+      quote: `${what}, as said on the call.`,
+      call_no: n(i + 1),
+      minute: 10 + i,
+      made_on: day(7),
+      due: day(9 + i),
+      due_source: "stated" as const,
+      state: "open" as const,
+      mark: null,
+      marked_at: null,
+    })),
+    not_enrolled: {
+      ...b.not_enrolled!,
+      advisor_factors: b.not_enrolled!.advisor_factors.map((f) => ({ ...f, call_no: n(f.call_no) })),
+      assessment: {
+        ...b.not_enrolled!.assessment!,
+        call_no: n(b.not_enrolled!.assessment!.call_no),
+        evidence: {
+          lead: b.not_enrolled!.assessment!.evidence.lead.map((e) => ({ ...e, call_no: n(e.call_no) })),
+          advisor: b.not_enrolled!.assessment!.evidence.advisor.map((e) => ({ ...e, call_no: n(e.call_no) })),
+        },
+      },
+    },
+  };
+}

@@ -28,6 +28,7 @@ export function PromiseAlert({ data, onOpen }: { data: OpenLead; onOpen: () => v
           {fmt(open.length)} open {pl(open.length, "promise")}
         </b>
       </p>
+      <div className="pa-r">
       <ul className="pa-l">
         {shown.map((p) => {
           const v = promiseView(p, data.today);
@@ -47,6 +48,7 @@ export function PromiseAlert({ data, onOpen }: { data: OpenLead; onOpen: () => v
         {more > 0 ? `and ${fmt(more)} more in Prepare` : "Open in Prepare"}
         <Icon name="arrowR" size={16} />
       </button>
+      </div>
     </div>
   );
 }

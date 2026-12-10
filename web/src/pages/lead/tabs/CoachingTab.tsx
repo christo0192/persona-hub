@@ -10,13 +10,13 @@ import { shortDay } from "../../../lib/format";
 import { callHref } from "../../calls/callState";
 import { AI_ASSESSED_NOTE, factorsByCall, GAP_SOURCE, notEnrolledView, NOT_ENROLLED_EMPTY, OUTCOME, skillGapsView, speakerWords } from "../logic";
 import { CallRef } from "../parts/CallRef";
-import { AdvisorWords, LeadWords, Speaker } from "../parts/Said";
-import { Section } from "../parts/Section";
+import { AdvisorWords, AnalysisWords, LeadWords, Speaker } from "../parts/Said";
+import { Section, useJumpTarget } from "../parts/Section";
 import { ItemTags, StateWord } from "../parts/StateWord";
 import { Topic } from "../parts/Topic";
-import { stateOf } from "../tabsLogic";
+import { stateOf, type JumpTarget } from "../tabsLogic";
 
-export function CoachingTab({ data, evidence }: { data: OpenLead; evidence: Set<string> }) {
+export function CoachingTab({ data, evidence, jump, onJumped }: { data: OpenLead; evidence: Set<string>; jump?: JumpTarget | null; onJumped?: () => void }) {
   const v = notEnrolledView(data.not_enrolled, data.lead);
   const enrolled = data.lead.enrolled || data.lead.stage === "enrolled";
   return (
@@ -29,7 +29,7 @@ export function CoachingTab({ data, evidence }: { data: OpenLead; evidence: Set<
           </span>
         </p>
       ) : null}
-      {v ? <HoldingBackFull data={data} /> : null}
+      {v ? <HoldingBackFull data={data} focus={jump === "holding"} onFocused={onJumped} /> : null}
       {v ? (
         <div className="g21">
           <div className="stack">
@@ -46,12 +46,15 @@ export function CoachingTab({ data, evidence }: { data: OpenLead; evidence: Set<
   );
 }
 
-function HoldingBackFull({ data }: { data: OpenLead }) {
+const noop = () => undefined;
+
+function HoldingBackFull({ data, focus, onFocused = noop }: { data: OpenLead; focus: boolean; onFocused?: () => void }) {
+  const heading = useJumpTarget(focus, onFocused);
   const v = notEnrolledView(data.not_enrolled, data.lead);
   if (!v) return null;
   const a = v.assessment;
   return (
-    <Section title={v.heading} testId="not-enrolled">
+    <Section title={v.heading} testId="not-enrolled" ref={heading}>
       {a ? (
         <div className="why3">
           <div className="why-r">
@@ -101,13 +104,13 @@ function SideBox({ title, reason, rows, advisorSide, testId }: { title: string; 
             {rows.map((e, i) => {
               const o = e.outcome ? OUTCOME[e.outcome] : null;
               const who = speakerWords(e.speaker, advisorSide);
-              const text = e.quote ?? e.what;
+              const text = e.quote;
               return (
                 <li key={e.item_id ?? e.factor_id ?? i} data-testid="ne-quote">
                   <Speaker who={who}>
                     <CallRef callNo={e.call_no} date={e.call_started_at} minute={e.minute} to={e.call_id && e.call_no != null ? callHref(e.call_id) : null} noCall="On a call" />
                   </Speaker>
-                  {text ? e.speaker === "advisor" ? <AdvisorWords text={text} who={null} /> : <LeadWords text={text} /> : null}
+                  {text ? e.speaker === "advisor" ? <AdvisorWords text={text} who={null} /> : <LeadWords text={text} /> : e.what ? <AnalysisWords text={e.what} /> : null}
                   {o ? (
                     <span className="ev-reply">
                       Advisor&apos;s reply: <StateWord label={o.label} tone={o.tone} />
@@ -192,14 +195,14 @@ function SkillGaps({ data, wide }: { data: OpenLead; wide?: boolean }) {
                   {s ? <StateWord label={s.label} tone={s.tone} testId="gap-status" /> : null}
                 </div>
                 {r.sides.map((g) => {
-                  const text = g.quote ?? g.what;
+                  const text = g.quote;
                   return (
                     <div key={g.item_id} className="gp-s" data-testid="gap-side">
                       <div className="spk">
                         <span className="who gp-t">{GAP_SOURCE[g.source]}</span>
                         <CallRef callNo={g.call_id ? (callNo.get(g.call_id) ?? null) : null} date={g.call_started_at} minute={g.minute} noCall="On a call" />
                       </div>
-                      {text ? g.source === "advisor_diagnosed" ? <AdvisorWords text={text} who={null} /> : <LeadWords text={text} /> : null}
+                      {text ? g.source === "advisor_diagnosed" ? <AdvisorWords text={text} who={null} /> : <LeadWords text={text} /> : g.what ? <AnalysisWords text={g.what} /> : null}
                       {g.source === "ai_assessed" ? <p className="ailbl">{AI_ASSESSED_NOTE}</p> : null}
                     </div>
                   );
