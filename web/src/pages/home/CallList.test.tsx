@@ -6,6 +6,7 @@ import { CL_BRIEF, CL_NONE, CL_PERSONAS, CL_ROWS, CL_TWO, clList, clListAll } fr
 import { fakeApi, renderApp, type Handlers } from "../../test/fakes";
 import { groupRows, lastCallText, refreshWords, shownWords } from "./CallList";
 import { wordCount } from "../../lib/callReasons";
+import { longestReason } from "../../test/longestReasons";
 
 beforeAll(() => {
   window.matchMedia ??= ((q: string) => ({
@@ -55,7 +56,7 @@ describe("today's call list", () => {
     const heads = Array.from(card().querySelectorAll("tr.grp th")).map((th) => th.textContent);
     expect(heads).toEqual(["Promises", "Asked to be called", "Buying signals", "New leads", "Going cold"]);
     expect(dataRows().map((r) => r.cells[0]?.textContent)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]);
-    expect(rowFor("SYN-000301")).toHaveTextContent("Your promise is overdue: send the fee breakup");
+    expect(rowFor("SYN-000301")).toHaveTextContent("Overdue promise: send the fee breakup");
     expect(rowFor("SYN-000302")).toHaveTextContent("They said they would decide by Monday, 7 Dec");
     expect(rowFor("SYN-000312")).toHaveTextContent("Tried 11:40 today");
     expect(rowFor("SYN-000307")).toHaveTextContent("Not analysed yet");
@@ -72,6 +73,18 @@ describe("today's call list", () => {
       expect(tr.querySelector(".cs, br, p, div")).toBeNull();
       expect(wordCount(tr.querySelector(".cl-w")?.textContent ?? "")).toBeLessThan(10);
     }
+  });
+
+  it("keeps the whole reason and persona in the cells' titles (the columns may end them in an ellipsis)", async () => {
+    home({ call_list: () => clList([{ ...CL_ROWS[0]!, facts: { what: longestReason("promise_mine_overdue").facts.what } }, ...CL_ROWS.slice(1)]) });
+    await loaded();
+    const cell = rowFor("SYN-000301")!.querySelector("td.cl-w")!;
+    expect(cell).toHaveAttribute("title", longestReason("promise_mine_overdue").text);
+    expect(cell.textContent).toBe(longestReason("promise_mine_overdue").text);
+    expect(rowFor("SYN-000301")!.querySelector("td.cl-pe")).toHaveAttribute("title", "Pay-gap climber");
+    expect(rowFor("SYN-000310")!.querySelector("td.cl-pe")).toHaveAttribute("title", "Pay-gap climber, provisional");
+    // the fixed-width columns are named, so the reason is the one that gives way
+    expect(Array.from(card().querySelectorAll("thead th")).map((th) => th.className)).toEqual(["cl-rk", "cl-id", "", "cl-pe", "cl-d", "cl-act"]);
   });
 
   it("shows the first 12 and the rest behind 'Show N more'", async () => {

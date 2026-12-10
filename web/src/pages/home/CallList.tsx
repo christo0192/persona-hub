@@ -408,10 +408,16 @@ export function CallListCard({
                 <span aria-hidden="true">#</span>
                 <span className="vh">Rank</span>
               </th>
-              <th scope="col">Lead ID</th>
+              <th scope="col" className="cl-id">
+                Lead ID
+              </th>
               <th scope="col">Why call now</th>
-              <th scope="col">Persona</th>
-              <th scope="col">Last call</th>
+              <th scope="col" className="cl-pe">
+                Persona
+              </th>
+              <th scope="col" className="cl-d">
+                Last call
+              </th>
               {markable ? (
                 <th scope="col" className="cl-act">
                   <span className="vh">Mark as called</span>
@@ -517,7 +523,7 @@ function RowPersona({ row, names }: { row: CallListRow; names: Map<string, strin
   if (row.persona_code === "PROV" && row.persona_suggested) {
     const name = personaLabel(row.persona_suggested, names);
     return (
-      <span className={`pchip low ${personaClass(row.persona_suggested)}`} title={`${name}, provisional`}>
+      <span className={`pchip low ${personaClass(row.persona_suggested)}`}>
         <PersonaMark code={row.persona_suggested} />
         <span className="pn">{name}</span>
         <span className="vh">, provisional</span>
@@ -549,6 +555,8 @@ function CallRow({
   link: BriefLink;
 }) {
   const id = row.lead_id;
+  const reason = reasonText(row.reason, row.facts, today, row.status_bucket, row.group);
+  const persona = row.persona_code === "PROV" && row.persona_suggested ? `${personaLabel(row.persona_suggested, names)}, provisional` : personaLabel(row.persona_code, names);
   return (
     <tr
       className={on ? "clk on" : "clk"}
@@ -559,14 +567,16 @@ function CallRow({
       }}
     >
       <td className="cl-rk num">{row.rank}</td>
-      <th scope="row">
+      <th scope="row" className="cl-id">
         <button type="button" className="cl-open mono" ref={link.rowRef(id)} aria-expanded={on} onClick={() => (on ? link.close() : link.open(id))}>
           <span className="vh">Brief for lead </span>
           {id}
         </button>
       </th>
-      <td className="cl-w">{reasonText(row.reason, row.facts, today, row.status_bucket, row.group)}</td>
-      <td>
+      <td className="cl-w" title={reason}>
+        {reason}
+      </td>
+      <td className="cl-pe" title={persona}>
         <RowPersona row={row} names={names} />
       </td>
       <td className="cl-d">{lastCallText(row, today)}</td>

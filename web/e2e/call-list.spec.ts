@@ -3,22 +3,23 @@
  * call-list functions: api.call_list, api.call_list_team, api.lead_brief and api.call_list_mark
  * (and api.personas, for known long names) are intercepted and answered with invented fixtures,
  * so the screen can be checked against a known list. Checks: the five groups; one line per lead at
- * 1357 and 1440 wide, in both looks, with the brief open and closed, on the rows with the longest
- * reason and persona the fixtures have; the brief with "Next lead" and Escape; "Called" only on
+ * 1357 and 1440 wide, in both looks, with the brief open and closed, on rows that carry the longest
+ * sentence every reason code can produce (found through lib/callReasons.ts, never hand-written) and
+ * the longest persona name; the table never scrolling sideways and "Called" staying in view; the brief with "Next lead" and Escape; "Called" only on
  * the person's own leads; one call_list read per page load; nothing else on Home moving while the
- * brief is open; the manager's table and drill-down; leadership's pod picker. No assertion here
+ * brief is open and the page not jumping when it opens, for every role; the manager's table and
+ * drill-down; leadership's pod picker. No assertion here
  * passes on an empty list: every check first requires the rows it looks at.
  */
 import { expect, test, type Page, type Route } from "@playwright/test";
 import { clippedText, signIn } from "./helpers";
+import { CODE_GROUP, LONG_TODAY, longestReason } from "../src/test/longestReasons";
+import type { CallReasonCode } from "../src/api/types";
 import { USERS, rpcAs } from "./stack";
 
 type Json = Record<string, unknown>;
 
-const TODAY = "2026-12-09";
-/** the longest reason and the longest persona cell the fixtures have, on purpose on these rows */
-const LONGEST_REASON = "SYN-000310";
-const LONGEST_PERSONA = "SYN-000312";
+const TODAY = LONG_TODAY;
 const LONG_NAME = "Weekend-only career changer";
 
 const PERSONAS = {
@@ -36,27 +37,35 @@ const PERSONAS = {
   ].map(([pid, name]) => ({ pid, name, one_liner: null, portrait: null, tier: null, stats: null, in_scope: { placed: 1, provisional: 0 } })),
 };
 
-function row(rank: number, lead_id: string, group: string, reason: string, facts: Json, persona_code: string | null, status_bucket: string, last: string | null, suggested: string | null = null): Json {
-  return { rank, lead_id, group, reason, facts, persona_code, persona_suggested: suggested, status_bucket, last_connected_at: last, owner_person_id: null };
+function row(lead_id: string, group: string, reason: string, facts: Json, persona_code: string | null, status_bucket: string, last: string | null, suggested: string | null = null): Json {
+  return { rank: 0, lead_id, group, reason, facts, persona_code, persona_suggested: suggested, status_bucket, last_connected_at: last, owner_person_id: null };
 }
 
-const ROWS = [
-  row(1, "SYN-000301", "promise", "promise_mine_overdue", { what: "Send the fee breakup", due: "2026-12-07", made_by: "advisor", days: 2 }, "P04", "fu", "2026-12-03T10:20:00+05:30"),
-  row(2, "SYN-000302", "promise", "promise_theirs_due", { what: "decide", due: "2026-12-02", made_by: "lead" }, "P07", "fu", "2026-12-02T15:10:00+05:30"),
-  row(3, "SYN-000303", "promise", "promise_mine_today", { what: "share batch dates", due: TODAY, made_by: "advisor" }, "P01", "fu", "2026-12-08T11:00:00+05:30"),
-  row(4, "SYN-000304", "callback", "callback_asked", { on: TODAY }, "P06", "fu", "2026-12-07T17:45:00+05:30"),
-  row(5, "SYN-000305", "signal", "discount_asked", {}, "P03", "int", "2026-12-08T12:30:00+05:30"),
-  row(6, "SYN-000306", "signal", "ready_to_enrol", { on: "2026-12-04" }, "P07", "int", "2026-12-04T09:40:00+05:30"),
-  row(7, "SYN-000307", "new", "new_lead", { on: "2026-12-08" }, null, "dcd", null),
-  row(8, "SYN-000308", "new", "new_lead", { on: "2026-12-07" }, null, "dcd", null),
-  row(9, "SYN-000309", "cold", "cold", { days: 4 }, "P02", "int", "2026-12-05T16:00:00+05:30"),
-  row(10, LONGEST_REASON, "cold", "date_passed", { what: "appraisal", on: "2026-11-30" }, "PROV", "fu", "2026-12-01T13:00:00+05:30", "P08"),
-  row(11, "SYN-000311", "cold", "cold", { days: 6 }, "P05", "fu", "2026-12-03T14:00:00+05:30"),
-  row(12, LONGEST_PERSONA, "cold", "cold", { days: 14, tried_at: "2026-12-09T11:40:00+05:30" }, "P08", "dcd", "2026-12-04T10:00:00+05:30"),
-  row(13, "SYN-000313", "cold", "cold", { days: 7 }, "P03", "dcd", "2026-12-02T10:00:00+05:30"),
-  row(14, "SYN-000314", "cold", "cold", { days: 9 }, "P06", "dcd", "2026-11-30T10:00:00+05:30"),
-  row(15, "SYN-000315", "cold", "cold", { days: 12 }, "P06", "dcd", "2026-11-27T10:00:00+05:30"),
+/** One row per reason code this version produces, each with the longest sentence that code can give. */
+const CODES = Object.keys(CODE_GROUP) as (keyof typeof CODE_GROUP)[];
+const LONGEST = CODES.map((code, i) => {
+  const l = longestReason(code as CallReasonCode);
+  const persona = i % 3 === 1 ? ["PROV", "P08"] : i % 3 === 0 ? ["P08", null] : ["P07", null];
+  const lead = `SYN-0003${String(i + 1).padStart(2, "0")}`;
+  return { lead, code, text: l.text, row: row(lead, CODE_GROUP[code], code, l.facts as Json, persona[0]!, l.bucket ?? "dcd", "2026-12-03T10:20:00+05:30", persona[1]) };
+});
+const EXTRA = [
+  row("SYN-000321", "cold", "cold", { days: 5, tried_at: "2026-12-09T11:40:00+05:30" }, "P01", "int", "2026-12-04T10:00:00+05:30"),
+  row("SYN-000322", "cold", "cold", { days: 7 }, "P03", "dcd", "2026-12-02T10:00:00+05:30"),
+  row("SYN-000323", "cold", "cold", { days: 9 }, "P06", "dcd", "2026-11-30T10:00:00+05:30"),
+  row("SYN-000324", "cold", "cold", { days: 11 }, "P06", "dcd", "2026-11-28T10:00:00+05:30"),
+  row("SYN-000325", "cold", "cold", { days: 12 }, "P06", "dcd", "2026-11-27T10:00:00+05:30"),
 ];
+const ORDER = ["promise", "callback", "signal", "new", "cold"];
+/** 15 rows in the list's order; the first 12 (shown) hold every code's longest reason */
+const ROWS: Json[] = [...LONGEST.map((l) => l.row), ...EXTRA]
+  .sort((a, b) => ORDER.indexOf(a.group as string) - ORDER.indexOf(b.group as string))
+  .map((r, i) => ({ ...r, rank: i + 1 }));
+const FIRST = ROWS[0]!.lead_id as string;
+const SECOND = ROWS[1]!.lead_id as string;
+const THIRD = ROWS[2]!.lead_id as string;
+/** the twelfth row shown: low in the list, to check that opening its brief does not move the page */
+const LOW = ROWS[11]!.lead_id as string;
 
 const TEAM_ROWS = [
   [900012, "Advisor 12", 15, 1, 2, 4, { group: "promise", reason: "promise_mine_overdue", facts: { what: "send the fee breakup" }, status_bucket: "fu" }],
@@ -156,20 +165,46 @@ async function lineCheck(page: Page): Promise<{ multi: string[]; heights: Record
 }
 
 async function expectOneLine(page: Page, label: string) {
-  // the rows with the longest texts are on screen and say what they should
-  await expect(leadRow(page, LONGEST_REASON)).toContainText("The appraisal date they mentioned, 30 Nov, has passed");
-  await expect(leadRow(page, LONGEST_REASON)).toContainText(LONG_NAME);
-  await expect(leadRow(page, LONGEST_PERSONA)).toContainText("Discovery call done, no connected call in 14 days");
-  await expect(leadRow(page, LONGEST_PERSONA)).toContainText("Tried 11:40 today");
+  // every code's longest sentence is on screen, whole in the cell's title
+  for (const l of LONGEST) {
+    const cell = leadRow(page, l.lead).locator("td.cl-w");
+    await expect(cell, `${label} ${l.code}`).toHaveAttribute("title", l.text);
+    await expect(cell, `${label} ${l.code}`).toHaveText(l.text);
+  }
+  await expect(card(page).locator("td.cl-pe").filter({ hasText: LONG_NAME }).first()).toBeVisible();
   const { multi, heights } = await lineCheck(page);
   expect(Object.keys(heights), label).toHaveLength(12);
   expect(multi, label).toEqual([]);
   const hs = Object.values(heights);
   // the last row of each group has no bottom border, so allow a pixel and a half
   expect(Math.max(...hs) - Math.min(...hs), label).toBeLessThanOrEqual(1.5);
+  // the table never scrolls sideways, and the first row's "Called" is inside the card and the window
   const fits = await card(page).locator(".tw").evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
   expect(fits, `${label}: the table fits its card`).toBe(true);
-  expect(await clippedText(page), label).toEqual([]);
+  const called = (await leadRow(page, FIRST).getByRole("button", { name: /as called today/ }).boundingBox())!;
+  const box = (await card(page).boundingBox())!;
+  const vp = page.viewportSize()!;
+  expect(called.x, label).toBeGreaterThanOrEqual(box.x);
+  expect(called.x + called.width, label).toBeLessThanOrEqual(box.x + box.width);
+  expect(called.x + called.width, label).toBeLessThanOrEqual(vp.width);
+  // the reason (and a very long persona name) may end in an ellipsis by design; nothing else may clip
+  const clipped = (await clippedText(page)).filter((c) => !/^td\.cl-w|^span\.pn/.test(c));
+  expect(clipped, label).toEqual([]);
+}
+
+/** The window's scroll, and whether the panel's heading and a row are inside the window. */
+async function placement(page: Page, leadId: string) {
+  return page.evaluate((id) => {
+    const inside = (e: Element | null) => {
+      const r = e?.getBoundingClientRect();
+      return !!r && r.top >= 0 && r.bottom <= window.innerHeight;
+    };
+    return {
+      scrollY: Math.round(window.scrollY),
+      heading: inside(document.querySelector("#bf-h")),
+      row: inside(document.querySelector(`[data-testid="calls-today"] tr[data-lead="${id}"]`)),
+    };
+  }, leadId);
 }
 
 /** Boxes of everything on Home that must not move when the brief opens. */
@@ -194,8 +229,7 @@ async function fixedBoxes(page: Page) {
 test("the list shows the five groups, the first 12, the rest behind 'Show 3 more', from one read", async ({ page }) => {
   const { calls } = await openHome(page);
   await expect(card(page).locator("tr.grp th")).toHaveText(["Promises", "Asked to be called", "Buying signals", "New leads", "Going cold"]);
-  await expect(leadRow(page, "SYN-000301")).toContainText("Your promise is overdue: send the fee breakup");
-  await expect(leadRow(page, "SYN-000302")).toContainText("They said they would decide by Wednesday, 2 Dec");
+  await expect(leadRow(page, FIRST)).toContainText(LONGEST.find((l) => l.lead === FIRST)!.text);
   await expect(page.getByTestId("calls-today-foot")).toContainText("12 of 15 shown, in order. Called today: 4.");
   await expect(page.getByTestId("stat-calls-today-value")).toHaveText("15");
   await expect(page.getByTestId("stat-calls-today")).toContainText("4 called so far");
@@ -215,7 +249,7 @@ test("the 'Calls to make today' figure leads to the list on Home", async ({ page
 });
 
 for (const look of ["Dark", "Bold"] as const) {
-  test(`one line per lead at 1357 and 1440 wide, longest texts, brief open and closed (${look})`, async ({ page }) => {
+  test(`one line per lead at 1357 and 1440 wide, every code's longest reason, brief open and closed (${look})`, async ({ page }) => {
     await openHome(page);
     await setLook(page, look);
     for (const [w, h] of [
@@ -225,8 +259,8 @@ for (const look of ["Dark", "Bold"] as const) {
       await page.setViewportSize({ width: w, height: h });
       await page.waitForTimeout(150);
       await expectOneLine(page, `${look} ${w} closed`);
-      await leadRow(page, LONGEST_REASON).locator("td.cl-w").click();
-      await expect(page.getByTestId("brief-panel")).toContainText(`Before you call ${LONGEST_REASON}`);
+      await leadRow(page, FIRST).locator("td.cl-w").click();
+      await expect(page.getByTestId("brief-panel")).toContainText(`Before you call ${FIRST}`);
       await page.waitForTimeout(150);
       await expectOneLine(page, `${look} ${w} open`);
       await page.keyboard.press("Escape");
@@ -234,6 +268,49 @@ for (const look of ["Dark", "Bold"] as const) {
     }
   });
 }
+
+/**
+ * Opening a brief from a row low in the list: the page does not scroll, the clicked row stays in
+ * the window, the panel's heading is in the window beside it, and the list keeps its place.
+ * Positions are taken relative to the document (scrollY added), not the window.
+ */
+async function expectNoJump(page: Page, leadId: string, label: string) {
+  const row = leadRow(page, leadId);
+  await row.scrollIntoViewIfNeeded();
+  await page.waitForTimeout(150);
+  const listBox = () =>
+    page.evaluate(() => {
+      const r = document.querySelector('[data-testid="calls-today"]')!.getBoundingClientRect();
+      return [Math.round(r.left), Math.round(r.top + window.scrollY), Math.round(r.width)];
+    });
+  const before = await placement(page, leadId);
+  const listBefore = await listBox();
+  expect(before.row, `${label}: the row is in view before`).toBe(true);
+  await row.locator("td.cl-w").click();
+  await expect(page.getByTestId("brief-panel")).toContainText(`Before you call ${leadId}`);
+  await page.waitForTimeout(200);
+  const after = await placement(page, leadId);
+  const listAfter = await listBox();
+  expect(after.scrollY, `${label}: the page did not scroll`).toBe(before.scrollY);
+  expect(after.row, `${label}: the clicked row is still in view`).toBe(true);
+  expect(after.heading, `${label}: the brief is in view`).toBe(true);
+  expect(listAfter.slice(0, 2), `${label}: the list keeps its place`).toEqual(listBefore.slice(0, 2));
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("brief-panel")).toHaveCount(0);
+  return { widthBefore: listBefore[2], widthAfter: listAfter[2] };
+}
+
+test("opening a brief low in the list does not move the page (advisor)", async ({ page }) => {
+  await openHome(page);
+  for (const [w, h] of [
+    [1357, 688],
+    [1440, 900],
+  ] as const) {
+    await page.setViewportSize({ width: w, height: h });
+    await page.waitForTimeout(150);
+    await expectNoJump(page, LOW, `advisor ${w}`);
+  }
+});
 
 test("the brief opens from a row in the side column; nothing else on Home moves", async ({ page }) => {
   await openHome(page);
@@ -243,14 +320,14 @@ test("the brief opens from a row in the side column; nothing else on Home moves"
   expect(before.rows).toBe(12);
   await expect(page.getByText("My persona mix")).toBeVisible();
 
-  await leadRow(page, "SYN-000303").locator("td.cl-w").click();
+  await leadRow(page, THIRD).locator("td.cl-w").click();
   const panel = page.getByTestId("brief-panel");
   await expect(panel).toContainText("Before you call SYN-000303");
   await expect(panel.locator("dl > div > dt")).toHaveText(["Last call", "Open promise", "Their words", "Expect", "What worked"]);
   await expect(panel.locator("dl > div").nth(4)).toContainText("Show the monthly plan beside the raise they are aiming for.");
   await expect(panel.locator("dl > div").nth(4)).toContainText("31 of 74 enrolled leads like this one raised");
   await expect(page.getByText("My persona mix")).toHaveCount(0);
-  await expect(leadRow(page, "SYN-000303")).toHaveClass(/\bon\b/);
+  await expect(leadRow(page, THIRD)).toHaveClass(/\bon\b/);
 
   expect(await fixedBoxes(page)).toEqual(before);
   const p = (await panel.boundingBox())!;
@@ -292,7 +369,7 @@ test("'Called' removes the row at once and counts it", async ({ page }) => {
   const { calls } = await openHome(page);
   await expect(card(page).getByRole("button", { name: /as called today/ })).toHaveCount(12);
   await card(page).getByRole("button", { name: "Mark lead SYN-000302 as called today" }).click();
-  await expect(leadRow(page, "SYN-000302")).toHaveCount(0);
+  await expect(leadRow(page, SECOND)).toHaveCount(0);
   await expect(page.getByTestId("calls-today-foot")).toContainText("Called today: 5.");
   await expect(page.getByTestId("calls-today-foot")).toContainText("Marked SYN-000302 as called.");
   expect(calls.find((c) => c.fn === "call_list_mark")?.args).toEqual({ p_lead_id: "SYN-000302", p_done: true });
@@ -306,7 +383,7 @@ test("a manager sees one row per advisor and opens an advisor's list read only",
   await expect(page.getByTestId("home-manager")).toBeVisible();
   const table = page.getByTestId("calls-team-table");
   await expect(table.locator("tbody tr")).toHaveCount(3);
-  await expect(table.locator("tbody tr").first()).toContainText("Your promise is overdue: send the fee breakup");
+  await expect(table.locator("tbody tr").first()).toContainText("Overdue promise: send the fee breakup");
   await expect(table.locator("tbody tr").last()).toContainText("Nothing due today");
   await expect(page.getByTestId("calls-team-foot")).toContainText("Team: 29 to call today, 3 overdue promises, 15 called so far.");
   await expect(page.getByTestId("stat-calls-today-value")).toHaveText("29");
@@ -316,10 +393,14 @@ test("a manager sees one row per advisor and opens an advisor's list read only",
   await expect(card(page).locator("tr[data-lead]")).toHaveCount(12);
   await expect(card(page).getByRole("heading", { level: 2 })).toHaveText("Advisor 19's calls to make today");
   await expect(card(page).getByRole("button", { name: /as called today/ })).toHaveCount(0);
-  await leadRow(page, "SYN-000301").locator("td.cl-w").click();
+  await leadRow(page, FIRST).locator("td.cl-w").click();
   const panel = page.getByTestId("brief-panel");
   await expect(panel).toContainText("Before you call SYN-000301");
   await expect(panel.getByRole("button", { name: /as called today/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await page.setViewportSize({ width: 1357, height: 688 });
+  await expectNoJump(page, LOW, "manager 1357");
   await card(page).getByRole("link", { name: "All advisors" }).click();
   await expect(table.locator("tbody tr")).toHaveCount(3);
 });
@@ -347,12 +428,15 @@ test("leadership picks a pod first, and opening a brief does not change the list
 
   await table.getByRole("link", { name: "Advisor 12" }).click();
   await expect(card(page).locator("tr[data-lead]")).toHaveCount(12);
-  await page.setViewportSize({ width: 1357, height: 688 });
-  await page.waitForTimeout(150);
-  const before = (await card(page).boundingBox())!;
-  await leadRow(page, "SYN-000301").locator("td.cl-w").click();
-  await expect(page.getByTestId("brief-panel")).toContainText("Before you call SYN-000301");
-  const after = (await card(page).boundingBox())!;
-  expect([after.x, after.y, after.width]).toEqual([before.x, before.y, before.width]);
   await expect(card(page).getByRole("button", { name: /as called today/ })).toHaveCount(0);
+  for (const [w, h] of [
+    [1357, 688],
+    [1440, 900],
+  ] as const) {
+    await page.setViewportSize({ width: w, height: h });
+    await page.waitForTimeout(150);
+    const { widthBefore, widthAfter } = await expectNoJump(page, LOW, `leadership ${w}`);
+    // the side column is always there for leadership, so the list keeps its width too
+    expect(widthAfter, `leadership ${w}: the list keeps its width`).toBe(widthBefore);
+  }
 });

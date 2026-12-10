@@ -1,13 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { CallReasonCode, CallReasonFacts, StatusBucket } from "../api/types";
-import { GROUP_LABEL, GROUP_ORDER, MAX_REASON_WORDS, WHAT_CHARS, cutAtWord, reasonText, wordCount } from "./callReasons";
+import { ALL_CODES, longestReason } from "../test/longestReasons";
+import { GROUP_LABEL, GROUP_ORDER, MAX_REASON_CHARS, MAX_REASON_WORDS, WHAT_CHARS, cutAtWord, reasonText, wordCount } from "./callReasons";
 
 const TODAY = "2026-12-09";
 
 const CASES: [CallReasonCode, CallReasonFacts, string, StatusBucket?][] = [
-  ["promise_mine_overdue", { what: "Send the fee breakup", due: "2026-12-07", made_by: "advisor", days: 2 }, "Your promise is overdue: send the fee breakup"],
+  ["promise_mine_overdue", { what: "Send the fee breakup", due: "2026-12-07", made_by: "advisor", days: 2 }, "Overdue promise: send the fee breakup"],
   ["promise_mine_overdue", {}, "Your promise is overdue"],
-  ["promise_mine_today", { what: "share batch dates", due: TODAY, made_by: "advisor" }, "Your promise is due today: share batch dates"],
+  ["promise_mine_today", { what: "share batch dates", due: TODAY, made_by: "advisor" }, "Promise due today: share batch dates"],
   ["promise_mine_today", { what: null }, "Your promise is due today"],
   ["promise_theirs_due", { what: "decide", due: "2026-12-07", made_by: "lead" }, "They said they would decide by Monday, 7 Dec"],
   ["promise_theirs_due", { what: "talk to family", due: "2026-12-07", made_by: "lead" }, "They promised to talk to family by 7 Dec"],
@@ -36,7 +37,7 @@ const CASES: [CallReasonCode, CallReasonFacts, string, StatusBucket?][] = [
   ["cold", { days: 3 }, "Discovery call done, no connected call in 3 days", "dcd"],
   ["cold", { days: 1 }, "No connected call in 1 day", "other"],
   ["cold", {}, "No connected call recently"],
-  ["date_passed", { what: "appraisal", on: "2026-12-05" }, "The appraisal date they mentioned, 5 Dec, has passed"],
+  ["date_passed", { what: "appraisal", on: "2026-12-05" }, "The appraisal date they gave, 5 Dec, has passed"],
   ["date_passed", { on: "2026-12-05" }, "A date they mentioned, 5 Dec, has passed"],
   ["date_passed", {}, "A date they mentioned has passed"],
   ["waiting_due", { what: "offer letter", on: "2026-12-04" }, "Offer letter was due on 4 Dec"],
@@ -79,7 +80,7 @@ describe("reason sentences", () => {
     expect(reasonText("something_new", null, TODAY)).toBe("On today's list");
   });
 
-  it("cuts a long promise at a word, under ten words and 40 characters, with an ellipsis", () => {
+  it("cuts a long promise at a word, under ten words and 50 characters in all, with an ellipsis", () => {
     const long = "Send the complete fee breakup with the monthly plan and the scholarship terms by email";
     for (const code of ["promise_mine_overdue", "promise_mine_today", "promise_theirs_due"] as const) {
       const out = reasonText(code, { what: long, due: "2026-12-07" }, TODAY);
@@ -87,23 +88,51 @@ describe("reason sentences", () => {
       expect(out, out).toContain("…");
       expect(out).not.toMatch(/\s…/);
     }
-    expect(reasonText("promise_mine_overdue", { what: long }, TODAY)).toBe("Your promise is overdue: send the complete fee breakup…");
+    expect(reasonText("promise_mine_overdue", { what: long }, TODAY)).toBe("Overdue promise: send the complete fee breakup…");
   });
 
   it("cuts a promise of long words at 40 characters", () => {
     const what = "Reconfirmation-of-installment-eligibility documentation";
     const out = reasonText("promise_mine_overdue", { what }, TODAY);
-    const cut = out.slice("Your promise is overdue: ".length);
+    expect(out.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
+    const cut = out.slice("Overdue promise: ".length);
     expect(cut.length).toBeLessThanOrEqual(WHAT_CHARS + 1);
     expect(cut.endsWith("…")).toBe(true);
   });
 
   it("keeps a leading acronym or 'I' as written", () => {
-    expect(reasonText("promise_mine_today", { what: "EMI options" }, TODAY)).toBe("Your promise is due today: EMI options");
+    expect(reasonText("promise_mine_today", { what: "EMI options" }, TODAY)).toBe("Promise due today: EMI options");
   });
 
   it("names the groups in the list's order", () => {
     expect(GROUP_ORDER.map((g) => GROUP_LABEL[g])).toEqual(["Promises", "Asked to be called", "Buying signals", "New leads", "Going cold"]);
+  });
+});
+
+describe("the longest reason of every code", () => {
+  it("stays within the limits", () => {
+    const table = Object.fromEntries(ALL_CODES.map((c) => [c, longestReason(c).text.length]));
+    // the true maximum length per code (characters, ellipsis included)
+    expect(table).toEqual({
+      promise_mine_overdue: 50,
+      promise_mine_today: 50,
+      promise_theirs_due: 50,
+      callback_asked: 34,
+      followup_date: 37,
+      recontact_date: 32,
+      ready_to_enrol: 39,
+      discount_asked: 37,
+      new_lead: 40,
+      cold: 49,
+      date_passed: 50,
+      waiting_due: 50,
+      batch_near: 50,
+    });
+    for (const code of ALL_CODES) {
+      const { text } = longestReason(code);
+      expect(text.length, `${code}: ${text}`).toBeLessThanOrEqual(MAX_REASON_CHARS);
+      expect(wordCount(text), `${code}: ${text}`).toBeLessThanOrEqual(MAX_REASON_WORDS);
+    }
   });
 });
 

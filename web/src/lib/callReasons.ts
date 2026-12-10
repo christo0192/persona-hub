@@ -1,8 +1,10 @@
 /**
  * Today's call list: the reason code and its facts (api.call_list) as the one short sentence a
- * row shows, as TODO_REASON does for the older queue. Every sentence stays under ten words: the
- * fixed words come first and a promise's own words fill what is left, cut at a word (and at 40
- * characters) with an ellipsis. Sentences are plain text; React escapes them.
+ * row shows, as TODO_REASON does for the older queue. Every sentence stays under ten words and
+ * at most MAX_REASON_CHARS characters, so it fits the list's reason column with the brief open:
+ * the fixed words are short ("Overdue promise: ...") and a promise's own words fill what is left,
+ * cut at a word with an ellipsis (the brief shows the promise in full). Sentences are plain text;
+ * React escapes them.
  */
 import type { CallListGroup, CallReasonCode, CallReasonFacts, StatusBucket } from "../api/types";
 import { BUCKET_LABEL } from "./labels";
@@ -10,8 +12,10 @@ import { daysBetween, shortDay } from "./format";
 
 /** The longest a reason may be, in words (under ten). */
 export const MAX_REASON_WORDS = 9;
-/** A promise's words in a reason are cut to this many characters, at a word. */
+/** A promise's words in a reason are cut to at most this many characters, at a word. */
 export const WHAT_CHARS = 40;
+/** The longest a reason may be, in characters, ellipsis included. */
+export const MAX_REASON_CHARS = 50;
 
 export const GROUP_LABEL: Record<CallListGroup, string> = {
   promise: "Promises",
@@ -52,13 +56,17 @@ const cap1 = (s: string) => (s ? s[0]!.toUpperCase() + s.slice(1) : s);
 /** "Send the fee plan" reads "send the fee plan" mid-sentence; "I", "EMI" and the like keep their capital. */
 export const lowerFirst = (s: string): string => (s && !/^(I\b|[A-Z]{2})/.test(s) ? s[0]!.toLowerCase() + s.slice(1) : s);
 
-/** A promise's (or a mentioned date's) words, fitted to the words the sentence has left. */
+/**
+ * A promise's (or a mentioned date's) words, fitted to the words and characters the sentence has
+ * left after `fixed` (and the space that joins them; one character is kept for an ellipsis).
+ */
 function fit(what: string | null | undefined, fixed: string): string | null {
   const w = (what ?? "").trim().replace(/[.!]+$/, "");
   if (!w) return null;
   const left = MAX_REASON_WORDS - wordCount(fixed);
-  if (left < 1) return null;
-  return cutAtWord(w, WHAT_CHARS, left);
+  const chars = Math.min(WHAT_CHARS, MAX_REASON_CHARS - fixed.length - 2);
+  if (left < 1 || chars < 3) return null;
+  return cutAtWord(w, chars, left);
 }
 
 /** "today", "yesterday", or "7 Dec", relative to the server's today. */
@@ -94,7 +102,8 @@ function promiseTheirs(f: CallReasonFacts, today: string): string {
   ];
   for (const [lead, withDay] of shapes) {
     const tail = datePart(withDay);
-    if (wordCount(`${lead} ${raw}${tail}`) <= MAX_REASON_WORDS && raw.length <= WHAT_CHARS) return `${lead} ${raw}${tail}`;
+    const whole = `${lead} ${raw}${tail}`;
+    if (wordCount(whole) <= MAX_REASON_WORDS && whole.length <= MAX_REASON_CHARS) return whole;
   }
   const tail = datePart(false);
   const what = fit(raw, `They promised to${tail}`);
@@ -127,13 +136,14 @@ export function reasonText(
 ): string {
   const f = facts ?? {};
   switch (reason) {
+    // the promise's own words are what tells two rows apart, so the fixed words stay short
     case "promise_mine_overdue": {
-      const what = fit(lowerFirst(f.what ?? ""), "Your promise is overdue:");
-      return what ? `Your promise is overdue: ${what}` : "Your promise is overdue";
+      const what = fit(lowerFirst(f.what ?? ""), "Overdue promise:");
+      return what ? `Overdue promise: ${what}` : "Your promise is overdue";
     }
     case "promise_mine_today": {
-      const what = fit(lowerFirst(f.what ?? ""), "Your promise is due today:");
-      return what ? `Your promise is due today: ${what}` : "Your promise is due today";
+      const what = fit(lowerFirst(f.what ?? ""), "Promise due today:");
+      return what ? `Promise due today: ${what}` : "Your promise is due today";
     }
     case "promise_theirs_due":
       return promiseTheirs(f, today);
@@ -161,9 +171,9 @@ export function reasonText(
       return coldReason(bucket, f.days);
     case "date_passed": {
       if (!f.on) return "A date they mentioned has passed";
-      const fixed = `The date they mentioned, ${shortDay(f.on)}, has passed`;
+      const fixed = `The date they gave, ${shortDay(f.on)}, has passed`;
       const what = fit(lowerFirst(f.what ?? ""), fixed);
-      return what ? `The ${what} date they mentioned, ${shortDay(f.on)}, has passed` : `A date they mentioned, ${shortDay(f.on)}, has passed`;
+      return what ? `The ${what} date they gave, ${shortDay(f.on)}, has passed` : `A date they mentioned, ${shortDay(f.on)}, has passed`;
     }
     case "waiting_due": {
       if (!f.on) return "What they waited for is due";

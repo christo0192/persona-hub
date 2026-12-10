@@ -192,10 +192,13 @@ export function BriefPanel({
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
-  // focus the heading when the panel opens (not on "Next lead", which keeps focus on its button)
+  // focus the heading when the panel opens (not on "Next lead", which keeps focus on its button),
+  // without moving the page: beside the list the panel is sticky and already in view. Only when it
+  // is wholly off screen (narrow windows, where it sits above the list) is it brought into view.
   useEffect(() => {
     heading.current?.focus({ preventScroll: true });
-    panel.current?.scrollIntoView?.({ block: "nearest" });
+    const r = panel.current?.getBoundingClientRect();
+    if (r && (r.bottom <= 0 || r.top >= window.innerHeight)) panel.current?.scrollIntoView?.({ block: "nearest" });
   }, []);
 
   useEffect(() => {
