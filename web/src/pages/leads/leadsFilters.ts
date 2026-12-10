@@ -1,25 +1,18 @@
 /**
- * Filter state of the Leads and My leads screens, kept in the URL. The URL format is the one Home
+ * Filter state of the Leads screen, kept in the URL. The URL format is the one Home
  * links with (lib/leadsLink.ts: the keys mirror api.list_leads filters); this module adds what the
  * screens need on top:
  *  - which filters a role may use (a PA has no people filters, a manager no pod filter),
  *  - the "Lead status" checkbox tree built from api.lead_filter_options, and the translation
  *    between a set of checked boxes and the `buckets` / `statuses` filters,
- *  - the My leads rule (the API's default buckets),
+ *  - the "Working statuses" shortcut (the API's default buckets),
  *  - dropping a chosen PA that the chosen pod no longer offers.
  * Everything here is pure, so it is unit tested without a browser.
  */
 import type { AppRole, LeadFilterOptions, LeadFilters, LeadSort, StatusBucket } from "../../api/types";
 import type { TreeGroup } from "../../components/FilterBar";
 import { BUCKET_LABEL } from "../../lib/labels";
-import { leadsSearch, parseLeadsSearch } from "../../lib/leadsLink";
-
-export type ListMode = "all" | "mine";
-
-/** The My leads buckets when the options have not loaded yet; the API's default_buckets win once they have. */
-export const MY_LEADS_BUCKETS: StatusBucket[] = ["dcd", "fu", "int", "ni"];
-
-export const BASE_PATH: Record<ListMode, string> = { all: "/leads", mine: "/my-leads" };
+import { leadsHref, parseLeadsSearch } from "../../lib/leadsLink";
 
 /** The sorts the table headers offer; each has one direction on the server. */
 export const SORT_DIR: Record<LeadSort, "asc" | "desc"> = {
@@ -47,9 +40,9 @@ export function readListState(search: string, role: AppRole): { filters: LeadFil
   return { filters: filtersForRole(filters, role), sort };
 }
 
-/** The URL for a state: /leads?... or /my-leads?... */
-export function listHref(mode: ListMode, filters: LeadFilters, sort: LeadSort): string {
-  return `${BASE_PATH[mode]}${leadsSearch(filters, sort)}`;
+/** The URL for a state: /leads?... */
+export function listHref(filters: LeadFilters, sort: LeadSort): string {
+  return leadsHref(filters, sort);
 }
 
 /** True when anything narrows the list beyond the screen's default. */
@@ -80,14 +73,13 @@ export interface StatusTree {
 
 /**
  * The tree for the checkbox panel. A bucket with two or more statuses shows them as children;
- * a bucket with one status (or none) is a single box. On My leads only the default buckets appear.
+ * a bucket with one status (or none) is a single box.
  */
-export function buildStatusTree(buckets: LeadFilterOptions["buckets"], only?: StatusBucket[]): StatusTree {
+export function buildStatusTree(buckets: LeadFilterOptions["buckets"]): StatusTree {
   const groups: TreeGroup[] = [];
   const leaves = new Map<string, LeafInfo>();
   const byBucket = new Map<StatusBucket, string[]>();
   for (const b of buckets) {
-    if (only && !only.includes(b.bucket)) continue;
     const statuses = b.statuses.map((s) => s.status);
     if (b.statuses.length > 1) {
       const children = b.statuses.map((s) => ({ id: statusLeaf(b.bucket, s.status), label: s.status, count: s.leads }));
@@ -106,7 +98,7 @@ export function buildStatusTree(buckets: LeadFilterOptions["buckets"], only?: St
 
 /**
  * The checked boxes for the filters in the URL. With no `buckets` and no `statuses` every box is
- * checked (on My leads the tree holds only the default buckets, so that is the My leads rule).
+ * checked.
  */
 export function selectionFromFilters(tree: StatusTree, filters: Pick<LeadFilters, "buckets" | "statuses">): Set<string> {
   const out = new Set<string>();
@@ -121,7 +113,7 @@ export function selectionFromFilters(tree: StatusTree, filters: Pick<LeadFilters
 /**
  * The filters for a set of checked boxes, or "none" when no box is checked (the API cannot be
  * asked for "no status", so the screen says so instead of calling it).
- * - every box checked: no status filter (My leads then sends its default buckets, see requestFilters)
+ * - every box checked: no status filter
  * - only whole buckets: `buckets`
  * - otherwise: `statuses`, the exact lead statuses of every checked box
  */
@@ -172,16 +164,23 @@ export function withStatusSelection(filters: LeadFilters, status: Pick<LeadFilte
   return out;
 }
 
-/**
- * The filters sent to api.list_leads. On My leads the buckets are always limited to the default
- * buckets (the owner's rule), whatever the URL says.
- */
-export function requestFilters(mode: ListMode, filters: LeadFilters, defaultBuckets: StatusBucket[]): LeadFilters {
-  if (mode === "all") return filters;
+/** Replaces the formatted-date part of the filters ({} = every date) and keeps the rest. */
+export function withEntryFilter(filters: LeadFilters, entry: Pick<LeadFilters, "entry_month" | "entry_from" | "entry_to">): LeadFilters {
   const out: LeadFilters = { ...filters };
-  const kept = (filters.buckets ?? []).filter((b) => defaultBuckets.includes(b));
-  out.buckets = kept.length ? kept : [...defaultBuckets];
+  delete out.entry_month;
+  delete out.entry_from;
+  delete out.entry_to;
+  if (entry.entry_month) out.entry_month = entry.entry_month;
+  else {
+    if (entry.entry_from) out.entry_from = entry.entry_from;
+    if (entry.entry_to) out.entry_to = entry.entry_to;
+  }
   return out;
+}
+
+/** Every leaf id of the given buckets in the tree: the boxes a status shortcut checks. */
+export function bucketLeaves(tree: StatusTree, buckets: readonly StatusBucket[]): string[] {
+  return buckets.flatMap((b) => tree.byBucket.get(b) ?? []);
 }
 
 // ---------------------------------------------------------------------------

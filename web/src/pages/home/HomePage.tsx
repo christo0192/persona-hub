@@ -21,7 +21,7 @@ import { Stat, StatBand, StatBandLoading } from "../../components/StatBand";
 import { ErrorBlock } from "../../components/States";
 import { fmt, longDay, monthName, pct, pl } from "../../lib/format";
 import { BUCKET_LABEL, BUCKET_ORDER } from "../../lib/labels";
-import { leadsHref } from "../../lib/leadsLink";
+import { leadsHref, workingLeadsHref } from "../../lib/leadsLink";
 import { useCurrentUser } from "../../shell/MeContext";
 import { CALLS_ANCHOR, CallListCard, CallWorkspace } from "./CallList";
 import { Loaded, NumLink, ObjectionList, OwnersTable, PersonaMixList, PodsTable } from "./parts";
@@ -105,7 +105,7 @@ function PaHome({ me }: { me: Me }) {
       <Band counts={counts}>
         {(c) => (
           <StatBand label="Today in figures">
-            <Stat label="My leads" value={c.my_leads} sub={`${fmt(c.ready_to_enrol)} ready to enrol`} to="/my-leads" testId="stat-my-leads" />
+            <Stat label="My leads" value={c.my_leads} sub={`${fmt(c.ready_to_enrol)} ready to enrol`} to={workingLeadsHref()} testId="stat-my-leads" />
             <CallsStat list={calls} fallback={c} />
             <Stat label="Promises due" value={c.promises_due} sub={`${fmt(c.promises_overdue)} overdue`} to={leadsHref({ todo: "promise" })} testId="stat-promises" />
             <Stat label="Ready to enrol" value={c.ready_to_enrol} sub={`${fmt(c.enrolled)} enrolled so far`} testId="stat-rte" />
@@ -152,7 +152,7 @@ function TeamHome({ me }: { me: Me }) {
               label="Team leads"
               value={c.my_leads}
               sub={breakdown.data ? `${fmt(pas)} ${pl(pas, "PA")}, ${fmt(c.in_scope)} leads in all statuses` : `${fmt(c.in_scope)} leads in all statuses`}
-              to="/my-leads"
+              to={workingLeadsHref()}
               testId="stat-my-leads"
             />
             <CallsStat team={teamCalls} fallback={c} />

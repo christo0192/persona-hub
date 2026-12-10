@@ -183,6 +183,25 @@ def test_list_log_has_filters_and_row_count(su, as_user, world):
     assert rows_returned == len(page["rows"])
 
 
+def test_list_log_has_the_date_filter(su, as_user, world):
+    """20261218002500: a date-filtered list is one list row with its filters as given (a page with a
+    cursor too); a refused date filter leaves no row and no count."""
+    user = world.users["mgr_a"]
+    before = len(log_rows(su, user.user_id))
+    api = as_user("mgr_a")
+    filters = {"entry_month": "m2", "buckets": ["dcd", "fu", "int", "ni", "other"]}
+    page = api.call("list_leads", p_filters=filters, p_sort="lead_id", p_size=2)
+    api.call("list_leads", p_filters=filters, p_sort="lead_id", p_size=2, p_cursor=page["next_cursor"])
+    rows = log_rows(su, user.user_id)[before:]
+    assert [(r[0], r[3]["filters"], r[3]["page"]) for r in rows] == [("list", filters, False), ("list", filters, True)]
+    counted = su.execute("select sum(n) from private.rate_counter where user_id = %s and action = 'list'",
+                         [user.user_id]).fetchone()[0]
+    expect_error("invalid_filter", api.call, "list_leads", p_filters={"entry_month": "m9"})
+    assert len(log_rows(su, user.user_id)) == before + 2
+    assert su.execute("select sum(n) from private.rate_counter where user_id = %s and action = 'list'",
+                      [user.user_id]).fetchone()[0] == counted
+
+
 def test_refused_calls_leave_no_log_or_count(su, as_user, world):
     """A refused call rolls back whole; nothing is half-written."""
     user = world.users["pa_a1"]

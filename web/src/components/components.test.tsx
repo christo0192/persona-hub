@@ -83,6 +83,26 @@ describe("CheckboxTreeFilter", () => {
     expect(treeSummary(groups, new Set(["dcd", "fu:b"]))).toBe("2 of 3");
     expect(treeSummary(groups, new Set(["dcd", "not-a-leaf"]))).toBe("Discovery call done");
   });
+
+  it("a preset button checks exactly its boxes and the button names an exact match only", () => {
+    const wide: TreeGroup[] = [...groups, { id: "other", label: "Other statuses", count: 2 }];
+    const preset = { label: "Working statuses", ids: ["dcd", "fu:a", "fu:b"] };
+    function PresetHarness() {
+      const [sel, setSel] = useState(new Set(treeLeaves(wide)));
+      return <CheckboxTreeFilter label="Lead status" groups={wide} selected={sel} onChange={setSel} presets={[preset]} />;
+    }
+    render(<PresetHarness />);
+    fireEvent.click(screen.getByRole("button", { name: "Lead status: All" }));
+    fireEvent.click(screen.getByRole("button", { name: "Working statuses" }));
+    expect(screen.getByRole("button", { name: "Lead status: Working statuses" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Other statuses 2" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Discovery call done 4" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Callback" })).toBeChecked();
+    // one box fewer: no longer the preset
+    fireEvent.click(screen.getByRole("checkbox", { name: "Callback" }));
+    expect(screen.getByRole("button", { name: "Lead status: 2 of 4" })).toBeInTheDocument();
+    expect(treeSummary(wide, new Set(["dcd", "fu:a", "fu:b", "other"]), [preset])).toBe("All");
+  });
 });
 
 describe("Tabs", () => {

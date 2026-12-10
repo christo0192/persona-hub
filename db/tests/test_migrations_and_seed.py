@@ -211,6 +211,17 @@ def test_seed_fills_a_fresh_database(server):
                                    [f"synthetic.advisor{n:03d}@example.test"]).fetchone()[0]
                 groups |= {r["group"] for r in Api(conn, leader).call("call_list", p_pa=pid, p_all=True)["rows"]}
             assert len(groups) >= 3, groups
+
+            # 20261218002500: every "Formatted date" bucket has leads, one lead is future-dated, three have none
+            assert counts["entry_date_leads"] == 13
+            options = Api(conn, leader).call("lead_filter_options")
+            assert [m["code"] for m in options["entry_months"]] == ["m0", "m1", "m2", "m3_older", "none"]
+            assert all(m["leads"] > 0 for m in options["entry_months"]), options["entry_months"]
+            assert sum(m["leads"] for m in options["entry_months"]) == 300
+            assert options["entry_dates"]["max"] > options["today"]
+            assert options["entry_months"][4]["leads"] == 3
+            assert conn.execute("select count(*) from private.lead where entry_date < %s",
+                                [options["entry_months"][3]["to"]]).fetchone()[0] > 0
     finally:
         pgtest.drop_database(server, name)
 

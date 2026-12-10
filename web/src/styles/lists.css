@@ -1,4 +1,4 @@
-/* Leads, My leads, Search, Recent calls and Personas: additions to hub.css for these screens only.
+/* Leads, Search, Recent calls and Personas: additions to hub.css for these screens only.
    Same tokens and conventions (tokens.css colours, no pills, sentence case). Imported by the
    screens' own modules, so it loads with their chunks. */
 
@@ -7,7 +7,20 @@
 .lsb[disabled]{opacity:.55}
 .lid{white-space:nowrap}
 .dt .nw,.dt .sortb{white-space:nowrap}
+/* the "Formatted date" header takes two lines on the narrowest desktops, so the leads table fits */
+@media (max-width:1399px){.dt thead th.c-entry,.dt th.c-entry .sortb{white-space:normal;text-align:left}}
 .matchline{padding:0 var(--pad) 12px;font-size:13px;line-height:20px;color:var(--tx2);min-height:32px}
+.lsp-a{flex-wrap:wrap}
+
+/* ---------- the "Formatted date" panel (DateRangeFilter) ---------- */
+.lsp.drp{max-height:min(600px,calc(80vh / var(--ui-scale)))}
+.drf{border:0;padding:0;margin:0;min-width:0}
+.drf-h{padding:4px 8px 8px;margin-bottom:4px;border-bottom:1px solid var(--line);font-size:13px;line-height:20px;color:var(--tx2)}
+.drf-r{padding:4px 8px 8px 36px}
+.drf-r .flabel{margin:8px 0 4px}
+.drf-r .inp{display:block;width:100%}
+.drf-a{margin-top:12px}
+.drf-e{margin-top:8px;font-size:13px;line-height:20px}
 
 /* ---------- search: the matched words ---------- */
 mark.hl{background:var(--sel);color:var(--sel-on);border-radius:2px;padding:0 2px}

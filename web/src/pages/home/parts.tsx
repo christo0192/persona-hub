@@ -8,7 +8,7 @@ import { DataTable, type Column } from "../../components/DataTable";
 import { PersonaChip, PersonaMark, personaLabel, personaSlot } from "../../components/PersonaMark";
 import { ErrorBlock, LoadingBlock } from "../../components/States";
 import { fmt, monthName } from "../../lib/format";
-import { leadsHref } from "../../lib/leadsLink";
+import { leadsHref, workingLeadsHref } from "../../lib/leadsLink";
 
 /** Loading and error handling around a card body. */
 export function Loaded<T>({
@@ -113,9 +113,9 @@ export function OwnersTable({ rows, monthStart, myPersonId }: { rows: OwnerRow[]
     { id: "leads", header: "Leads", num: true, cell: (r) => <NumLink n={r.leads} to={f(r) ? leadsHref(f(r)!) : undefined} label={`${r.leads} leads for ${r.name ?? "this owner"}`} /> },
     {
       id: "my",
-      header: "My leads",
+      header: "Working leads",
       num: true,
-      cell: (r) => <NumLink n={r.my_leads} to={f(r) ? leadsHref({ ...f(r)!, buckets: ["dcd", "fu", "int", "ni"] }) : undefined} label={`${r.my_leads} working leads for ${r.name ?? "this owner"}`} />,
+      cell: (r) => <NumLink n={r.my_leads} to={f(r) ? workingLeadsHref(f(r)!) : undefined} label={`${r.my_leads} working leads for ${r.name ?? "this owner"}`} />,
     },
     {
       id: "today",
@@ -159,7 +159,7 @@ export function PodsTable({ rows, monthStart }: { rows: PodRow[]; monthStart: st
     },
     { id: "owners", header: "PAs", num: true, cell: (r) => <span className="num">{fmt(r.owners)}</span> },
     { id: "leads", header: "Leads", num: true, cell: (r) => <NumLink n={r.leads} to={link(r)} label={`${r.leads} leads in ${r.pod ?? "no pod"}`} /> },
-    { id: "my", header: "My leads", num: true, cell: (r) => <NumLink n={r.my_leads} to={link(r, { buckets: ["dcd", "fu", "int", "ni"] })} label={`${r.my_leads} working leads in ${r.pod ?? "no pod"}`} /> },
+    { id: "my", header: "Working leads", num: true, cell: (r) => <NumLink n={r.my_leads} to={r.pod ? workingLeadsHref({ pod: r.pod }) : undefined} label={`${r.my_leads} working leads in ${r.pod ?? "no pod"}`} /> },
     { id: "today", header: "Calls today", num: true, cell: (r) => <NumLink n={r.calls_today} to={link(r, { todo: "today" })} label={`${r.calls_today} calls today in ${r.pod ?? "no pod"}`} /> },
     { id: "due", header: "Promises due", num: true, cell: (r) => <NumLink n={r.promises_due} to={link(r, { todo: "promise" })} label={`${r.promises_due} promises due in ${r.pod ?? "no pod"}`} /> },
     { id: "quiet", header: "Going quiet", num: true, cell: (r) => <NumLink n={r.going_quiet} to={link(r, { stages: ["going_quiet"] })} label={`${r.going_quiet} going quiet in ${r.pod ?? "no pod"}`} /> },

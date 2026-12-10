@@ -26,6 +26,8 @@ export interface Column<T> {
   hideHeader?: boolean;
   /** When set, the header is a sort button for this key. */
   sortKey?: string;
+  /** Help text shown on hover over the header. */
+  title?: string;
 }
 
 export interface TableFooter {
@@ -44,6 +46,7 @@ interface Meta {
   className?: string;
   hideHeader?: boolean;
   sortKey?: string;
+  title?: string;
   label: string;
 }
 
@@ -81,7 +84,7 @@ export function DataTable<T>({
         id: c.id,
         header: c.header,
         cell: (ctx) => c.cell(ctx.row.original),
-        meta: { num: c.num, className: c.className, hideHeader: c.hideHeader, sortKey: c.sortKey, label: c.header } satisfies Meta,
+        meta: { num: c.num, className: c.className, hideHeader: c.hideHeader, sortKey: c.sortKey, title: c.title, label: c.header } satisfies Meta,
       })),
     [columns],
   );
@@ -132,6 +135,7 @@ export function DataTable<T>({
                       key={h.id}
                       scope="col"
                       className={cls(m)}
+                      title={m.title}
                       aria-sort={on ? (sort.dir === "asc" ? "ascending" : "descending") : undefined}
                     >
                       {m.sortKey && onSort ? (

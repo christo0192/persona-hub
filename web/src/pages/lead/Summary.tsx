@@ -6,15 +6,16 @@ import type { ReactNode } from "react";
 import type { OpenLead } from "../../api/types";
 import { Icon } from "../../components/Icon";
 import { StatusDot } from "../../components/StatusDot";
+import { ENTRY_HELP } from "../../lib/entryDate";
 import { fmt, shortDay, shortDayOf } from "../../lib/format";
 import { BUCKET_LABEL, TODO_REASON, TODO_STATE } from "../../lib/labels";
 import { useCurrentUser } from "../../shell/MeContext";
 import { CRM_STAGE } from "./logic";
 
-function Row({ label, children, testId }: { label: string; children: ReactNode; testId?: string }) {
+function Row({ label, children, testId, title }: { label: string; children: ReactNode; testId?: string; title?: string }) {
   return (
     <div data-testid={testId}>
-      <dt>{label}</dt>
+      <dt title={title}>{label}</dt>
       <dd>{children}</dd>
     </div>
   );
@@ -76,7 +77,7 @@ export function LeadSummary({ data, canMark }: { data: OpenLead; canMark: boolea
           <Row label="Last connected">{lead.last_connected_at ? shortDayOf(lead.last_connected_at) : none}</Row>
           {lead.followup_on ? <Row label="Follow-up on">{shortDay(lead.followup_on)}</Row> : null}
           {lead.recontact_on ? <Row label="Call again on">{shortDay(lead.recontact_on)}</Row> : null}
-          <Row label="Entered">{lead.entry_date ? shortDay(lead.entry_date) : none}</Row>
+          <Row label="Formatted date" title={ENTRY_HELP}>{lead.entry_date ? shortDay(lead.entry_date) : none}</Row>
           {lead.enrolled ? <Row label="Enrolled">{lead.sale_date ? shortDay(lead.sale_date) : "Yes"}</Row> : null}
           {lead.prior_customer ? <Row label="Customer before">Yes, bought before</Row> : null}
           {lead.course ? <Row label="Course">{lead.course}</Row> : null}

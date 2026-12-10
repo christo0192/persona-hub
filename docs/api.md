@@ -5,7 +5,8 @@ What the app may call, what it sends and what comes back. The source of truth is
 disagree, the SQL wins and this file is wrong: fix it in the same change.
 
 Migrations covered: `20261202000300` (helpers and hooks), `20261202000400` (lead functions),
-`20261202000500` (first admin functions), `20261203000700` (app support), `20261213002000` (lead chat).
+`20261202000500` (first admin functions), `20261203000700` (app support), `20261213002000` (lead chat),
+`20261218002500` (formatted date filter).
 
 ## How to call
 
@@ -113,6 +114,11 @@ team pod at the next data refresh in pod mode, and is the CRM pod in HR mode.
 - Category, objection theme and approach codes (`PAIN_C01`, `OBJ_C03`, `APP_C02`): labels are in
   `app.taxonomy_label`.
 - Roles: `pa`, `manager`, `leadership`, `admin`.
+- Formatted date (`entry_date`, 20261218002500): the date the lead entered the funnel, or last came
+  back into it (the formatted date of the lead's latest funnel cycle; null when that cycle has
+  none). Its month buckets are calendar months relative to today in India time: `m0` this month
+  (future dates too), `m1` the month before, `m2` the month before that, `m3_older` anything
+  earlier, `none` no formatted date. Labels: M0, M-1, M-2, M-3 and older, No formatted date.
 
 ## Functions for every role
 
@@ -206,7 +212,13 @@ Every choice the leads list offers, with counts that match `list_leads` exactly.
   "people_filters": "pod_and_pa",
   "pod": null,
   "pods": [{"pod": "Pod North", "leads": 11}],
-  "pas": [{"person_id": 7, "name": "...", "pod": "...", "leads": 5}]
+  "pas": [{"person_id": 7, "name": "...", "pod": "...", "leads": 5}],
+  "entry_months": [{"code": "m0", "from": "2026-12-01", "to": null, "leads": 30},
+                   {"code": "m1", "from": "2026-11-01", "to": "2026-11-30", "leads": 41},
+                   {"code": "m2", "from": "2026-10-01", "to": "2026-10-31", "leads": 37},
+                   {"code": "m3_older", "from": null, "to": "2026-09-30", "leads": 28},
+                   {"code": "none", "from": null, "to": null, "leads": 3}],
+  "entry_dates": {"min": "2026-05-04", "max": "2026-12-09"}
 }
 ```
 
@@ -220,6 +232,13 @@ Every choice the leads list offers, with counts that match `list_leads` exactly.
   in HR mode, the pod mapping's pod (else the HR pod) in pod mode.
 - `p_pod` (leadership and admin only, else `invalid_argument`) narrows `pas` to owners of leads
   in that pod, so choosing a pod narrows the PA dropdown.
+- `entry_months` (20261218002500) always lists all five formatted-date buckets in this order
+  (see Codes): `from` and `to` are the dates the bucket covers, both inclusive, null for an open
+  end; `leads` counts the caller's scope like every count here (not narrowed by other filters or
+  by `p_pod`), so the five add up to `total` and each equals `list_leads` with that `entry_month`.
+  Month names come from `from` / `to`, never from the browser clock. `entry_dates` is the earliest
+  and latest formatted date in scope (null when no lead has one), for the range inputs' limits.
+  An older server leaves both keys out.
 
 ### `list_leads(p_filters jsonb default '{}', p_sort text default 'priority', p_cursor text default null, p_size int default 50)`
 
@@ -236,6 +255,23 @@ Logged (`list`). Filters (any other key raises `invalid_filter`):
 | `prior_customer` | boolean | |
 | `pa` | number | owner `person_id` |
 | `pod` | string | lead pod |
+| `entry_month` | `m0`, `m1`, `m2`, `m3_older` or `none` | formatted-date bucket (see Codes), computed from today in India time on the server |
+| `entry_from` | string `YYYY-MM-DD` | formatted date on or after this day |
+| `entry_to` | string `YYYY-MM-DD` | formatted date on or before this day |
+
+Formatted date (20261218002500): `entry_from` and `entry_to` are real dates from 2000-01-01 to
+2100-12-31, both inclusive, and either may be left out (an open range). A lead without a
+formatted date is only in `none`, never in a month or a range. A month and a range together are
+refused. Errors (`invalid_filter`, `details`): `entry_month` (not one of the five codes or not a
+string), `entry_from` / `entry_to` (not a string in exactly that form, not a real date, or out of
+range), `entry_range` (from after to), `entry_both` (`entry_month` with `entry_from` or
+`entry_to`; `null` counts as left out).
+
+Pages of a date-filtered list keep the month of their first page: its `next_cursor` carries the
+month base, so "load more" after midnight on the 1st continues the same window, while a new
+first page uses the new month. The month base is checked on the way back (a cursor whose month
+base is not the first of a month within two months of today's gives `invalid_cursor`: restart
+from the first page). Without a date filter the cursor and the result are exactly as before.
 
 Sorts: `priority` (to-do rank), `last_call` (newest first), `entry_date` (newest first),
 `lead_id`; ties break on `lead_id`. `p_size` 1 to 100 (larger is capped).

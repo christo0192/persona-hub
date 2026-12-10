@@ -1,5 +1,5 @@
 /**
- * Placeholder for the screens the next builders add (My leads, Leads, a lead, Personas, a
+ * Placeholder for the screens the next builders add (Leads, a lead, Personas, a
  * persona, Recent calls, a call, Search, Admin, Ops). Replace the route's `lazy` import in
  * app/router.tsx with the real page; delete this file when no route uses it.
  */

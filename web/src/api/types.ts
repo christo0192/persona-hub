@@ -148,6 +148,27 @@ export interface LeadFilters {
   prior_customer?: boolean;
   pa?: number;
   pod?: string;
+  /** Formatted-date month bucket, relative to the server's IST month. Not with entry_from / entry_to. */
+  entry_month?: EntryMonth;
+  /** Formatted date on or after this day (inclusive). */
+  entry_from?: IsoDate;
+  /** Formatted date on or before this day (inclusive). */
+  entry_to?: IsoDate;
+}
+
+/**
+ * Formatted-date buckets: calendar months relative to the server's IST "today".
+ * m0 = this month (future dates included), m1 = last month, m2 = the one before,
+ * m3_older = everything earlier, none = no formatted date.
+ */
+export type EntryMonth = "m0" | "m1" | "m2" | "m3_older" | "none";
+
+/** One bucket in lead_filter_options.entry_months; from / to are inclusive, null when open. */
+export interface EntryMonthOption {
+  code: EntryMonth;
+  from: IsoDate | null;
+  to: IsoDate | null;
+  leads: number;
 }
 
 export type LeadSort = "priority" | "last_call" | "entry_date" | "lead_id";
@@ -212,6 +233,10 @@ export interface LeadFilterOptions {
   pod: string | null;
   pods: { pod: string; leads: number }[] | null;
   pas: { person_id: number; name: string | null; pod: string | null; leads: number }[] | null;
+  /** Formatted-date buckets with their dates and counts. Absent from an older server. */
+  entry_months?: EntryMonthOption[];
+  /** The earliest and latest formatted date in scope. Absent from an older server. */
+  entry_dates?: { min: IsoDate | null; max: IsoDate | null };
 }
 
 export interface SearchRow {

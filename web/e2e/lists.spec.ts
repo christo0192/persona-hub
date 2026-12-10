@@ -1,5 +1,6 @@
 /**
- * Leads, My leads, Search, Recent calls and Personas against the dev stack, for a PA, a manager,
+ * Leads (with the working leads Home links to and the formatted-date filter), Search, Recent calls
+ * and Personas against the dev stack, for a PA, a manager,
  * leadership and an admin. What is on screen (and what the screen asks the API for) is compared
  * with what the API returns for the same user at that moment, never with fixed numbers. Nothing
  * here writes.
@@ -19,9 +20,17 @@ interface ListResult {
   next_cursor: string | null;
   total: number;
 }
+interface EntryMonthOption {
+  code: "m0" | "m1" | "m2" | "m3_older" | "none";
+  from: string | null;
+  to: string | null;
+  leads: number;
+}
 interface Options {
   total: number;
   default_buckets: string[];
+  entry_months?: EntryMonthOption[];
+  entry_dates?: { min: string | null; max: string | null };
   people_filters: "none" | "pa" | "pod_and_pa";
   pods: { pod: string; leads: number }[] | null;
   pas: { person_id: number; name: string | null; leads: number }[] | null;
@@ -167,23 +176,183 @@ test.describe("Leads", () => {
   });
 });
 
-test.describe("My leads", () => {
-  for (const role of ["pa", "manager", "leadership"] as const) {
-    test(`${role}: the default buckets, matching Home's figure`, async ({ page }) => {
-      const opts = await rpcAs<Options>(USERS[role], "lead_filter_options");
+// The working statuses: Discovery call done, Follow up, Interested and Not interested (web
+// lib/leadsLink.ts WORKING_BUCKETS, the API's default_buckets). Home's "My leads" / "Team leads"
+// figures and the "Working leads" columns open Leads with these four checked.
+const WORKING = ["dcd", "fu", "int", "ni"];
+const WORKING_URL = /\/leads\?buckets=dcd&buckets=fu&buckets=int&buckets=ni(&|$)/;
+
+test.describe("Working leads from Home", () => {
+  test("the web's working statuses are the API's default buckets", async () => {
+    for (const role of ["pa", "manager", "leadership", "admin"] as const) {
+      expect((await rpcAs<Options>(USERS[role], "lead_filter_options")).default_buckets, role).toEqual(WORKING);
+    }
+  });
+
+  for (const role of ["pa", "manager"] as const) {
+    test(`${role}: the Home tile opens Leads with the four working statuses, and the count matches`, async ({ page }) => {
+      await open(page, role, "/");
+      const tile = page.getByTestId("stat-my-leads");
+      await expect(tile).toBeVisible();
+      const req = page.waitForRequest(isList);
+      await tile.click();
+      await expect(page).toHaveURL(WORKING_URL);
+      expect((await req).postDataJSON().p_filters).toEqual({ buckets: WORKING });
+      await expect(page.getByRole("button", { name: /^Lead status:/ })).toHaveText("Lead status: Working statuses");
       await expect(async () => {
         const counts = await rpcAs<{ my_leads: number }>(USERS[role], "home_counts");
-        const api = await listAs(role, { buckets: opts.default_buckets });
+        const api = await listAs(role, { buckets: WORKING });
         expect(api.total).toBe(counts.my_leads);
       }).toPass({ timeout: 20_000 });
-      const req = page.waitForRequest(isList);
-      await open(page, role, "/my-leads");
-      expect((await req).postDataJSON().p_filters).toEqual({ buckets: opts.default_buckets });
-      await expectRowsMatch(page, () => listAs(role, { buckets: opts.default_buckets }));
-      await page.getByRole("button", { name: /^Lead status/ }).click();
-      await expect(page.getByRole("group", { name: "Lead status" }).getByRole("checkbox", { name: /^Other statuses/ })).toHaveCount(0);
+      await expectRowsMatch(page, () => listAs(role, { buckets: WORKING }));
     });
   }
+
+  for (const [role, table] of [
+    ["manager", "owners-table"],
+    ["leadership", "pods-table"],
+  ] as const) {
+    test(`${role}: a "Working leads" number opens Leads with the four statuses and that many leads`, async ({ page }) => {
+      await open(page, role, "/");
+      const t = page.getByTestId(table);
+      await expect(t.locator("thead")).toContainText("Working leads");
+      await expect(t.locator("thead")).not.toContainText("My leads");
+      const link = t.getByRole("link", { name: /working leads/ }).first();
+      const n = Number((await link.textContent())?.replace(/,/g, ""));
+      expect(n).toBeGreaterThan(0);
+      await link.click();
+      await expect(page).toHaveURL(WORKING_URL);
+      await expect(page.getByTestId("match-line")).toHaveText(new RegExp(`^${fmt(n)} leads? match`), { timeout: 20_000 });
+    });
+  }
+
+  test("an old /my-leads link opens Leads with its filters kept, and Back does not bounce", async ({ page }) => {
+    await open(page, "pa", "/");
+    await expect(page.getByTestId("home-pa")).toBeVisible();
+    const req = page.waitForRequest(isList);
+    await page.goto("/my-leads?buckets=ni&sort=last_call");
+    await expect(page).toHaveURL(/\/leads\?buckets=ni&sort=last_call$/);
+    expect((await req).postDataJSON()).toMatchObject({ p_filters: { buckets: ["ni"] }, p_sort: "last_call" });
+    await expect(page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "My leads" })).toHaveCount(0);
+    await page.goBack();
+    await expect(page).not.toHaveURL(/\/(my-)?leads/);
+  });
+});
+
+test.describe("Formatted date", () => {
+  const monthLabel = (o: EntryMonthOption) => {
+    const name = { m0: "M0", m1: "M-1", m2: "M-2", m3_older: "M-3 and older", none: "No formatted date" }[o.code];
+    if (!o.from || o.code === "m3_older" || o.code === "none") return name;
+    const d = new Date(`${o.from}T12:00:00Z`);
+    return `${name}, ${d.toLocaleString("en-GB", { month: "long", timeZone: "UTC" })} ${d.getUTCFullYear()}`;
+  };
+  const leadsWord = (n: number) => `${fmt(n)} ${n === 1 ? "lead" : "leads"}`;
+
+  test("the options' counts are the list's totals, and the five buckets add up to every lead", async () => {
+    for (const role of ["pa", "leadership"] as const) {
+      await expect(async () => {
+        const opts = await rpcAs<Options>(USERS[role], "lead_filter_options");
+        expect(opts.entry_months?.map((o) => o.code)).toEqual(["m0", "m1", "m2", "m3_older", "none"]);
+        let sum = 0;
+        for (const o of opts.entry_months ?? []) {
+          expect((await listAs(role, { entry_month: o.code })).total, `${role} ${o.code}`).toBe(o.leads);
+          sum += o.leads;
+        }
+        expect(sum).toBe(opts.total);
+      }).toPass({ timeout: 30_000 });
+    }
+  });
+
+  test("leadership: choose M-1; the address, the request and the match line follow; Clear filters removes it", async ({ page }) => {
+    const opts = await rpcAs<Options>(USERS.leadership, "lead_filter_options");
+    const m1 = opts.entry_months?.find((o) => o.code === "m1");
+    expect(m1, "the seed spreads leads over M0 to M-4").toBeTruthy();
+    expect(m1!.leads).toBeGreaterThan(0);
+    await open(page, "leadership", "/leads");
+    await expect(page.getByTestId("leads-table")).toBeVisible();
+    const button = page.getByRole("button", { name: /^Formatted date:/ });
+    await expect(button).toHaveText("Formatted date: All");
+    await button.click();
+    const group = page.getByRole("group", { name: "Formatted date" });
+    for (const o of opts.entry_months ?? []) {
+      const radio = group.getByRole("radio", { name: `${monthLabel(o)}, ${leadsWord(o.leads)}` });
+      await expect(radio).toHaveCount(o.code === "none" && o.leads === 0 ? 0 : 1);
+    }
+    const req = page.waitForRequest(isList);
+    await group.getByRole("radio", { name: new RegExp(`^${monthLabel(m1!)},`) }).check();
+    expect((await req).postDataJSON().p_filters).toEqual({ entry_month: "m1" });
+    await expect(page).toHaveURL(/[?&]entry_month=m1(&|$)/);
+    await expect(button).toHaveText(`Formatted date: ${monthLabel(m1!)}`);
+    await expectRowsMatch(page, () => listAs("leadership", { entry_month: "m1" }));
+
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Clear filters" }).click();
+    await expect(page).not.toHaveURL(/entry_/);
+    await expect(button).toHaveText("Formatted date: All");
+  });
+
+  test("a PA: a custom range applies on Apply and equals that month", async ({ page }) => {
+    const opts = await rpcAs<Options>(USERS.pa, "lead_filter_options");
+    const m1 = opts.entry_months?.find((o) => o.code === "m1");
+    expect(m1?.from && m1.to).toBeTruthy();
+    await open(page, "pa", "/leads");
+    await expect(page.getByTestId("leads-table")).toBeVisible();
+    await page.getByRole("button", { name: /^Formatted date:/ }).click();
+    const group = page.getByRole("group", { name: "Formatted date" });
+    await group.getByRole("radio", { name: "Custom range" }).check();
+    let sent = 0;
+    page.on("request", (r) => {
+      if (isList(r)) sent++;
+    });
+    await group.getByLabel("From", { exact: true }).fill(m1!.from!);
+    await group.getByLabel("To", { exact: true }).fill(m1!.to!);
+    expect(sent, "typing a date sends nothing").toBe(0);
+    const req = page.waitForRequest(isList);
+    await group.getByRole("button", { name: "Apply" }).click();
+    expect((await req).postDataJSON().p_filters).toEqual({ entry_from: m1!.from, entry_to: m1!.to });
+    await expect(page).toHaveURL(new RegExp(`entry_from=${m1!.from}&entry_to=${m1!.to}`));
+    if (m1!.leads > 0) await expectRowsMatch(page, () => listAs("pa", { entry_from: m1!.from, entry_to: m1!.to }));
+    else await expect(page.getByTestId("match-line")).toHaveText(/^0 leads match/);
+    expect((await listAs("pa", { entry_from: m1!.from, entry_to: m1!.to })).total).toBe((await listAs("pa", { entry_month: "m1" })).total);
+
+    // From after To: an announced message, and nothing is sent
+    await group.getByLabel("From", { exact: true }).fill(m1!.to!);
+    await group.getByLabel("To", { exact: true }).fill(m1!.from!);
+    const before = sent;
+    await group.getByRole("button", { name: "Apply" }).click();
+    await expect(group.getByRole("alert")).toHaveText("From must be on or before To");
+    expect(sent).toBe(before);
+  });
+
+  test("works by keyboard only: Tab, arrows, Escape", async ({ page }) => {
+    await open(page, "pa", "/leads");
+    await expect(page.getByTestId("leads-table")).toBeVisible();
+    const button = page.getByRole("button", { name: /^Formatted date:/ });
+    await button.focus();
+    await page.keyboard.press("Enter");
+    await expect(button).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("radio", { name: "All dates" })).toBeFocused();
+    const req = page.waitForRequest(isList);
+    await page.keyboard.press("ArrowDown");
+    expect((await req).postDataJSON().p_filters).toEqual({ entry_month: "m0" });
+    await expect(page).toHaveURL(/entry_month=m0/);
+    await page.keyboard.press("Escape");
+    await expect(button).toHaveAttribute("aria-expanded", "false");
+    await expect(button).toBeFocused();
+  });
+
+  test("the column shows each row's formatted date and the header sorts newest first", async ({ page }) => {
+    await open(page, "leadership", "/leads");
+    const table = page.getByTestId("leads-table");
+    await expect(table).toBeVisible();
+    await expect(table.locator("thead")).toContainText("Formatted date");
+    const req = page.waitForRequest(isList);
+    await table.getByRole("button", { name: /Formatted date/ }).click();
+    expect((await req).postDataJSON().p_sort).toBe("entry_date");
+    await expect(page).toHaveURL(/sort=entry_date/);
+    await expectRowsMatch(page, () => listAs("leadership", {}, "entry_date"));
+  });
 });
 
 test.describe("Search", () => {

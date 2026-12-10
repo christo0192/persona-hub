@@ -8,6 +8,7 @@ import { SELFTEST_MARK } from "./csp-teardown";
 import { signIn } from "./helpers";
 import { USERS } from "./stack";
 
+// "/my-leads" is an old address that now redirects to Leads: it proves the redirect works under the policy.
 const SCREENS = ["/", "/my-leads", "/leads", "/personas", "/calls", "/search?q=synthetic"];
 
 function watchConsole(page: Page): string[] {

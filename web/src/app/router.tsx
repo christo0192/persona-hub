@@ -4,7 +4,8 @@
  *   lazy: () => import("../pages/leads/LeadsPage"),
  * and wrap role-limited screens in <RequireArea area="admin|ops"> inside the page.
  */
-import { createBrowserRouter, type RouteObject } from "react-router-dom";
+import { createBrowserRouter, replace, type RouteObject } from "react-router-dom";
+import { myLeadsTarget } from "../lib/leadsLink";
 import { NotFoundPage } from "../pages/NotFoundPage";
 import { RootRoute } from "../pages/RootRoute";
 import { RouteErrorPage } from "../pages/RouteErrorPage";
@@ -22,7 +23,9 @@ export const routes: RouteObject[] = [
         errorElement: <RouteErrorPage />,
         children: [
           { index: true, lazy: () => import("../pages/home/HomePage") },
-          { path: "my-leads", lazy: () => import("../pages/leads/MyLeadsPage") },
+          // My leads is now Leads with the four working statuses checked; old links keep their filters.
+          // replace, not redirect: Back must not land on /my-leads and bounce forward again.
+          { path: "my-leads", loader: ({ request }) => replace(myLeadsTarget(new URL(request.url).search)) },
           { path: "leads", lazy: () => import("../pages/leads/LeadsPage") },
           { path: "leads/:leadId", lazy: () => import("../pages/lead/LeadPage") },
           { path: "personas", lazy: () => import("../pages/personas/PersonasPage") },

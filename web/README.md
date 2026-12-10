@@ -45,13 +45,17 @@ How to run it locally is in the root `README.md` ("Running the app locally").
    The database checks the role again on every call; this only gives a clear page.
 5. Every block that loads data shows a loading, an empty and an error state (see below).
 
-Routes already reserved: `/my-leads`, `/leads`, `/leads/:leadId`, `/personas`,
+Routes already reserved: `/leads`, `/leads/:leadId`, `/personas`,
 `/personas/:pid`, `/calls`, `/calls/:callId`, `/search?q=`, `/admin`, `/ops`.
 The Leads URL mirrors `list_leads` filters: build links with `leadsHref(filters, sort)` and read
 them with `parseLeadsSearch(location.search)` (`src/lib/leadsLink.ts`). Home already links with
 it (`/leads?todo=today`, `/leads?pa=7&todo=promise`, `/leads?stages=going_quiet`,
-`/leads?pod=...`, `/leads?buckets=dcd&buckets=fu`). "My leads" is `/my-leads` (buckets dcd, fu,
-int, ni).
+`/leads?pod=...`, `/leads?buckets=dcd&buckets=fu`). The working leads (statuses dcd, fu, int,
+ni; Home's "My leads" / "Team leads" figure) are `workingLeadsHref()`. The old `/my-leads`
+address redirects there (replacing the history entry) with its filters and sort kept
+(`myLeadsTarget`). The formatted-date filter is `entry_month=m0|m1|m2|m3_older|none` or
+`entry_from=YYYY-MM-DD&entry_to=YYYY-MM-DD`; month names and buckets always come from the server's
+dates (`src/lib/entryDate.ts`), never from the browser clock.
 
 ## Calling an API function
 
@@ -88,7 +92,7 @@ const lead = useQuery<OpenLead, AppError>({
 - `tokens.css` holds every colour, for Dark (default) and Bold (`<html data-finish="bold">`).
   Use the tokens (`var(--tx)`, `var(--s1)`, `var(--line)`, ...); never a literal colour.
 - `hub.css` is the prototype's stylesheet, ported as is (changes are marked `production:`).
-  Reuse its classes before adding new ones; put additions in `app.css`. Leads, My leads,
+  Reuse its classes before adding new ones; put additions in `app.css`. Leads,
   Search, Recent calls and Personas keep theirs in `lists.css`, imported by those pages.
 - Persona colour appears only in the persona mark and the persona mix chart. No pills (status
   is a dot and text, `StatusDot`; only "Overdue" is a tinted tag), no KPI cards (one stat band),
@@ -137,7 +141,7 @@ it, and `src/auth/dev/exclusion.test.ts` plus `npm run check:dist` check the bui
   against the dev database (`HUB_TEST_DATABASE_URL` in CI, else the local Postgres on 54329).
 - `SCREENS=1 npx playwright test screens` writes screenshots of Home for each role, both looks
   and four widths to `test-results/screens/`; `SCREENS=1 npx playwright test screens-lists` does
-  the same for Leads, My leads, Search, Recent calls and Personas (`SCREEN_DIR` moves the files).
+  the same for Leads, Search, Recent calls and Personas (`SCREEN_DIR` moves the files).
 - Two people running the end-to-end tests at once on one machine: give each run its own dev
   server and output folder (`HUB_E2E_PORT=5184 npx playwright test --output <folder>`), or one
   run stops the other's server and clears its results.
