@@ -1,42 +1,55 @@
 /**
- * The lead page (/leads/:leadId), as in the approved prototype without its sample-only parts
- * (opening line, call mode, handover): the lead's facts on the left, promises and the Overview
- * and Activity tabs in the middle, the persona and its playbook on the right.
+ * The lead page (/leads/:leadId): the header, a bar pinned under the top bar on every tab (the
+ * lead's key facts, its open promises and the tab list), then one of five tabs:
+ *   Prepare (no parameter) · Objections and questions (?tab=objections) · Calls (?tab=calls)
+ *   · Coaching (?tab=coaching) · Facts and activity (?tab=facts)
+ * Older addresses (?tab=activity, ?tab=overview) are rewritten once. Choosing a tab with a click,
+ * Enter or Space adds a history entry, so Back returns to the previous tab; the arrow keys, Home
+ * and End replace it.
  *
- * Data: api.open_lead (everything on first paint, with the first page of activity),
- * api.lead_activity (later activity pages), api.mark_promise (owner and manager only),
- * api.persona_page (the playbook), api.personas and app.taxonomy_label (names and labels).
- * Ask Luna (chat/LeadChat.tsx) adds its own launcher and popover when chat is on for the person.
- * A lead that does not exist and a lead outside the caller's scope show the same page.
+ * Data: api.open_lead (everything on first paint, with the first page of activity; one request per
+ * open, never one per tab), api.lead_activity (later activity pages, on Load more),
+ * api.mark_promise (owner and manager only), api.persona_page (the playbook), api.personas and
+ * app.taxonomy_label (names and labels). Ask Luna (chat/LeadChat.tsx) adds its own launcher and
+ * popover when chat is on for the person. A lead that does not exist and a lead outside the
+ * caller's scope show the same page.
  */
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { AppError } from "../../api/errors";
 import { api } from "../../api/functions";
-import { usePersonaNames } from "../../api/queries";
 import type { OpenLead } from "../../api/types";
 import { PageHeader, usePageTitle } from "../../components/PageHeader";
-import { GROUP_NAMES, PersonaChip, personaLabel, personaSlot } from "../../components/PersonaMark";
 import { EmptyState, ErrorBlock, LoadingBlock } from "../../components/States";
-import { StatusDot } from "../../components/StatusDot";
-import { TabPanel, Tabs } from "../../components/Tabs";
-import { TODO_STATE } from "../../lib/labels";
+import { TabPanel, Tabs, type TabVia } from "../../components/Tabs";
+import { cssRect } from "../../lib/uiScale";
 import { useCurrentUser } from "../../shell/MeContext";
-import { LeadActivity } from "./Activity";
+import { useActivityPages } from "./Activity";
+import { CaseBar } from "./CaseBar";
 import { LeadChat } from "./chat/LeadChat";
-import { canMarkPromises } from "./logic";
-import { LeadOverview } from "./Overview";
-import { PersonaPanel } from "./PersonaPanel";
-import { PromisesCard } from "./Promises";
-import { LeadSummary } from "./Summary";
+import { canMarkPromises, type DialFilter } from "./logic";
+import { CallsTab } from "./tabs/CallsTab";
+import { CoachingTab } from "./tabs/CoachingTab";
+import { FactsTab } from "./tabs/FactsTab";
+import { ObjectionsTab } from "./tabs/ObjectionsTab";
+import { PrepareTab } from "./tabs/PrepareTab";
+import {
+  callNumbers,
+  evidenceIds,
+  LEAD_TABS,
+  pairObjections,
+  parseLeadTab,
+  tabCounts,
+  tabSearch,
+  type AnsweredFilter,
+  type JumpTarget,
+  type LeadTab,
+  type ResultFilter,
+} from "./tabsLogic";
 import "./lead.css";
 
 export const openLeadKey = (leadId: string) => ["open_lead", leadId] as const;
-
-const TABS = [
-  { id: "overview", label: "Overview" },
-  { id: "activity", label: "Activity" },
-];
 
 export function LeadPage() {
   const { leadId = "" } = useParams();
@@ -60,7 +73,8 @@ export function LeadPage() {
     if (q.error.kind === "not_found" || q.error.kind === "invalid_input") return <LeadNotFound />;
     return <LeadError error={q.error} onRetry={() => void q.refetch()} leadId={leadId} />;
   }
-  return <LeadRecord data={q.data} />;
+  // keyed by lead: filters, folded rows and loaded activity pages belong to one lead
+  return <LeadRecord key={q.data.lead.lead_id} data={q.data} />;
 }
 
 export { LeadPage as Component };
@@ -97,57 +111,105 @@ function LeadError({ error, onRetry, leadId }: { error: AppError; onRetry: () =>
 
 function LeadRecord({ data }: { data: OpenLead }) {
   const me = useCurrentUser();
-  const { names } = usePersonaNames();
   const [search, setSearch] = useSearchParams();
-  const tab = search.get("tab") === "activity" ? "activity" : "overview";
-  const { lead, state, persona } = data;
-  const todo = TODO_STATE[state.todo_state];
+  const { tab: fromAddress, rewrite } = parseLeadTab(search);
+  const here = search.toString();
+  // A tab chosen here shows at once; the address catches up a moment later (navigation renders as a
+  // transition). Until it does, a second key press must start from the tab now shown, not from the
+  // one the address still names, or it is lost. Once the address changes, the address decides.
+  const [chosen, setChosen] = useState<{ tab: LeadTab; from: string } | null>(null);
+  const tab = chosen && chosen.from === here ? chosen.tab : fromAddress;
+  useEffect(() => setChosen(null), [here]);
+  const { lead } = data;
   const canMark = canMarkPromises(me, lead);
   const sub = [lead.role_domain, lead.experience_band, lead.city ? `in ${lead.city}` : null].filter(Boolean).join(", ");
 
-  const code = persona?.persona_code ?? null;
-  const shownCode = code === "PROV" ? persona?.persona_suggested ?? null : code;
+  // what each tab keeps while another tab is shown (the panels unmount when hidden)
+  const [showClosed, setShowClosed] = useState(false);
+  const [dialFilter, setDialFilter] = useState<DialFilter>("all");
+  const [dialsExpanded, setDialsExpanded] = useState(false);
+  const [objFilter, setObjFilter] = useState<ResultFilter>("all");
+  const [qFilter, setQFilter] = useState<AnsweredFilter>("all");
+  const [jump, setJump] = useState<JumpTarget | null>(null);
+  const pages = useActivityPages(data);
 
-  const onTab = (id: string) => {
-    const next = new URLSearchParams(search);
-    if (id === "overview") next.delete("tab");
-    else next.set("tab", id);
-    setSearch(next, { replace: true });
+  const evidence = useMemo(() => evidenceIds(data.not_enrolled), [data.not_enrolled]);
+  const objections = useMemo(() => pairObjections(data.items, data.exchanges, callNumbers(data), evidence), [data, evidence]);
+  const counts = tabCounts(data, objections, { loaded: pages.rows.length, more: pages.hasMore });
+  const tabs = LEAD_TABS.map((t) => ({ ...t, count: counts[t.id] }));
+
+  // an old or unknown tab name: written once in its plain form, without a history entry
+  useEffect(() => {
+    if (rewrite) setSearch(tabSearch(search, tab), { replace: true });
+  }, [rewrite, search, setSearch, tab]);
+
+  const select = (id: LeadTab, replace: boolean) => {
+    if (id === tab) return;
+    setChosen({ tab: id, from: here });
+    setSearch(tabSearch(search, id), { replace });
   };
+  const onTab = (id: string, via: TabVia) => select(id as LeadTab, via === "key");
+
+  /** Another tab's section, with focus on its heading ("Open in Prepare", "Evidence in Coaching"). */
+  const goTo = (id: LeadTab, target: JumpTarget) => {
+    select(id, false);
+    setJump(target);
+  };
+  const jumped = useCallback(() => setJump(null), []);
+
+  // after a switch, a panel that starts above the pinned bar is brought up to just under it
+  const shownTab = useRef(tab);
+  useEffect(() => {
+    if (shownTab.current === tab) return;
+    shownTab.current = tab;
+    if (jump) return;
+    const panel = document.getElementById(`lead-tab-panel-${tab}`);
+    const bar = document.querySelector<HTMLElement>("[data-testid=case-bar]");
+    if (!panel || !bar || getComputedStyle(bar).position !== "sticky") return;
+    if (cssRect(panel).top < cssRect(bar).bottom) panel.scrollIntoView?.({ block: "start" });
+  }, [tab, jump]);
 
   return (
-    <div data-testid="lead-page">
-      <PageHeader
-        title={`Lead ${lead.lead_id}`}
-        sub={sub || undefined}
-        crumbs={[{ label: "Leads", to: "/leads" }, { label: `Lead ${lead.lead_id}` }]}
-        extra={
-          <div className="ph-meta ph-badges" data-testid="lead-badges">
-            {shownCode && personaSlot(shownCode) ? (
-              <PersonaChip code={shownCode} name={personaLabel(shownCode, names)} low={code === "PROV" ? "Provisional" : undefined} />
-            ) : (
-              <span className="metas">{code ? (GROUP_NAMES[code] ?? code) : "Not analysed yet"}</span>
-            )}
-            {lead.lead_status ? <span className="metas">{lead.lead_status}</span> : null}
-            <StatusDot label={todo.label} tone={todo.tone} />
-          </div>
-        }
-      />
-      <div className="rec">
-        <LeadSummary data={data} canMark={canMark} />
-        <div className="r-main">
-          <PromisesCard data={data} canMark={canMark} />
-          <section className="card r-tabs" aria-label="Lead details">
-            <Tabs label="Lead details" tabs={TABS} selected={tab} onSelect={onTab} idPrefix="lead-tab" />
-            <TabPanel id="overview" selected={tab} idPrefix="lead-tab">
-              <LeadOverview data={data} />
-            </TabPanel>
-            <TabPanel id="activity" selected={tab} idPrefix="lead-tab">
-              <LeadActivity data={data} />
-            </TabPanel>
-          </section>
-        </div>
-        <PersonaPanel persona={persona} calls={data.calls} />
+    <div className="lead-page" data-testid="lead-page">
+      {/* the actions slot is kept empty on purpose, so actions can be added without moving anything */}
+      <PageHeader title={`Lead ${lead.lead_id}`} sub={sub || undefined} crumbs={[{ label: "Leads", to: "/leads" }, { label: `Lead ${lead.lead_id}` }]} actions={<></>} />
+      <CaseBar data={data} onOpenPromises={() => goTo("prepare", "promises")}>
+        <Tabs label="Lead" tabs={tabs} selected={tab} onSelect={onTab} idPrefix="lead-tab" className="lead-tabs" />
+      </CaseBar>
+      <div className="lead-panels">
+        <TabPanel id="prepare" selected={tab} idPrefix="lead-tab">
+          <PrepareTab
+            data={data}
+            canMark={canMark}
+            objections={objections}
+            evidence={evidence}
+            showClosed={showClosed}
+            onShowClosed={setShowClosed}
+            jump={jump}
+            onJumped={jumped}
+            onJump={goTo}
+          />
+        </TabPanel>
+        <TabPanel id="objections" selected={tab} idPrefix="lead-tab">
+          <ObjectionsTab data={data} objections={objections} evidence={evidence} objFilter={objFilter} onObjFilter={setObjFilter} qFilter={qFilter} onQFilter={setQFilter} />
+        </TabPanel>
+        <TabPanel id="calls" selected={tab} idPrefix="lead-tab">
+          <CallsTab
+            data={data}
+            objections={objections}
+            evidence={evidence}
+            filter={dialFilter}
+            expanded={dialsExpanded}
+            onFilter={setDialFilter}
+            onExpanded={setDialsExpanded}
+          />
+        </TabPanel>
+        <TabPanel id="coaching" selected={tab} idPrefix="lead-tab">
+          <CoachingTab data={data} evidence={evidence} jump={jump} onJumped={jumped} />
+        </TabPanel>
+        <TabPanel id="facts" selected={tab} idPrefix="lead-tab">
+          <FactsTab data={data} canMark={canMark} pages={pages} />
+        </TabPanel>
       </div>
       {/* keyed by lead: the page is reused for a cached lead, the chat must start afresh */}
       <LeadChat key={lead.lead_id} data={data} />

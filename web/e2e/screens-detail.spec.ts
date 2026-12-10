@@ -1,5 +1,5 @@
 /**
- * Screenshots for a person to look at (not assertions): the lead page (both tabs), every Admin
+ * Screenshots for a person to look at (not assertions): the lead page (every tab), every Admin
  * tab and Ops. Runs only with SCREENS=1; files go to test-results/screens/.
  *   SCREENS=1 npx playwright test screens-detail
  * SCREEN_WIDTHS=1440 and SCREEN_LOOKS=Dark narrow the set; SCREEN_DIR moves the files.
@@ -14,8 +14,10 @@ const DIR = process.env.SCREEN_DIR ?? "test-results/screens";
 
 test.skip(!process.env.SCREENS, "set SCREENS=1 to take screenshots");
 
+const LEAD_TABS: [string, string][] = ["prepare", "objections", "calls", "coaching", "facts"].map((t) => [`lead-${t}`, `lead?tab=${t}`]);
+
 const SETS: { role: keyof typeof USERS; routes: [string, string][] }[] = [
-  { role: "pa", routes: [["lead", "lead"], ["lead-activity", "lead?tab=activity"]] },
+  { role: "pa", routes: LEAD_TABS },
   { role: "manager", routes: [["lead", "lead"]] },
   {
     role: "leadership",

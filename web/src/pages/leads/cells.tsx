@@ -7,7 +7,9 @@ import { ENTRY_LABEL, dayMonYear, monthBucket } from "../../lib/entryDate";
 import { fmt, pl, shortDay, shortDayOf } from "../../lib/format";
 import { BUCKET_LABEL, TODO_STATE } from "../../lib/labels";
 
-export const leadHref = (leadId: string) => `/leads/${encodeURIComponent(leadId)}`;
+/** A lead's page; with a tab, that tab (Prepare, the default, has no parameter). */
+export const leadHref = (leadId: string, tab?: "prepare" | "objections" | "calls" | "coaching" | "facts") =>
+  `/leads/${encodeURIComponent(leadId)}${tab && tab !== "prepare" ? `?tab=${tab}` : ""}`;
 
 export function LeadLink({ id }: { id: string }) {
   return (

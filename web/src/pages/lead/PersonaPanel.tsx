@@ -15,16 +15,7 @@ import { Icon } from "../../components/Icon";
 import { GROUP_NAMES, PersonaMark, personaClass, personaLabel, personaSlot } from "../../components/PersonaMark";
 import { ErrorBlock, LoadingBlock } from "../../components/States";
 import { shortDayOf } from "../../lib/format";
-import { anchorCallWords, placementAnchor } from "./logic";
-
-/** What the group codes mean, in plain words. App terms, not persona content. */
-const GROUP_TEXT: Record<string, string> = {
-  PROV: "The calls so far point to a persona but the evidence is not strong enough to count it. It is shown as the best fit.",
-  NCP: "The calls do not point to one persona.",
-  LOG: "The calls were only about logistics, such as timings and payment steps.",
-  NMP: "What the lead said does not match any persona.",
-  INSUF: "Not enough has been said on the calls yet to place the lead.",
-};
+import { anchorCallWords, GROUP_TEXT, placementAnchor } from "./logic";
 
 /** What the anchor's kind means, in plain words. */
 const ANCHOR_KIND: Record<string, string> = { pain: "a pain", motivation: "a motivation" };

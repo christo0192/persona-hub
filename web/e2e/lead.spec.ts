@@ -33,11 +33,11 @@ interface Dials {
 interface Lead {
   lead: { lead_id: string; lead_status: string | null; calls: number; owner_person_id: number | null; manager_person_id: number | null };
   persona: { persona_code: string | null; persona_suggested: string | null } | null;
-  insight: { card: { story?: { stale: boolean } | null; situation?: string | null } } | null;
-  items: { kind: string }[];
+  insight: { card: { story?: { stale: boolean } | null; situation?: string | null; pay_quotes?: { quote?: string | null }[] } } | null;
+  items: { kind: string; item_id: string }[];
   skill_gaps: { agreement: string; gaps: unknown[] };
   not_enrolled: { state: string; assessment: unknown; advisor_factors: unknown[] } | null;
-  exchanges: unknown[];
+  exchanges: { exchange_id: string }[];
   promises: Promise_[];
   activity: { rows: Activity[]; next_cursor: string | null };
   dials?: Dials;
@@ -55,34 +55,34 @@ async function personaName(email: string, code: string | null): Promise<string |
   return p.personas.find((x) => x.pid === code)?.name ?? null;
 }
 
-/** The page shows what open_lead returned for this user. */
+const tabNamed = (page: Page, name: string) => page.getByRole("tab", { name: new RegExp(`^${name}`) });
+
+/** The page shows what open_lead returned for this user, tab by tab. */
 async function expectLeadPage(page: Page, email: string, leadId: string): Promise<Lead> {
   const d = await rpcAs<Lead>(email, "open_lead", { p_lead_id: leadId });
   await page.goto(`/leads/${leadId}`);
   await expect(page.getByTestId("lead-page")).toBeVisible();
   await expect(page.getByRole("heading", { level: 1, name: `Lead ${leadId}` })).toBeVisible();
-  await expect(page.getByTestId("lf-id")).toContainText(leadId);
-  if (d.lead.lead_status) await expect(page.getByTestId("lf-status")).toContainText(d.lead.lead_status);
-  await expect(page.getByTestId("lf-calls")).toContainText(fmt(d.lead.calls));
-  await expect(page.getByTestId("promise")).toHaveCount(d.promises.length);
-  // skill gaps have their own section, one entry per gap the server compared
-  await expect(page.getByTestId("lead-items").locator("li")).toHaveCount(d.items.filter((i) => i.kind !== "gap").length);
-  await expect(page.getByTestId("lead-gaps").getByTestId("gap")).toHaveCount(d.skill_gaps.gaps.length);
-  await expect(page.getByTestId("lead-exchanges").locator("tbody tr")).toHaveCount(d.exchanges.length);
-  // why the lead has not enrolled: nothing for an enrolled lead (null), else the section and the
-  // advisor's side call by call
-  if (d.not_enrolled) {
-    await expect(page.getByTestId("not-enrolled")).toBeVisible();
-    await expect(page.getByTestId("advisor-side").getByTestId("advisor-factor")).toHaveCount(d.not_enrolled.advisor_factors.length);
-  } else {
-    await expect(page.getByTestId("not-enrolled")).toHaveCount(0);
+  // the pinned bar, on every tab
+  await expect(page.getByTestId("cb-calls")).toContainText(`${fmt(d.lead.calls)} dialled`);
+
+  // Prepare: the open promises as rows, the closed ones folded into one row until Show
+  const open = d.promises.filter((p) => p.state === "open" && p.mark == null).length;
+  await expect(page.getByTestId("promise")).toHaveCount(open);
+  if (open < d.promises.length) {
+    await page.getByTestId("promises-show-closed").click();
+    await expect(page.getByTestId("promise")).toHaveCount(d.promises.length);
   }
+  // what they said: pains, reasons, outcomes and pay; skill gaps, objections and questions have their own places
+  const pay = (d.insight?.card.pay_quotes ?? []).filter((q) => typeof q?.quote === "string" && q.quote.trim()).length;
+  const said = d.items.filter((i) => i.kind === "pain" || i.kind === "motivation" || i.kind === "outcome").length + pay;
+  await expect(page.getByTestId("lead-items").locator("li")).toHaveCount(said);
 
   const card = d.insight?.card;
   if (card?.story) {
     await expect(page.getByTestId("story")).toBeVisible();
     await expect(page.getByText("AI summary of the calls. The quotes below are the evidence.")).toBeVisible();
-    await expect(page.getByText("Not updated after the latest call")).toHaveCount(card.story.stale ? 1 : 0);
+    await expect(page.getByText("Not updated after the latest call", { exact: true })).toHaveCount(card.story.stale ? 1 : 0);
   } else if (card?.situation) {
     await expect(page.getByTestId("situation")).toContainText(card.situation);
   } else {
@@ -99,16 +99,41 @@ async function expectLeadPage(page: Page, email: string, leadId: string): Promis
   }
   if (code === "PROV") await expect(page.getByTestId("persona-panel")).toContainText("Provisional, best fit");
 
-  await page.getByRole("tab", { name: "Activity" }).click();
-  await expect(page).toHaveURL(/tab=activity/);
+  // Objections and questions: one row per objection (an item and its exchange share an id)
+  await tabNamed(page, "Objections and questions").click();
+  await expect(page).toHaveURL(/tab=objections/);
+  const objectionIds = new Set(d.items.filter((i) => i.kind === "objection").map((i) => i.item_id));
+  const objectionRows = objectionIds.size + d.exchanges.filter((x) => !objectionIds.has(x.exchange_id)).length;
+  await expect(page.getByTestId("objection-row")).toHaveCount(objectionRows);
+  await expect(page.getByTestId("question-row")).toHaveCount(d.items.filter((i) => i.kind === "question").length);
+
+  // Coaching: why the lead has not enrolled (nothing for an enrolled lead, null), the advisor's
+  // side call by call, and one entry per skill gap the server compared
+  await tabNamed(page, "Coaching").click();
+  await expect(page).toHaveURL(/tab=coaching/);
+  await expect(page.getByTestId("lead-gaps").getByTestId("gap")).toHaveCount(d.skill_gaps.gaps.length);
+  if (d.not_enrolled) {
+    await expect(page.getByTestId("not-enrolled")).toBeVisible();
+    await expect(page.getByTestId("advisor-side").getByTestId("advisor-factor")).toHaveCount(d.not_enrolled.advisor_factors.length);
+  } else {
+    await expect(page.getByTestId("not-enrolled")).toHaveCount(0);
+  }
+
+  // Facts and activity
+  await tabNamed(page, "Facts and activity").click();
+  await expect(page).toHaveURL(/tab=facts/);
+  await expect(page.getByTestId("lf-id")).toContainText(leadId);
+  if (d.lead.lead_status) await expect(page.getByTestId("lf-status")).toContainText(d.lead.lead_status);
+  await expect(page.getByTestId("lf-calls")).toContainText(fmt(d.lead.calls));
   if (d.activity.rows.length) {
     await expect(page.getByTestId("activity-row")).toHaveCount(d.activity.rows.length);
     for (const [i, r] of d.activity.rows.entries()) {
       await expect(page.getByTestId("activity-row").nth(i)).toHaveAttribute("data-id", r.source_id);
-      await expect(page.getByTestId("activity-row").nth(i)).toContainText(r.source === "transcript" ? "From call analysis" : r.source === "salesforce" ? "From the CRM" : "From Persona Hub");
+      await expect(page.getByTestId("activity-row").nth(i)).toContainText(r.source === "transcript" ? "Call analysis" : r.source === "salesforce" ? "The CRM" : "Persona Hub");
     }
   }
-  await page.getByRole("tab", { name: "Overview" }).click();
+  await tabNamed(page, "Prepare").click();
+  await expect(page).not.toHaveURL(/tab=/);
   return d;
 }
 
@@ -142,6 +167,8 @@ test.describe("lead page", () => {
     await signIn(page, USERS.leadership);
     await expect(page.getByTestId("home-org")).toBeVisible();
     await expectLeadPage(page, USERS.leadership, leadId);
+    await expect(page.getByTestId("promises-read-only")).toBeVisible();
+    await tabNamed(page, "Facts and activity").click();
     await expect(page.getByTestId("lead-read-only")).toBeVisible();
     await expect(page.getByRole("button", { name: "Mark as sent" })).toHaveCount(0);
   });
@@ -175,6 +202,10 @@ test.describe("lead page", () => {
       await page.goto(`/leads/${lead}`);
       const row = page.locator(`[data-testid="promise"][data-key="${key}"]`);
       await row.getByRole("button", { name: "Mark as sent" }).click();
+      // it leaves the open rows for the folded closed ones
+      await expect(row).toHaveCount(0);
+      await expect(page.getByTestId("promises-closed")).toContainText("Sent");
+      await page.getByTestId("promises-show-closed").click();
       await expect(row).toContainText("Sent");
       await expect(row.getByTestId("promise-line")).toContainText("Marked as sent on");
       await expect(row.getByRole("button", { name: "Mark as sent" })).toHaveCount(0);
@@ -211,12 +242,12 @@ test.describe("lead page", () => {
     await expect(page.getByTestId("home-pa")).toBeVisible();
     await page.goto(`/leads/${row.lead_id}?tab=activity`);
     await expect(page.getByTestId("activity-row")).toHaveCount(2);
-    await expect(page.getByTestId("activity-count")).toHaveText("Showing 2 entries");
+    await expect(page.getByTestId("activity-count")).toHaveText("Showing 2 entries, newest first");
     const next = page.waitForRequest("**/rest/v1/rpc/lead_activity");
     await page.getByRole("button", { name: "Load more" }).click();
     expect((await next).postDataJSON()).toEqual({ p_lead_id: row.lead_id, p_cursor: cursor });
     await expect(page.getByTestId("activity-row")).toHaveCount(all.length);
-    await expect(page.getByTestId("activity-count")).toHaveText(`Showing ${all.length} entries`);
+    await expect(page.getByTestId("activity-count")).toHaveText(`Showing ${all.length} entries, newest first`);
     const ids = await page.getByTestId("activity-row").evaluateAll((els) => els.map((e) => e.getAttribute("data-id")));
     expect(ids).toEqual(all.map((r) => r.source_id));
     await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
@@ -224,7 +255,7 @@ test.describe("lead page", () => {
 });
 
 // Every dialled call (migration 20261212001900). The seed writes synthetic dials and marks them
-// loaded, so the Overview lists every dial and the Activity tab has one entry per day dialled.
+// loaded, so the Calls tab lists every dial and Facts and activity has one entry per day dialled.
 async function dialledLead(email: string, minRows = 21): Promise<{ id: string; d: Lead }> {
   for (const r of await list(email, {}, 50)) {
     const d = await rpcAs<Lead>(email, "open_lead", { p_lead_id: r.lead_id });
@@ -240,7 +271,7 @@ test.describe("every dialled call", () => {
       await page.setViewportSize({ width, height: 900 });
       await signIn(page, USERS.pa);
       await expect(page.getByTestId("home-pa")).toBeVisible();
-      await page.goto(`/leads/${id}`);
+      await page.goto(`/leads/${id}?tab=calls`);
       const section = page.getByTestId("lead-calls");
       await expect(section.getByRole("heading", { name: "Calls dialled" })).toBeVisible();
       await expect(section.getByTestId("dial-row")).toHaveCount(Math.min(20, d.dials!.rows.length));
@@ -253,11 +284,13 @@ test.describe("every dialled call", () => {
         await section.getByTestId("dials-more").click();
       }
       if (width < 640) {
-        // a dial that did not connect hides its empty Analysis line at phone width
-        const attempt = section.locator('tr[data-kind="attempt"]').first();
-        await expect(attempt.locator('td[data-l="Analysis"]')).toBeHidden();
+        // at phone width a call's number, day and states sit above what was said on it
+        const call = section.locator('[data-testid="dial-row"][data-kind="call"]').first();
+        const meta = (await call.locator(".cm").boundingBox())!;
+        const body = (await call.locator(".cb-body").boundingBox())!;
+        expect(meta.y + meta.height).toBeLessThanOrEqual(body.y + 1);
       }
-      await page.getByRole("tab", { name: "Activity" }).click();
+      await tabNamed(page, "Facts and activity").click();
       const days = d.activity.rows.filter((r) => r.kind === "attempts_day").length;
       expect(days).toBeGreaterThan(0);
       await expect(page.locator('[data-testid="activity-row"][data-kind="day"]')).toHaveCount(days);
@@ -273,7 +306,7 @@ test.describe("every dialled call", () => {
     const { id, d } = await dialledLead(USERS.pa);
     await signIn(page, USERS.pa);
     await expect(page.getByTestId("home-pa")).toBeVisible();
-    await page.goto(`/leads/${id}`);
+    await page.goto(`/leads/${id}?tab=calls`);
     const more = page.getByTestId("dials-more");
     await expect(more).toBeVisible();
     for (let i = 0; i < 200; i++) {
@@ -304,7 +337,7 @@ test.describe("every dialled call", () => {
     });
     await signIn(page, USERS.pa);
     await expect(page.getByTestId("home-pa")).toBeVisible();
-    await page.goto(`/leads/${id}?tab=activity`);
+    await page.goto(`/leads/${id}?tab=facts`);
     await expect(page.getByTestId("activity-row")).toHaveCount(keep);
     await page.getByRole("button", { name: "Load more" }).click();
     await expect(page.getByTestId("activity-row")).toHaveCount(all.length);

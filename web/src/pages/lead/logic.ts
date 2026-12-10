@@ -562,6 +562,15 @@ export function skillGapsView(gaps: SkillGaps | null | undefined, items: LeadIte
   return { state: null, rows };
 }
 
+/** What the group codes mean, in plain words. App terms, not persona content. */
+export const GROUP_TEXT: Record<string, string> = {
+  PROV: "The calls so far point to a persona but the evidence is not strong enough to count it. It is shown as the best fit.",
+  NCP: "The calls do not point to one persona.",
+  LOG: "The calls were only about logistics, such as timings and payment steps.",
+  NMP: "What the lead said does not match any persona.",
+  INSUF: "Not enough has been said on the calls yet to place the lead.",
+};
+
 /** Which call the anchor came from: "From call 3, 28 Nov" for a call on the page, "From an
  * earlier call" for one older than the calls listed, null when the anchor names no call. */
 export function anchorCallWords(callId: string | null, calls: LeadCall[]): string | null {
@@ -588,7 +597,7 @@ export const NOT_ENROLLED_EMPTY = "No assessment yet. It is written when the nex
 export const NOT_ENROLLED_SIDE: Record<NotEnrolledSide, { label: string; tone: Tone; line: string }> = {
   lead: { label: "From the lead's side", tone: "neu", line: "What holds the lead back comes from the lead, not from how the calls went." },
   advisor: { label: "From the advisor's side", tone: "warn", line: "What holds the lead back comes from something the advisor said or did not do." },
-  both: { label: "Both", tone: "warn", line: "Something on the lead's side and something the advisor said or did not do." },
+  both: { label: "Both sides", tone: "warn", line: "Something on the lead's side and something the advisor said or did not do." },
   unclear: { label: "Not clear from the calls", tone: "neu", line: "The calls do not show clearly what holds the lead back." },
 };
 

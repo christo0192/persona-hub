@@ -292,11 +292,12 @@ test.describe("no clipped labels", () => {
     });
   }
 
-  // The lead page (both tabs) for every role, Admin (every section the role sees) and Ops.
+  // The lead page (every tab, every role), Admin (every section the role sees) and Ops.
+  const LEAD_TABS = ["objections", "calls", "coaching", "facts"];
   const DETAIL_SCREENS: { role: keyof typeof USERS; screen: string }[] = [
     ...(["pa", "manager", "leadership", "admin"] as const).flatMap((role) => [
       { role, screen: "lead" },
-      { role, screen: "lead?tab=activity" },
+      ...LEAD_TABS.map((t) => ({ role, screen: `lead?tab=${t}` })),
     ]),
     ...["leadership", "facts", "snippets", "log"].map((t) => ({ role: "leadership" as const, screen: `/admin?tab=${t}` })),
     ...["leadership", "people", "owners", "days", "facts", "snippets", "log"].map((t) => ({ role: "admin" as const, screen: `/admin?tab=${t}` })),

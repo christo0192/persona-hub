@@ -380,7 +380,7 @@ describe("why the lead has not enrolled", () => {
     expect(v?.side.label).toBe("From the advisor's side");
     expect([v?.leadReason, v?.advisorReason]).toEqual(["Nothing named", "ADV_C02"]);
     expect(v?.note).toBe("AI assessment, low confidence. Written after call 2.");
-    expect(Object.values(NOT_ENROLLED_SIDE).map((x) => x.label)).toEqual(["From the lead's side", "From the advisor's side", "Both", "Not clear from the calls"]);
+    expect(Object.values(NOT_ENROLLED_SIDE).map((x) => x.label)).toEqual(["From the lead's side", "From the advisor's side", "Both sides", "Not clear from the calls"]);
     expect(reasonWords({ code: "none", label: null })).toBe("A reason that fits no category");
     expect(reasonWords({ code: "OBJ_C01", label: "Synthetic label" })).toBe("Synthetic label");
     const dated = notEnrolledView({ state: "open", assessment: { ...A, written_at: "2026-11-28T20:00:00+00:00", call_no: null }, advisor_factors: [] }, open);

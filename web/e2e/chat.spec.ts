@@ -149,7 +149,7 @@ test("the launcher opens the popover with suggested questions; Escape closes it"
   // on desktop it is not modal: the page stays usable behind it
   await expect(panel(page)).toHaveAttribute("aria-modal", "false");
   await expect(page.locator("#root")).not.toHaveAttribute("inert", "");
-  await page.getByRole("tab", { name: "Activity" }).click();
+  await page.getByRole("tab", { name: /^Facts and activity/ }).click();
   await expect(panel(page)).toBeVisible();
 
   await panel(page).getByRole("textbox").focus();
