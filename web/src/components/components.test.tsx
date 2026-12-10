@@ -127,6 +127,32 @@ describe("Tabs", () => {
     expect(screen.getByRole("tab", { name: "Activity" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("tabpanel")).toHaveTextContent("second");
   });
+
+  it("says how a tab was chosen, and reads a count after the name", () => {
+    const seen: [string, string][] = [];
+    render(
+      <Tabs
+        label="Lead"
+        tabs={[
+          { id: "a", label: "First", count: { text: "3 open", words: "promises" } },
+          { id: "b", label: "Second", count: { text: "22" } },
+          { id: "c", label: "Third" },
+        ]}
+        selected="a"
+        onSelect={(id, via) => seen.push([id, via])}
+      />,
+    );
+    expect(screen.getByRole("tab", { name: "First 3 open promises" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Second 22" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Third" }));
+    fireEvent.keyDown(screen.getByRole("tab", { name: /^First/ }), { key: "End" });
+    fireEvent.keyDown(screen.getByRole("tab", { name: /^First/ }), { key: "ArrowLeft" });
+    expect(seen).toEqual([
+      ["c", "pointer"],
+      ["c", "key"],
+      ["c", "key"],
+    ]);
+  });
 });
 
 describe("PersonaChip", () => {

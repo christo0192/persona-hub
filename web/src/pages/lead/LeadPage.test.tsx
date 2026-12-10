@@ -153,10 +153,9 @@ const STORY = {
   stale: false,
 };
 
-function open(data: OpenLead, extra: Record<string, (a: object) => unknown> = {}) {
+function open(data: OpenLead, extra: Record<string, (a: object) => unknown> = {}, tab?: string) {
   const api = fakeApi({ open_lead: () => data, persona_page: () => PAGE, ...extra });
-  renderApp("/leads/SYN-000009", { api });
-  return api;
+  return Object.assign(renderApp(`/leads/SYN-000009${tab ? `?tab=${tab}` : ""}`, { api }), { calls: api.calls });
 }
 
 describe("the lead page and its chat", () => {
@@ -198,18 +197,18 @@ describe("the lead page and its chat", () => {
     );
     await screen.findByTestId("chat-launcher");
     await act(() => router.navigate(`/leads/${B}`));
-    await waitFor(() => expect(screen.getByTestId("lf-id")).toHaveTextContent(B));
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(B));
     const onB = await screen.findByTestId("lead-chat");
     // A's page data is cached, so the lead page is reused as it is: the chat must not be
     await act(() => router.navigate(`/leads/${A}`));
-    await waitFor(() => expect(screen.getByTestId("lf-id")).toHaveTextContent(A));
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(A));
     const onA = await screen.findByTestId("lead-chat");
     expect(onA).not.toBe(onB);
     expect(onB.isConnected).toBe(false);
   });
 });
 
-describe("the lead page overview", () => {
+describe("Prepare: the story", () => {
   it("opens with a fresh story", async () => {
     open(lead({ story: STORY }));
     expect(await screen.findByRole("heading", { name: "Story so far" })).toBeInTheDocument();
@@ -259,15 +258,17 @@ describe("the lead page overview", () => {
 describe("the lead's calls: conversations listed, dial totals from the lead row", () => {
   it("lists the calls that connected and says where the dial totals come from", async () => {
     const data = lead({});
-    open({ ...data, lead: { ...data.lead, calls: 14, connected_calls: 3 } });
+    open({ ...data, lead: { ...data.lead, calls: 14, connected_calls: 3 } }, {}, "calls");
     const calls = await screen.findByTestId("lead-calls");
     expect(within(calls).getByRole("heading", { name: "Calls that connected" })).toBeInTheDocument();
-    expect(within(calls).getAllByRole("row")).toHaveLength(4); // a header and three calls
+    expect(within(calls).getAllByTestId("dial-row")).toHaveLength(3);
     expect(within(calls).getByTestId("calls-note")).toHaveTextContent(
       "Calls that did not connect are not listed. In all, the CRM counts 14 calls dialled, 3 connected.",
     );
     expect(within(calls).queryByText(/The latest .* of 14 calls/)).not.toBeInTheDocument(); // never "3 of 14"
-    const facts = screen.getByTestId("lf-calls");
+    expect(screen.getByTestId("cb-calls")).toHaveTextContent("14 dialled · 3 connected");
+    fireEvent.click(screen.getByRole("tab", { name: /^Facts and activity/ }));
+    const facts = await screen.findByTestId("lf-calls");
     expect(facts).toHaveTextContent("Calls dialled");
     expect(facts).toHaveTextContent("14");
     expect(facts).toHaveTextContent("3 connected, as the CRM counts them");
@@ -275,7 +276,7 @@ describe("the lead's calls: conversations listed, dial totals from the lead row"
 
   it("says no call has connected when the lead was only dialled", async () => {
     const data = lead({});
-    open({ ...data, lead: { ...data.lead, calls: 5, connected_calls: 0 }, calls: [] });
+    open({ ...data, lead: { ...data.lead, calls: 5, connected_calls: 0 }, calls: [] }, {}, "calls");
     const calls = await screen.findByTestId("lead-calls");
     expect(calls).toHaveTextContent("No call has connected yet");
     expect(within(calls).getByTestId("calls-note")).toHaveTextContent("the CRM counts 5 calls dialled, 0 connected");
@@ -327,27 +328,31 @@ function dialled(dials: LeadDials | undefined, calls = 29, connected = 3): OpenL
   return { ...data, lead: { ...data.lead, calls, connected_calls: connected }, dials };
 }
 
-describe("every dialled call on the overview", () => {
+describe("every dialled call on the Calls tab", () => {
   it("lists every dial newest first with calls and dials", async () => {
-    open(dialled({ complete: true, kept_from: "2026-06-08", listed: 3, rows: [attempt("2026-12-02T04:41:05+00:00"), callRow(3, "2026-11-28T06:00:00+00:00"), attempt("2026-11-27T06:00:00+00:00", { duration_ms: 0, pa_name: null, pa_person_id: null })] }, 3, 1));
+    open(dialled({ complete: true, kept_from: "2026-06-08", listed: 3, rows: [attempt("2026-12-02T04:41:05+00:00"), callRow(3, "2026-11-28T06:00:00+00:00"), attempt("2026-11-27T06:00:00+00:00", { duration_ms: 0, pa_name: null, pa_person_id: null })] }, 3, 1), {}, "calls");
     const section = await screen.findByTestId("lead-calls");
     expect(within(section).getByRole("heading", { name: "Calls dialled" })).toBeInTheDocument();
     const rows = within(section).getAllByTestId("dial-row");
     expect(rows.map((r) => r.getAttribute("data-kind"))).toEqual(["attempt", "call", "attempt"]);
-    expect(rows[0]).toHaveTextContent("Not connectedLasted 20 s");
-    expect(rows[0]).toHaveTextContent("2 Dec, 10:11");
-    expect(rows[0]).toHaveTextContent("Nothing to analyse");
-    expect(rows[1]).toHaveTextContent("Call 3Connected, 12 min");
-    expect(rows[1]).toHaveTextContent("Analysed");
-    expect(rows[2]).toHaveTextContent("Not known");
-    expect(rows[2]).not.toHaveTextContent("Lasted");
+    expect(rows[0]).toHaveTextContent("2 Dec, 10:11 (20 s)");
+    const groups = within(section).getAllByTestId("dial-group");
+    expect(groups[0]).toHaveTextContent("Not connected1 dial");
+    expect(groups[0]).toHaveTextContent("PA Synthetic Advisor 41");
+    expect(groups[0]).toHaveTextContent("Nothing to analyse");
+    expect(rows[1]).toHaveTextContent("Call 3");
+    expect(rows[1]).toHaveTextContent("12 min · PA Synthetic Advisor 001");
+    expect(rows[1]).toHaveTextContent("ConnectedAnalysed");
+    expect(rows[2]).toHaveTextContent("27 Nov, 11:30");
+    expect(rows[2]).not.toHaveTextContent("(");
+    expect(groups[1]).toHaveTextContent("PA not known");
     expect(within(section).getByTestId("calls-note")).toHaveTextContent("All 3 calls dialled are listed, 1 connected, as the CRM counts them. Times are IST.");
     expect(within(section).queryByTestId("dials-more")).not.toBeInTheDocument();
     expect(within(section).queryByTestId("nmc-note")).not.toBeInTheDocument();
   });
 
   it("shows 20 then all, and back, without a request", async () => {
-    const api = open(dialled(manyDials()));
+    const api = open(dialled(manyDials()), {}, "calls");
     const section = await screen.findByTestId("lead-calls");
     expect(within(section).getAllByTestId("dial-row")).toHaveLength(20);
     const more = within(section).getByTestId("dials-more");
@@ -367,7 +372,7 @@ describe("every dialled call on the overview", () => {
   });
 
   it("filters to the calls with talk time and back, collapsed each time", async () => {
-    open(dialled(manyDials(437)));
+    open(dialled(manyDials(437)), {}, "calls");
     const section = await screen.findByTestId("lead-calls");
     const group = within(section).getByRole("group", { name: "Which calls to list" });
     const all = within(group).getByRole("button", { name: "All calls (29 of 437)" });
@@ -385,44 +390,48 @@ describe("every dialled call on the overview", () => {
   });
 
   it("explains Not marked connected only when such a row is shown", async () => {
-    open(dialled(manyDials()));
+    open(dialled(manyDials()), {}, "calls");
     const section = await screen.findByTestId("lead-calls");
     expect(within(section).queryByTestId("nmc-note")).not.toBeInTheDocument(); // call 2 is row 28
     fireEvent.click(within(section).getByTestId("dials-more"));
     expect(within(section).getByTestId("nmc-note")).toHaveTextContent(
       "Not marked connected: a minute or more of talk time that the CRM does not count as connected.",
     );
-    expect(within(section).getByText("Not marked connected, 1 min")).toBeInTheDocument();
+    const two = within(section).getAllByTestId("dial-row").find((r) => r.getAttribute("aria-label") === "Call 2");
+    expect(two).toHaveTextContent("1 min · PA");
+    expect(within(two!).getByText("Not marked connected")).toBeInTheDocument();
   });
 
   it("falls back to connected calls while the dials are not complete", async () => {
-    open(dialled({ ...manyDials(), complete: false }, 14, 3));
+    open(dialled({ ...manyDials(), complete: false }, 14, 3), {}, "calls");
     const section = await screen.findByTestId("lead-calls");
     expect(within(section).getByRole("heading", { name: "Calls that connected" })).toBeInTheDocument();
-    expect(within(section).queryByTestId("dial-row")).not.toBeInTheDocument();
+    // the three stored calls only: no dial that did not connect
+    expect(within(section).getAllByTestId("dial-row").map((r) => r.getAttribute("data-kind"))).toEqual(["call", "call", "call"]);
+    expect(within(section).queryByTestId("dial-group")).not.toBeInTheDocument();
     expect(within(section).getByTestId("calls-note")).toHaveTextContent("Calls that did not connect are not listed.");
   });
 
   it("falls back when the server sends no dials", async () => {
-    open(dialled(undefined, 14, 3));
+    open(dialled(undefined, 14, 3), {}, "calls");
     const section = await screen.findByTestId("lead-calls");
     expect(within(section).getByRole("heading", { name: "Calls that connected" })).toBeInTheDocument();
-    expect(within(section).getAllByRole("row")).toHaveLength(4);
+    expect(within(section).getAllByTestId("dial-row")).toHaveLength(3);
   });
 
   it("footnote names the kept-from date when fewer are listed", async () => {
-    open(dialled(manyDials(), 31, 3));
+    open(dialled(manyDials(), 31, 3), {}, "calls");
     expect(await screen.findByTestId("calls-note")).toHaveTextContent(
       "29 of the 31 calls the CRM counts as dialled are listed, 3 connected. Calls that did not connect are kept from 8 Jun 2026; any others the CRM counts are not in its call log. Times are IST.",
     );
   });
 
   it("says when nothing is listed yet", async () => {
-    open(dialled({ complete: true, kept_from: "2026-06-08", listed: 0, rows: [] }, 4, 0));
+    open(dialled({ complete: true, kept_from: "2026-06-08", listed: 0, rows: [] }, 4, 0), {}, "calls");
     const section = await screen.findByTestId("lead-calls");
     expect(section).toHaveTextContent("No dialled call is listed yet");
     expect(within(section).getByTestId("calls-note")).toHaveTextContent("0 of the 4 calls");
-    open(dialled({ complete: true, kept_from: "2026-06-08", listed: 0, rows: [] }, 0, 0));
+    open(dialled({ complete: true, kept_from: "2026-06-08", listed: 0, rows: [] }, 0, 0), {}, "calls");
     expect((await screen.findAllByText("No call yet")).length).toBeGreaterThan(0);
   });
 });
@@ -441,13 +450,13 @@ describe("activity day entries", () => {
     };
     const odd: ActivityRow = { ...day, source_id: "dials:2026-12-01", occurred_at: "2026-12-01T18:29:59.999999+00:00", detail: { dialled: "x" } };
     open(lead({}, { activity: { rows: [day, odd], next_cursor: null } }));
-    fireEvent.click(await screen.findByRole("tab", { name: /Activity/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /^Facts and activity/ }));
     const rows = await screen.findAllByTestId("activity-row");
     expect(rows[0]).toHaveTextContent("4 calls dialled, 1 connected");
-    expect(rows[0]).toHaveTextContent("2 Dec, 09:41 to 17:45");
+    expect(rows[0]).toHaveTextContent("2 Dec09:41 to 17:45");
     expect(rows[0]).not.toHaveTextContent("23:59");
     expect(within(rows[0]!).getByTestId("day-pa")).toHaveTextContent("By Synthetic Advisor A and Synthetic Advisor B, plus a PA not known");
-    expect(rows[0]).toHaveTextContent("From the CRM");
+    expect(rows[0]).toHaveTextContent("The CRM");
     expect(rows[1]).toHaveTextContent("Calls dialled"); // an odd detail: the generic entry
   });
 });
@@ -495,9 +504,11 @@ function withGaps(skill_gaps: SkillGaps | undefined, items: LeadItem[] = []): Op
   return lead({ situation: "Synthetic situation." }, { skill_gaps, items });
 }
 
+const openGaps = (data: OpenLead) => open(data, {}, "coaching");
+
 describe("skill gaps on the lead page", () => {
   it("shows a match with the advisor's gap and the lead side's beside it, each labelled with quote and call", async () => {
-    open(
+    openGaps(
       withGaps({
         agreement: "match",
         lead_gaps: 1,
@@ -510,15 +521,15 @@ describe("skill gaps on the lead page", () => {
     expect(within(section).getByTestId("gaps-state")).toHaveTextContent("Matches");
     const sides = within(section).getAllByTestId("gap-side");
     expect(sides.map((s) => s.textContent)).toEqual([
-      expect.stringMatching(/^Advisor named“Synthetic quote a1”Call 3, 28 Nov, minute 12$/),
-      expect.stringMatching(/^AI assessed“Synthetic quote g1”Call 2, 20 Nov, minute 12The lead did not say this outright/),
+      expect.stringMatching(/^Advisor namedCall 328 Novmin 12“Synthetic quote a1”$/),
+      expect.stringMatching(/^AI assessedCall 220 Novmin 12“Synthetic quote g1”The lead did not say this outright/),
     ]);
     expect(within(section).getByTestId("gap-status")).toHaveTextContent("Matches");
     expect(within(section).getByText("GAP_C01")).toBeInTheDocument(); // a code without a label shows as is
   });
 
   it("marks a mismatch in words and shows both sides in full", async () => {
-    open(
+    openGaps(
       withGaps({
         agreement: "does_not_match",
         lead_gaps: 2,
@@ -544,11 +555,11 @@ describe("skill gaps on the lead page", () => {
       "Lead said",
       "Advisor named",
     ]);
-    expect(within(section).getByText("Not tagged")).toBeInTheDocument(); // the uncoded gap
+    expect(within(section).getByText("Untagged")).toBeInTheDocument(); // the uncoded gap
   });
 
   it("says when the advisor named none, and when only the advisor named one", async () => {
-    open(
+    openGaps(
       withGaps({
         agreement: "ai_only",
         lead_gaps: 1,
@@ -560,7 +571,7 @@ describe("skill gaps on the lead page", () => {
   });
 
   it("labels a gap only the advisor named", async () => {
-    open(
+    openGaps(
       withGaps({
         agreement: "advisor_only",
         lead_gaps: 0,
@@ -574,7 +585,7 @@ describe("skill gaps on the lead page", () => {
   });
 
   it("has a plain empty state", async () => {
-    open(withGaps({ agreement: "none", lead_gaps: 0, advisor_gaps: 0, gaps: [] }));
+    openGaps(withGaps({ agreement: "none", lead_gaps: 0, advisor_gaps: 0, gaps: [] }));
     const section = await screen.findByTestId("lead-gaps");
     expect(within(section).getByTestId("gaps-empty")).toHaveTextContent("No skill gap found on the calls yet");
     expect(within(section).queryByTestId("gaps-state")).not.toBeInTheDocument();
@@ -598,12 +609,14 @@ describe("skill gaps on the lead page", () => {
         detail: { gap_source: "ai_assessed", confidence: "high" },
       },
     ];
-    open(withGaps(undefined, items));
+    openGaps(withGaps(undefined, items));
     const section = await screen.findByTestId("lead-gaps");
     expect(within(section).getByTestId("gap-side")).toHaveTextContent("AI assessed");
     expect(within(section).queryByTestId("gaps-state")).not.toBeInTheDocument();
-    expect(screen.getByTestId("lead-items")).not.toHaveTextContent("Synthetic assessed line");
-    expect(screen.getByTestId("lead-items")).toHaveTextContent("No quoted items yet");
+    fireEvent.click(screen.getByRole("tab", { name: /^Prepare/ }));
+    const said = await screen.findByTestId("lead-items");
+    expect(said).not.toHaveTextContent("Synthetic assessed line");
+    expect(said).toHaveTextContent("No quoted items yet");
   });
 });
 
@@ -637,9 +650,11 @@ describe("promises on the lead page", () => {
 
   it("is read only for someone who is neither owner nor manager", async () => {
     open(lead({}), { me: () => ({ ...ME, person_id: 99, role: "leadership", scope: "all" }) });
-    expect(await screen.findByTestId("lead-read-only")).toHaveTextContent("Read only");
-    const card = screen.getByTestId("lead-promises");
+    const card = await screen.findByTestId("lead-promises");
+    expect(await within(card).findByTestId("promises-read-only")).toHaveTextContent("Read only");
     expect(within(card).queryByRole("button", { name: "Mark as sent" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: /^Facts and activity/ }));
+    expect(await screen.findByTestId("lead-read-only")).toHaveTextContent("Read only");
   });
 
   it("disables marking while writes are paused", async () => {
@@ -710,6 +725,8 @@ const ASSESSMENT: NotEnrolledAssessment = {
   },
 };
 
+const openNote = (data: OpenLead) => open(data, {}, "coaching");
+
 function withNote(not_enrolled: NotEnrolled | null | undefined, over: Partial<OpenLead["lead"]> = {}): OpenLead {
   const base = lead({ situation: "Synthetic situation." }, { not_enrolled });
   return { ...base, lead: { ...base.lead, ...over } };
@@ -717,7 +734,7 @@ function withNote(not_enrolled: NotEnrolled | null | undefined, over: Partial<Op
 
 describe("why the lead has not enrolled", () => {
   it("shows a lost lead's assessment: side in words, reasons, reasoning, AI marking, evidence with links", async () => {
-    open(
+    openNote(
       withNote(
         { state: "lost", assessment: ASSESSMENT, advisor_factors: [factor("f1", 3, "2026-11-28", { quote_speaker: "lead", is_primary: true })] },
         { status_bucket: "ni", stage: "lost" },
@@ -733,15 +750,15 @@ describe("why the lead has not enrolled", () => {
     expect(within(section).getByTestId("ne-ai")).toHaveTextContent("AI assessment, medium confidence. Written on 28 Nov, after call 3.");
     expect(within(section).queryByTestId("ne-stale")).not.toBeInTheDocument();
     const leadEv = within(section).getByTestId("ne-ev-lead");
-    expect(leadEv).toHaveTextContent("The lead said“Synthetic lead fee quote”Call 2, 20 Nov, minute 4. Advisor's reply: Pushed back");
+    expect(leadEv).toHaveTextContent("The lead saidCall 220 Novmin 4“Synthetic lead fee quote”Advisor's reply: Pushed back");
     expect(within(leadEv).getByRole("link", { name: "Call 2, 20 Nov, minute 4" })).toHaveAttribute("href", "/calls/C-SYN-9-2");
     const adv = within(section).getByTestId("ne-ev-advisor");
-    expect(adv).toHaveTextContent("The lead said, and got no answer“Synthetic unanswered lead question”Call 3, 28 Nov, minute 7");
+    expect(adv).toHaveTextContent("The lead said, and got no answerCall 328 Novmin 7“Synthetic unanswered lead question”");
     expect(within(adv).getByRole("link", { name: "Call 3, 28 Nov, minute 7" })).toHaveAttribute("href", "/calls/C-SYN-9-3");
   });
 
   it("heads an open lead differently and has a plain empty state before the first assessment", async () => {
-    open(withNote({ state: "open", assessment: null, advisor_factors: [] }));
+    openNote(withNote({ state: "open", assessment: null, advisor_factors: [] }));
     const section = await screen.findByTestId("not-enrolled");
     expect(within(section).getByRole("heading", { name: "What is holding this lead back" })).toBeInTheDocument();
     expect(within(section).getByTestId("ne-empty")).toHaveTextContent("No assessment yet. It is written when the next call is analysed.");
@@ -750,7 +767,7 @@ describe("why the lead has not enrolled", () => {
 
   it("says when the calls do not make it clear (the model named no reason) and marks a stale assessment", async () => {
     const unclear = { ...ASSESSMENT, side: "unclear" as const, lead_reason: null, advisor_reason: null, stale: true, evidence: { lead: [], advisor: [] } };
-    open(withNote({ state: "open", assessment: unclear, advisor_factors: [] }));
+    openNote(withNote({ state: "open", assessment: unclear, advisor_factors: [] }));
     const section = await screen.findByTestId("not-enrolled");
     expect(within(section).getByTestId("ne-side")).toHaveTextContent("Not clear from the calls");
     expect(within(section).getByTestId("ne-reasons")).toHaveTextContent("On the lead's sideNothing named");
@@ -761,23 +778,23 @@ describe("why the lead has not enrolled", () => {
   });
 
   it("shows nothing about not enrolling for an enrolled lead", async () => {
-    open(withNote(null, { enrolled: true, stage: "enrolled" }));
-    await screen.findByTestId("lead-overview");
+    openNote(withNote(null, { enrolled: true, stage: "enrolled" }));
+    await screen.findByTestId("tab-coaching");
     expect(screen.queryByTestId("not-enrolled")).not.toBeInTheDocument();
     expect(screen.queryByTestId("advisor-side")).not.toBeInTheDocument();
     expect(screen.queryByText(/holding this lead back|was lost/)).not.toBeInTheDocument();
   });
 
   it("shows nothing for an enrolled lead even if a note arrives", async () => {
-    open(withNote({ state: "open", assessment: ASSESSMENT, advisor_factors: [factor("f1", 3, "2026-11-28")] }, { enrolled: true }));
-    await screen.findByTestId("lead-overview");
+    openNote(withNote({ state: "open", assessment: ASSESSMENT, advisor_factors: [factor("f1", 3, "2026-11-28")] }, { enrolled: true }));
+    await screen.findByTestId("tab-coaching");
     expect(screen.queryByTestId("not-enrolled")).not.toBeInTheDocument();
     expect(screen.queryByTestId("advisor-side")).not.toBeInTheDocument();
   });
 
   it("shows nothing when the server is older than the note", async () => {
-    open(lead({ situation: "Synthetic situation." }));
-    await screen.findByTestId("lead-overview");
+    openNote(lead({ situation: "Synthetic situation." }));
+    await screen.findByTestId("tab-coaching");
     expect(screen.queryByTestId("not-enrolled")).not.toBeInTheDocument();
     expect(screen.queryByTestId("advisor-side")).not.toBeInTheDocument();
   });
@@ -788,17 +805,18 @@ describe("why the lead has not enrolled", () => {
       factor("f4", 3, "2026-11-28", { quote_speaker: "lead", category: null, label: null, minute: null }),
       factor("f2", 2, "2026-11-20"),
     ];
-    open(withNote({ state: "open", assessment: null, advisor_factors: factors }));
+    openNote(withNote({ state: "open", assessment: null, advisor_factors: factors }));
     const section = await screen.findByTestId("advisor-side");
     expect(within(section).getByRole("heading", { name: "What the advisor said or did not do, by call" })).toBeInTheDocument();
     const calls = within(section).getAllByTestId("advisor-call");
-    expect(calls.map((c) => within(c).getByRole("heading").textContent)).toEqual(["Call 3, 28 Nov", "Call 2, 20 Nov"]);
+    expect(calls.map((c) => within(c).getByRole("heading").getAttribute("aria-label"))).toEqual(["Call 3, 28 Nov", "Call 2, 20 Nov"]);
     const rows = within(calls[0] as HTMLElement).getAllByTestId("advisor-factor");
-    expect(rows[0]).toHaveTextContent("Synthetic advisor factorSynthetic factor f3The advisor said“Synthetic advisor quote f3”Minute 7. Main one");
-    expect(rows[1]).toHaveTextContent("Not taggedSynthetic factor f4The lead said, and got no answer“Synthetic advisor quote f4”");
+    expect(rows[0]).toHaveTextContent("Synthetic advisor factorMain onemin 7Synthetic factor f3The advisor said“Synthetic advisor quote f3”");
+    expect(rows[1]).toHaveTextContent("UntaggedSynthetic factor f4The lead said, and got no answer“Synthetic advisor quote f4”");
     expect(within(section).getByText("AI assessment of each call, not something the lead said.")).toBeInTheDocument();
     // what the lead said holds none of them
-    expect(within(screen.getByTestId("lead-items")).queryByText(/Synthetic advisor quote/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: /^Prepare/ }));
+    expect(within(await screen.findByTestId("lead-items")).queryByText(/Synthetic advisor quote/)).not.toBeInTheDocument();
   });
 });
 
@@ -806,13 +824,13 @@ describe("the manager line when a lead has no manager", () => {
   const noManager = (data: OpenLead, owner: number | null = 13): OpenLead => ({ ...data, lead: { ...data.lead, manager_name: null, owner_person_id: owner } });
   it("says who sees an owned lead, in either team mode", async () => {
     const data = noManager(lead(null));
-    renderApp("/leads/SYN-000009", { api: fakeApi({ open_lead: () => data, persona_page: () => PAGE, me: () => ({ ...ME, team_source: "pod", leads_pods: [] }) }) });
+    renderApp("/leads/SYN-000009?tab=facts", { api: fakeApi({ open_lead: () => data, persona_page: () => PAGE, me: () => ({ ...ME, team_source: "pod", leads_pods: [] }) }) });
     const row = await screen.findByTestId("lf-manager");
     expect(row).toHaveTextContent("NoneSeen by the owner, leadership and admin");
     expect(row).not.toHaveTextContent("has no leader");
   });
   it("an unmatched owner: leadership and admin only", async () => {
-    open(noManager(lead(null), null));
+    open(noManager(lead(null), null), {}, "facts");
     expect(await screen.findByTestId("lf-manager")).toHaveTextContent("Seen by leadership and admin");
   });
 });

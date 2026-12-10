@@ -333,10 +333,18 @@ test.describe("Formatted date", () => {
     await expect(button).toHaveAttribute("aria-expanded", "true");
     await page.keyboard.press("Tab");
     await expect(page.getByRole("radio", { name: "All dates" })).toBeFocused();
+    // arrowing through the months reads the list once, for the month the arrows stop on
+    const filters: unknown[] = [];
+    page.on("request", (r) => {
+      if (isList(r)) filters.push(r.postDataJSON().p_filters);
+    });
     const req = page.waitForRequest(isList);
     await page.keyboard.press("ArrowDown");
-    expect((await req).postDataJSON().p_filters).toEqual({ entry_month: "m0" });
-    await expect(page).toHaveURL(/entry_month=m0/);
+    await page.keyboard.press("ArrowDown");
+    expect((await req).postDataJSON().p_filters).toEqual({ entry_month: "m1" });
+    await expect(page).toHaveURL(/entry_month=m1/);
+    await expect(page.getByRole("radio", { name: /^M-1,/ })).toBeChecked();
+    expect(filters, "the month passed over is never applied").not.toContainEqual({ entry_month: "m0" });
     await page.keyboard.press("Escape");
     await expect(button).toHaveAttribute("aria-expanded", "false");
     await expect(button).toBeFocused();

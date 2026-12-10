@@ -10,7 +10,12 @@ import { useLayoutEffect, useRef, type KeyboardEvent, type ReactNode } from "rea
 export interface TabDef {
   id: string;
   label: string;
+  /** a count after the name: `text` in a badge, then `words` for screen readers ("22" + "items") */
+  count?: { text: string; words?: string } | null;
 }
+
+/** How a tab was chosen: a click (or Enter or Space on it), or the arrow, Home and End keys. */
+export type TabVia = "pointer" | "key";
 
 export function Tabs({
   label,
@@ -18,12 +23,14 @@ export function Tabs({
   selected,
   onSelect,
   idPrefix = "tab",
+  className,
 }: {
   label: string;
   tabs: TabDef[];
   selected: string;
-  onSelect: (id: string) => void;
+  onSelect: (id: string, via: TabVia) => void;
   idPrefix?: string;
+  className?: string;
 }) {
   const bar = useRef<HTMLDivElement>(null);
   const ind = useRef<HTMLSpanElement>(null);
@@ -57,12 +64,12 @@ export function Tabs({
     e.preventDefault();
     const t = tabs[next];
     if (!t) return;
-    onSelect(t.id);
+    onSelect(t.id, "key");
     requestAnimationFrame(() => bar.current?.querySelector<HTMLElement>(`#${idPrefix}-${t.id}`)?.focus());
   };
 
   return (
-    <div className="tabs" role="tablist" aria-label={label} ref={bar}>
+    <div className={["tabs", className].filter(Boolean).join(" ")} role="tablist" aria-label={label} ref={bar}>
       {tabs.map((t, i) => (
         <button
           key={t.id}
@@ -73,10 +80,17 @@ export function Tabs({
           aria-controls={`${idPrefix}-panel-${t.id}`}
           aria-selected={t.id === selected}
           tabIndex={t.id === selected ? 0 : -1}
-          onClick={() => onSelect(t.id)}
+          onClick={() => onSelect(t.id, "pointer")}
           onKeyDown={(e) => onKey(e, i)}
         >
           {t.label}
+          {t.count ? (
+            <>
+              {" "}
+              <span className="tab-n">{t.count.text}</span>
+              {t.count.words ? <span className="vh"> {t.count.words}</span> : null}
+            </>
+          ) : null}
         </button>
       ))}
       <span className="tab-ind" aria-hidden="true" ref={ind} />

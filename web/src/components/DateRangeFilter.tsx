@@ -3,11 +3,12 @@
  * opens one native radio group:
  *   All dates · M0 · M-1 · M-2 · M-3 and older · No formatted date (only when some lead has none)
  *   · Custom range (native From / To date inputs and Apply)
- * A month applies at once; a custom range applies on Apply (or Enter in a date field). Month names
- * and counts come from the server's options (lead_filter_options.entry_months), never from the
- * browser's clock.
+ * A month chosen by a click, Space or Enter applies at once; a month reached with the arrow keys
+ * applies after a short pause, so moving through the options reads the list once, not once per
+ * option passed. A custom range applies on Apply (or Enter in a date field). Month names and counts
+ * come from the server's options (lead_filter_options.entry_months), never from the browser's clock.
  */
-import { useEffect, useId, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import type { EntryMonth, EntryMonthOption, IsoDate, LeadFilters } from "../api/types";
 import { ENTRY_HELP, ENTRY_MONTHS, entryFilterWords, entryOptionLabel, isIsoDate } from "../lib/entryDate";
 import { fmt, pl } from "../lib/format";
@@ -17,6 +18,11 @@ import { Icon } from "./Icon";
 export type EntryFilter = Pick<LeadFilters, "entry_month" | "entry_from" | "entry_to">;
 
 type Choice = "all" | EntryMonth | "range";
+
+/** How long a month reached with the arrow keys waits before it applies. */
+export const ARROW_APPLY_MS = 250;
+
+const ARROWS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
 
 const LOWEST: IsoDate = "2000-01-01";
 const HIGHEST: IsoDate = "2100-12-31";
@@ -41,6 +47,7 @@ export function DateRangeFilter({
   const fromId = useId();
   const toId = useId();
   const msgId = useId();
+  const helpId = useId();
 
   const applied: Choice = value.entry_month ?? (value.entry_from || value.entry_to ? "range" : "all");
   // "Custom range" chosen but not applied yet; the drafts of its two dates.
@@ -48,6 +55,19 @@ export function DateRangeFilter({
   const [from, setFrom] = useState(value.entry_from ?? "");
   const [to, setTo] = useState(value.entry_to ?? "");
   const [tried, setTried] = useState(false);
+  // a month reached with the arrow keys, shown as checked while it waits to apply
+  const [pending, setPending] = useState<Choice | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // set by an arrow key press, read by the change it causes
+  const byArrow = useRef(false);
+
+  const cancel = () => {
+    if (timer.current != null) clearTimeout(timer.current);
+    timer.current = null;
+  };
+
+  // nothing applies after the filter is gone
+  useEffect(() => cancel, []);
 
   // a change from outside (Clear filters, a link, Back) resets the drafts
   useEffect(() => {
@@ -55,9 +75,10 @@ export function DateRangeFilter({
     setFrom(value.entry_from ?? "");
     setTo(value.entry_to ?? "");
     setTried(false);
+    setPending(null);
   }, [value.entry_month, value.entry_from, value.entry_to]);
 
-  const chosen: Choice = custom ? "range" : applied;
+  const chosen: Choice = custom ? "range" : (pending ?? applied);
   const shown = ENTRY_MONTHS.map((code) => options.find((o) => o.code === code)).filter(
     (o): o is EntryMonthOption => !!o && (o.code !== "none" || o.leads > 0 || value.entry_month === "none"),
   );
@@ -72,12 +93,27 @@ export function DateRangeFilter({
   const showMsg = message != null && (tried || reversed);
 
   const pick = (c: Choice) => {
+    const delayed = byArrow.current;
+    byArrow.current = false;
+    cancel();
     if (c === "range") {
+      setPending(null);
       setCustom(true);
       return;
     }
     setCustom(false);
-    onChange(c === "all" ? {} : { entry_month: c });
+    const next: EntryFilter = c === "all" ? {} : { entry_month: c };
+    if (!delayed) {
+      setPending(null);
+      onChange(next);
+      return;
+    }
+    setPending(c);
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      setPending(null);
+      onChange(next);
+    }, ARROW_APPLY_MS);
   };
 
   const apply = () => {
@@ -97,12 +133,21 @@ export function DateRangeFilter({
   };
 
   const radio = (c: Choice, text: string, count?: number) => (
-    <label className="lsr" key={c}>
+    <label
+      className="lsr"
+      key={c}
+      onPointerDown={() => {
+        byArrow.current = false;
+      }}
+    >
       <input
         type="radio"
         name={name}
         value={c}
         checked={chosen === c}
+        onKeyDown={(e) => {
+          byArrow.current = ARROWS.has(e.key);
+        }}
         onChange={() => pick(c)}
         aria-label={count != null ? `${text}, ${fmt(count)} ${pl(count, "lead")}` : undefined}
       />
@@ -124,9 +169,11 @@ export function DateRangeFilter({
         <Icon name="chevDown" size={16} />
       </button>
       <div className="lsp drp" id={panelId} hidden={!open}>
-        <fieldset className="drf">
+        <fieldset className="drf" aria-describedby={helpId}>
           <legend className="vh">{label}</legend>
-          <p className="drf-h">{ENTRY_HELP}</p>
+          <p className="drf-h" id={helpId}>
+            {ENTRY_HELP}
+          </p>
           {radio("all", "All dates")}
           {shown.map((o) => radio(o.code, entryOptionLabel(o), o.leads))}
           {radio("range", "Custom range")}
