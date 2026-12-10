@@ -22,21 +22,28 @@
 --     no second read of the lead table.
 --   * Narrow scope (advisors and managers): the old one-pass shape, started from the caller's own
 --     leads. The condition owner_person_id = me or manager_person_id = me repeats what in_scope
---     requires of these roles, so the leads come from the owner and manager indexes
---     (lead_owner_bucket_idx, lead_manager_bucket_idx) and the id and text conditions are tested
---     on those leads only (the text on each lead's own insight row, read by primary key in a
---     scalar sub-select); in_scope stays as the final filter, so the rule is still in one place.
---     A broad word or a short id fragment then costs what the caller's own leads cost, as before,
---     instead of finding every match in the whole table first.
+--     requires of these roles, so the leads can come from the owner and manager indexes
+--     (lead_owner_bucket_idx, lead_manager_bucket_idx), and the id and text conditions are tested
+--     on those leads only; in_scope stays as the final filter, so the rule is still in one place.
+--     The insight row is left-joined as before, so the planner picks per scope size: a primary-key
+--     probe per lead for a small scope, one hash join over the insight table for a large one (a
+--     probe per lead was measured at about twice the old cost for a scope of 20,000 leads). The
+--     id test comes first, so a lead that matches by id never needs its vector; a query without a
+--     text part runs a second, id-only branch that does not read the insight table at all.
+--     A broad word or a short id fragment then costs what the caller's own leads cost (about the
+--     old cost for a scope that is most of the table, much less for a small one), instead of
+--     finding every match in the whole table first.
 -- Scope, the cursor condition, the order (match_rank, lead_id) and the limit of 51 then apply as
 -- before.
 --
 -- One deliberate change (owner decision): a text query the GIN index cannot serve is not a
--- search. When the parsed query has no positive term the index can use (querytree(tsq) = 'T':
--- only negations such as -word, -"a phrase" or -a -b, and also forms like a or -b and --a), the
--- text part does not run and only lead-id matches are returned. Before, such a query returned
--- every lead in scope whose text lacked the word, and read every stored tsvector to find them. A
--- query with a positive term and a negation (a -b) works as before. The snippet is unchanged.
+-- search. That is a query with no positive term (only exclusions: -word, -"a phrase", -a -b, --a)
+-- and also an OR with an exclusion such as a or -b, which has a positive word but would match
+-- every text without b (querytree(tsq) = 'T' in all these cases). For such a query the text part
+-- does not run and only lead-id matches are returned, so a or -b does not find a. Before, such a
+-- query returned every lead in scope whose text lacked the excluded word, and read every stored
+-- tsvector to find them. A positive term with an exclusion (a -b) works as before. The snippet
+-- is unchanged.
 --
 -- Why the results cannot change otherwise:
 --   * the old row for a lead had rank 0 when lead_id ilike q% (which implies ilike %q%), else 1
@@ -44,12 +51,11 @@
 --     matched the text; wide branch 1 gives 0 or 1 for exactly the leads whose id matches, branch
 --     2 gives 2 for exactly the leads whose id does not match and whose insight row matches, so
 --     the two never share a lead, every old hit is in one of them with its old rank, and nothing
---     else is; the narrow shape is the old condition, with a condition in_scope implies anyway
---     and the left join to the lead's one insight row written as a sub-select of that row;
+--     else is; the narrow branches are the old condition with a condition in_scope implies
+--     anyway (the id-only one is that condition when the text part does not run);
 --   * lead_insight has one row per lead (primary key lead_id, a foreign key to private.lead), so
---     every shape gives at most one row per lead, and the sub-select is true exactly when the old
---     left-joined row matched (null, so not true, when the lead has no insight row); an insight row always has its lead, so the inner join of
---     the wide text branch drops nothing the old query kept;
+--     every shape gives at most one row per lead; an insight row always has its lead, so the
+--     inner join of the wide text branch drops nothing the old query kept;
 --   * scope reads the same lead row as before; the escaping of q, the tsquery, the snippet, the
 --     cursor, the page of 50, the "more" flag and the access log are the same text as before;
 --     match_rank stays numeric, so cursors and JSON are identical.
@@ -112,7 +118,7 @@ begin
   v_tsq := websearch_to_tsquery('simple'::regconfig, v_q);
   -- the text is searched only for a query with a positive term (see the note at the top)
   v_text := numnode(v_tsq) > 0 and querytree(v_tsq) <> 'T';
-  -- the roles private.in_scope lets see every lead
+  -- the roles private.in_scope lets see every lead: keep this list in step with in_scope
   v_wide := coalesce(v.app_role in ('leadership', 'admin'), false);
 
   select
@@ -167,23 +173,31 @@ begin
         ) as u
         where private.in_scope(u.lead_row, v)
         union all
-        -- narrow scope (advisor, manager): the caller's own leads, through the owner and manager
-        -- indexes (the owner / manager condition only repeats what in_scope requires of them);
-        -- the text is tested on each of those leads' own insight row, read by primary key
+        -- narrow scope (advisor, manager), a query with a text part: the old condition on the
+        -- caller's own leads, found through the owner and manager indexes (the owner / manager
+        -- condition only repeats what in_scope requires of them); the id test comes first, so a
+        -- lead that matches by id never needs its vector
         select l.lead_id, l.lead_status, l.status_bucket, l.owner_person_id,
                case when l.lead_id ilike v_prefix then 0
                     when l.lead_id ilike v_like then 1
                     else 2 end::numeric as match_rank
         from private.lead l
-        where not v_wide
+        left join private.lead_insight lt on lt.lead_id = l.lead_id
+        where not v_wide and v_text
           and (l.owner_person_id = v.person_id or l.manager_person_id = v.person_id)
           and private.in_scope(l, v)
-          and (l.lead_id ilike v_like
-               -- a scalar sub-select, run per lead: an exists here could be planned as one hashed
-               -- pass over every insight row that matches, which is what this shape avoids
-               or (v_text and (select lt.search_tsv @@ v_tsq
-                               from private.lead_insight lt
-                               where lt.lead_id = l.lead_id)))
+          and (l.lead_id ilike v_like or lt.search_tsv @@ v_tsq)
+        union all
+        -- narrow scope, a query without a text part: lead ids only, the insight table is not read
+        select l.lead_id, l.lead_status, l.status_bucket, l.owner_person_id,
+               case when l.lead_id ilike v_prefix then 0
+                    when l.lead_id ilike v_like then 1
+                    else 2 end::numeric as match_rank
+        from private.lead l
+        where not v_wide and not v_text
+          and (l.owner_person_id = v.person_id or l.manager_person_id = v.person_id)
+          and private.in_scope(l, v)
+          and l.lead_id ilike v_like
       ) as m
       where v_cursor is null or (m.match_rank, m.lead_id) > (v_ck, v_cid)
       order by m.match_rank, m.lead_id

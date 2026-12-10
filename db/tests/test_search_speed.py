@@ -1,4 +1,4 @@
-"""20261214002200_search_speed changes how api.search_leads finds its hits; what it returns
+"""20261215002250_search_speed changes how api.search_leads finds its hits; what it returns
 changes only for a text query without a positive term (a deliberate change, below).
 
 Proof:
@@ -41,7 +41,7 @@ from psycopg.types.json import Jsonb
 import pgtest
 from helpers import ROOT, World, build_world
 
-NEW = "20261214002200_search_speed.sql"
+NEW = "20261215002250_search_speed.sql"
 MIGRATIONS = ROOT / "supabase" / "migrations"
 DOWN = ROOT / "supabase" / "migrations_down" / NEW
 OLD_PATH = MIGRATIONS / "20261202000400_api_functions.sql"
@@ -392,7 +392,7 @@ ADDED = [
     "  v_wide   boolean;\n",
     "  -- the text is searched only for a query with a positive term (see the note at the top)\n",
     "  v_text := numnode(v_tsq) > 0 and querytree(v_tsq) <> 'T';\n",
-    "  -- the roles private.in_scope lets see every lead\n",
+    "  -- the roles private.in_scope lets see every lead: keep this list in step with in_scope\n",
     "  v_wide := coalesce(v.app_role in ('leadership', 'admin'), false);\n",
 ]
 
@@ -415,6 +415,17 @@ def test_only_the_hits_changed():
     assert not re.search(r"^\s*(create|drop)\s+index\b|^\s*(grant|revoke|alter)\b", text, re.I | re.M)
 
 
+def test_the_wide_roles_are_the_scope_rules(edges):
+    """v_wide in the function, WIDE_ROLES in this file and private.in_scope name the same roles: a
+    role added to in_scope's list alone would be searched as a narrow scope (fewer leads)."""
+    url, _world, _before, after = edges
+    roles = "(" + ", ".join(f"'{r}'" for r in WIDE_ROLES) + ")"
+    with psycopg.connect(url) as conn:
+        scope_rule = conn.execute("select prosrc from pg_proc where oid = 'private.in_scope'::regproc").fetchone()[0]
+    assert f"(v).app_role in {roles}" in scope_rule
+    assert f"v_wide := coalesce(v.app_role in {roles}, false);" in after[0]
+
+
 # ---------------------------------------------------------------------------
 # Volume: plans and timing
 # ---------------------------------------------------------------------------
@@ -425,15 +436,16 @@ RARE = "quillfeather"
 
 
 def fill_volume(su, world: World) -> None:
-    """Leads V0000001 .. V0020000; an insight row on every fourth (1, 5, 9, ...). Advisor Solo owns
-    20 leads (no manager); advisors A1 and A2 own 200 each, so manager A has 400 (plus the fixture
-    leads); the rest belong to advisors B1 and Bulk under manager B."""
+    """Leads V0000001 .. V0020000; an insight row on every fourth (1, 5, 9, ...). Scopes of four
+    sizes: advisor Solo owns 20 leads (no manager); advisors A1 and A2 own 200 each, so manager A has
+    about 400 (plus the fixture leads); advisor B1 owns about 4,900 and advisor Bulk the rest, both
+    under manager B, who so has about 19,600."""
     p = world.person_ids
     su.execute(
         """insert into private.lead (lead_id, owner_person_id, manager_person_id, lead_status, status_bucket, stage)
            select 'V' || lpad(g::text, 7, '0'),
                   case when g %% 1000 = 1 then %(solo)s when g %% 100 = 5 then %(a1)s when g %% 100 = 9 then %(a2)s
-                       when g %% 2 = 0 then %(b1)s else %(bulk)s end,
+                       when g %% 16 in (1, 2, 3, 4) then %(b1)s else %(bulk)s end,
                   case when g %% 1000 = 1 then null when g %% 100 in (5, 9) then %(mgr_a)s else %(mgr_b)s end,
                   'Synthetic status', 'fu', 'followup'
            from generate_series(1, %(n)s) as g""",
@@ -489,7 +501,11 @@ def plan_nodes(plan: dict) -> list[dict]:
     return out
 
 
-ROLE_OF = {"leader": "leadership", "admin": "admin", "pa_solo": "pa", "mgr_a": "manager"}
+ROLE_OF = {"leader": "leadership", "admin": "admin", "pa_solo": "pa", "mgr_a": "manager", "pa_b1": "pa",
+           "mgr_b": "manager"}
+# The roles private.in_scope lets see every lead. The migration's v_wide repeats the same list and
+# must stay in step with in_scope: test_the_wide_roles_are_the_scope_rules checks all three.
+WIDE_ROLES = ("leadership", "admin")
 
 
 def explain(conn, world: World, text: str, key: str, q: str, mode: str) -> tuple[list[dict], int]:
@@ -506,9 +522,10 @@ def explain(conn, world: World, text: str, key: str, q: str, mode: str) -> tuple
                 "explain (analyze, buffers, format json) execute hits({p}, {l}, websearch_to_tsquery('simple', {q}), "
                 "null, null, null, row(null, null, {person}, {role}, null)::private.access_ctx, "
                 "numnode(websearch_to_tsquery('simple', {q})) > 0 and querytree(websearch_to_tsquery('simple', {q})) "
-                "<> 'T', {role} in ('leadership', 'admin'), {person})").format(
+                "<> 'T', {wide}, {person})").format(
                     p=sql.Literal(esc + "%"), l=sql.Literal("%" + esc + "%"), q=sql.Literal(q),
-                    person=sql.Literal(person), role=sql.Literal(role))).fetchone()[0]
+                    person=sql.Literal(person), role=sql.Literal(role),
+                    wide=sql.Literal(role in WIDE_ROLES))).fetchone()[0]
     finally:
         conn.execute("deallocate all")
     top = plan[0]["Plan"]
@@ -554,18 +571,24 @@ def test_narrow_scope_starts_from_the_callers_leads(volume, mode, key, q):
     with psycopg.connect(url, autocommit=True) as conn:
         nodes, _ = explain(conn, world, after[0], key, q, mode)
     ran = executed(nodes)
-    seq = [n for n in ran if n["Node Type"] == "Seq Scan" and n.get("Relation Name") in ("lead", "lead_insight")]
+    seq = [n for n in ran if n["Node Type"] == "Seq Scan" and n.get("Relation Name") == "lead"]
     assert seq == [], describe(ran)
     # lead rows read: about the caller's own leads (20 or about 400), never the table
     read = sum((n.get("Actual Rows", 0) + n.get("Rows Removed by Filter", 0)
                 + n.get("Rows Removed by Index Recheck", 0)) * n.get("Actual Loops", 1)
                for n in ran if n.get("Relation Name") == "lead")
     assert read <= 1000, (read, describe(ran))
-    # insight rows only by primary key, one per lead in scope: never the whole set of matches
+    # never the whole set of text matches through the GIN index
     assert "lead_insight_search_tsv_idx" not in {n.get("Index Name") for n in ran}, describe(ran)
-    for n in ran:
-        if n.get("Relation Name") == "lead_insight":
-            assert n.get("Index Name") == "lead_insight_pkey", describe(ran)
+    insight = [n for n in ran if n.get("Relation Name") == "lead_insight"]
+    if q.startswith("-"):
+        assert insight == [], describe(ran)  # no text part: the insight table is not read
+    elif mode == "force_custom_plan":
+        # the planner knows the scope is small: one insight row per lead, by primary key
+        assert all(n.get("Index Name") == "lead_insight_pkey" for n in insight), describe(ran)
+    # (a generic plan, which cannot know the scope's size, may instead hash-join one sequential read
+    # of the insight table, as the old function did for every caller; only the caller's leads'
+    # vectors are tested either way, and test_old_and_new_by_scope_on_volume bounds the cost)
     print(f"\n[{mode}] {key} q={q!r}: {describe(ran)} (lead rows read {read})")
 
 
@@ -584,11 +607,20 @@ def timed(conn, world: World, key: str, schema: str, q: str, mode: str, runs: in
     return statistics.median(times), out[1]
 
 
-def test_timing_by_role_on_volume(volume):
-    """Old and new side by side (median of 5, after the same calls warmed both): new under a second
-    everywhere, faster than old for selective queries, and for the narrow scopes never much slower
-    than old (generous margin: 3 x old + 20 ms)."""
-    url, world, _before, _after = volume
+# Scope sizes in the volume (about; the fixture world adds a few leads): an advisor with 20, a
+# manager with 400, an advisor with 5,000 and a manager with 20,000, against leadership (all).
+SCOPES = ("pa_solo", "mgr_a", "pa_b1", "mgr_b")
+SCOPE_QUERIES = [RARE, "commonword", "V00123", "01234", "00", "-" + RARE]
+
+
+def test_old_and_new_by_scope_on_volume(volume):
+    """Old and new side by side for every scope size, query and plan mode: time (median of 5 after
+    warming both) and shared buffers of the hit query (EXPLAIN ANALYZE, deterministic). For the
+    narrow scopes the new query never touches more buffers than the old one beyond a small margin,
+    and is never slower beyond a generous margin; for the two small scopes it touches far fewer.
+    For leadership, selective queries are faster; everything is under a second."""
+    url, world, _before, after = volume
+    old_text = body(function_text(OLD_PATH, OLD_HEAD))
     with psycopg.connect(url, autocommit=True) as conn:
         size = conn.execute("select pg_database_size(current_database())").fetchone()[0]
         leads, insights, tsv = conn.execute(
@@ -597,38 +629,32 @@ def test_timing_by_role_on_volume(volume):
         print(f"\nvolume: {leads} leads, {insights} insight rows, tsvector {tsv} bytes on average, "
               f"database {size // 1_000_000} MB")
         assert leads >= VOLUME_LEADS and insights >= VOLUME_INSIGHTS
-        for key in ("leader", "mgr_a", "pa_solo"):
-            for q in (RARE, "V001234", "commonword", "00", "-" + RARE):
-                for mode in ("auto",) + tuple(MODES):
+        for key in ("leader", *SCOPES):
+            in_scope = conn.execute(
+                "select count(*) from private.lead where removed_at is null and (%s or owner_person_id = %s "
+                "or manager_person_id = %s)", [key == "leader", world.person_ids.get(key), world.person_ids.get(key)]
+            ).fetchone()[0]
+            for q in SCOPE_QUERIES:
+                for mode in MODES:
                     for schema in ("api", "hub_old"):  # warm both
-                        timed(conn, world, key, schema, q, mode, runs=6)
+                        timed(conn, world, key, schema, q, mode, runs=3)
                     new_s, new_out = timed(conn, world, key, "api", q, mode)
                     old_s, old_out = timed(conn, world, key, "hub_old", q, mode)
                     _ref_s, ref_out = timed(conn, world, key, "hub_ref", q, mode, runs=1)
                     assert new_out == ref_out, (key, q, mode)
                     if not q.startswith("-"):
                         assert new_out == old_out, (key, q, mode)
-                    print(f"  {key:8} {mode:18} q={q!r:16} old {old_s * 1000:6.1f} ms  new {new_s * 1000:6.1f} ms")
-                    assert new_s < 1.0, (key, q, mode, new_s)
-                    if q in (RARE, "V001234"):
-                        assert new_s < old_s, (key, q, mode, new_s, old_s)
-                    if key != "leader":
-                        assert new_s < 3 * old_s + 0.020, (key, q, mode, new_s, old_s)
-
-
-def test_buffers_by_role_on_volume(volume):
-    """Shared buffers touched by the hit query, old and new, per role and plan mode (printed). For
-    the narrow scopes the new query touches about what the old one did or fewer (generous margin:
-    a manager's few hundred leads are read one by one by primary key, the old query read both
-    tables in order)."""
-    url, world, _before, after = volume
-    old_text = body(function_text(OLD_PATH, OLD_HEAD))
-    with psycopg.connect(url, autocommit=True) as conn:
-        for key in ("leader", "mgr_a", "pa_solo"):
-            for q in ("commonword", "00", "-" + RARE, RARE):
-                for mode in MODES:
                     _n, new_b = explain(conn, world, after[0], key, q, mode)
                     _o, old_b = explain(conn, world, old_text, key, q, mode)
-                    print(f"  {key:8} {mode:18} q={q!r:16} buffers old {old_b:6} new {new_b:6}")
+                    print(f"  {key:8} {in_scope:6} {mode[6:12]:6} q={q!r:16} old {old_s * 1000:6.1f} ms {old_b:6} buf"
+                          f"   new {new_s * 1000:6.1f} ms {new_b:6} buf")
+                    assert new_s < 1.0, (key, q, mode, new_s)
+                    if key == "leader" and q in (RARE, "V00123"):
+                        assert new_s < old_s, (key, q, mode, new_s, old_s)  # about ten times faster
                     if key != "leader":
-                        assert new_b < 1.5 * old_b + 100, (key, q, mode, new_b, old_b)
+                        # buffers are deterministic: one primary-key probe per lead in scope (the
+                        # previous narrow shape) touched about four times the old figure at 20,000
+                        assert new_b <= 1.5 * old_b + 200, (key, q, mode, new_b, old_b)
+                        assert new_s < 1.5 * old_s + 0.010, (key, q, mode, new_s, old_s)
+                    if key in ("pa_solo", "mgr_a"):  # measured two to ten times faster
+                        assert new_s < old_s + 0.002, (key, q, mode, new_s, old_s)

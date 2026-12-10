@@ -1,4 +1,4 @@
--- Down for 20261214002200_search_speed.sql: puts back the text of api.search_leads from
+-- Down for 20261215002250_search_speed.sql: puts back the text of api.search_leads from
 -- 20261202000400_api_functions.sql, unchanged (the hits as one pass over every lead).
 -- create or replace keeps the function's owner and grants. No table or index changes.
 
