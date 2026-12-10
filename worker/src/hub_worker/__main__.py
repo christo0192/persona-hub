@@ -344,6 +344,26 @@ def describe_dials(env: Mapping[str, str] | None, db: DbSettings) -> str:
     return f"{head}; loaded {loaded}, kept from {detail.get('kept_from') or 'not set'}"
 
 
+def describe_pod_mapping(sources: Sources, db: DbSettings) -> str:
+    """`--check`: whether the pod mapping is read, its last good read and its health, and where
+    teams come from, read from sync_state facts / pod_mapping (no name or label). Read only."""
+    from hub_worker.sync.pods import check_line
+
+    facts = sources.facts
+    describe = getattr(facts, "describe", None)
+    configured = bool((describe() if callable(describe) else {}).get("pod_mapping"))
+    if not configured:
+        return check_line(False, None)
+    try:
+        with connect_from(db) as conn, transaction(conn):
+            row = conn.execute(
+                "select detail from worker.sync_state where lane = 'facts' and source = 'pod_mapping'"
+            ).fetchone()
+    except psycopg.Error as e:
+        return f"pod mapping: configured; its state could not be read ({type(e).__name__})"
+    return check_line(True, dict(row[0] or {}) if row else None)
+
+
 def describe_bq_day(sources: Sources) -> tuple[str, bool]:
     """`--check`: the day account's two allowances and today's bytes, read from sync_state
     (read only: nothing is saved, no BigQuery). (line, True when it could be read)."""
@@ -700,6 +720,7 @@ def main(
         print(describe_facts_schedule(settings))
         if sources.facts is not None:
             print(describe_dials(env, db))
+            print(describe_pod_mapping(sources, db))
         line, readable = describe_bq_day(sources)
         print(line)
         print(describe_model_limit(settings, db))

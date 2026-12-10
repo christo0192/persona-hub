@@ -3,7 +3,8 @@
  *   Leadership access (leadership and admin): admin_list_leadership, admin_add_leadership,
  *     admin_remove_leadership
  *   People and access (admin): admin_list_users, admin_set_user_disabled, admin_list_people
- *   Owners without a match (admin): admin_unmatched_owners, admin_add_owner_alias
+ *   Owners without a match (admin): admin_unmatched_owners, admin_add_owner_alias (AliasForm is
+ *     also used by Teams and pods to match a name in the pod mapping)
  *   Working days (admin): admin_list_work_days, admin_set_work_day
  */
 import { useState, type FormEvent } from "react";
@@ -168,6 +169,7 @@ function SearchForm({ id, label, onSearch }: { id: string; label: string; onSear
 
 export function PeopleSection() {
   const me = useCurrentUser();
+  const podMode = me.team_source === "pod";
   const [uq, setUq] = useState("");
   const [pq, setPq] = useState("");
   const users = useKeysetList<AppUserRow>(["admin_list_users", uq], (cursor, signal) =>
@@ -258,8 +260,13 @@ export function PeopleSection() {
         </>
       ),
     },
-    { id: "pod", header: "Pod", cell: (r) => r.pod ?? <span className="muted">None</span> },
-    { id: "mgr", header: "Manager", cell: (r) => r.manager_name ?? r.manager_email ?? <span className="muted">None</span> },
+    // pod mode: the team pod and the pod's leader; HR mode: the HR pod and manager, as before
+    { id: "pod", header: "Pod", cell: (r) => (podMode ? (r.team_pod ?? r.pod) : r.pod) ?? <span className="muted">None</span> },
+    {
+      id: "mgr",
+      header: "Manager",
+      cell: (r) => (podMode ? r.team_manager_name : (r.manager_name ?? r.manager_email)) ?? <span className="muted">None</span>,
+    },
     { id: "leads", header: "Leads", num: true, cell: (r) => <span className="num">{fmt(r.leads)}</span> },
     {
       id: "state",
@@ -405,7 +412,7 @@ export function OwnersSection() {
   );
 }
 
-function AliasForm({ alias, onClose }: { alias: string; onClose: () => void }) {
+export function AliasForm({ alias, onClose, invalidate = [["admin_unmatched_owners"]] }: { alias: string; onClose: () => void; invalidate?: string[][] }) {
   const [text, setText] = useState("");
   const [query, setQuery] = useState<string | null>(null);
   const [pick, setPick] = useState<PersonRow | null>(null);
@@ -416,7 +423,7 @@ function AliasForm({ alias, onClose }: { alias: string; onClose: () => void }) {
   });
   const w = useConfirmedWrite<{ alias: string; person: PersonRow }, { alias: string }>({
     run: (v) => api.admin_add_owner_alias({ p_alias: v.alias, p_person_id: v.person.person_id }),
-    invalidate: [["admin_unmatched_owners"]],
+    invalidate,
     success: (r, v) => `"${r.alias}" now means ${v.person.name ?? v.person.email}. Their leads move at the next data refresh.`,
   });
   const rows = found.data?.rows.slice(0, 10) ?? [];

@@ -23,6 +23,8 @@ EXPECTED_API = {
     "admin_resume_queue",
     # 20261213002000_lead_chat
     "chat_open", "chat_ask", "chat_poll", "chat_clear",
+    # 20261215002200_pod_teams
+    "admin_teams", "admin_decide_pod", "admin_set_team_source", "admin_apply_teams",
 }
 
 API_ROLES = ("anon", "authenticated", "service_role")
@@ -206,6 +208,9 @@ WORKER_FUNCTIONS = {
     "worker.chat_tx_handoff_put(jsonb)": 1,
     "worker.prune_chat_tx(text)": 1,
     "worker.chat_tx_stats()": 0,
+    # 20261215002200: the teams lock (the facts run's first statement) and the people's teams
+    "worker.lock_teams()": 0,
+    "worker.apply_person_teams()": 0,
 }
 
 

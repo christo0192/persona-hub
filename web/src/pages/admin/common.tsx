@@ -16,10 +16,13 @@ interface Asking<V> {
   detail?: string;
   confirm: string;
   danger?: boolean;
+  /** The confirm button stays off until exactly this text is typed (a number to read back). */
+  expect?: string;
+  expectLabel?: string;
 }
 
 export interface ConfirmedWrite<V> {
-  ask: (vars: V, question: string, confirm: string, opts?: { detail?: string; danger?: boolean }) => void;
+  ask: (vars: V, question: string, confirm: string, opts?: { detail?: string; danger?: boolean; expect?: string; expectLabel?: string }) => void;
   asking: Asking<V> | null;
   cancel: () => void;
   /** Forget the question and the last result (another write in the same section started). */
@@ -39,6 +42,8 @@ export function useConfirmedWrite<V, R>(opts: {
   invalidate: QueryKey[];
   success: (result: R, vars: V) => string;
   onDone?: (result: R, vars: V) => void;
+  /** Words a refusal (default: "Not saved." and the error's own message). */
+  failure?: (error: AppError) => string;
 }): ConfirmedWrite<V> {
   const qc = useQueryClient();
   const paused = useWritesPaused();
@@ -56,14 +61,14 @@ export function useConfirmedWrite<V, R>(opts: {
     onError: (e) => {
       const err = toAppError(e);
       setAsking(null);
-      setResult({ ok: false, text: `Not saved. ${err.message}` });
+      setResult({ ok: false, text: opts.failure ? opts.failure(err) : `Not saved. ${err.message}` });
       if (err.kind === "invalid_state") reload();
     },
   });
   return {
     ask: (vars, question, confirm, o = {}) => {
       setResult(null);
-      setAsking({ vars, question, confirm, detail: o.detail, danger: o.danger });
+      setAsking({ vars, question, confirm, detail: o.detail, danger: o.danger, expect: o.expect, expectLabel: o.expectLabel });
     },
     asking,
     cancel: () => setAsking(null),
@@ -83,11 +88,16 @@ export function useConfirmedWrite<V, R>(opts: {
 /** The in-page question for a write, and the result line after it ran. */
 export function WriteStatus<V>({ w, testId }: { w: ConfirmedWrite<V>; testId?: string }) {
   const btn = useRef<HTMLButtonElement>(null);
+  const typed = useRef<HTMLInputElement>(null);
+  const [text, setText] = useState("");
   const open = !!w.asking;
+  const expect = w.asking?.expect;
   useEffect(() => {
-    if (open) btn.current?.focus();
-  }, [open]);
+    setText("");
+    if (open) (expect != null ? typed.current : btn.current)?.focus();
+  }, [open, expect]);
   if (w.asking) {
+    const matches = expect == null || text.trim() === expect;
     return (
       <div className="confirm" role="group" aria-label="Confirm the change" data-testid={testId ?? "confirm"}>
         <div className="confirm-t">
@@ -96,6 +106,26 @@ export function WriteStatus<V>({ w, testId }: { w: ConfirmedWrite<V>; testId?: s
           </p>
           {w.asking.detail ? <p className="sm muted">{w.asking.detail}</p> : null}
           {w.paused ? <p className="sm err">Changes are paused while Persona Hub updates.</p> : null}
+          {expect != null ? (
+            <div className="fld mt8">
+              <label htmlFor="confirm-typed" className="flabel">
+                {w.asking.expectLabel ?? `Type ${expect} to confirm`}
+              </label>
+              <input
+                id="confirm-typed"
+                ref={typed}
+                className="inp"
+                type="text"
+                inputMode="numeric"
+                autoComplete="off"
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && matches && !w.busy && !w.paused) w.confirm();
+                }}
+              />
+            </div>
+          ) : null}
         </div>
         <div className="acts">
           <button
@@ -103,7 +133,7 @@ export function WriteStatus<V>({ w, testId }: { w: ConfirmedWrite<V>; testId?: s
             type="button"
             className={w.asking.danger ? "btn btn-sm btn-bad" : "btn btn-p btn-sm"}
             onClick={w.confirm}
-            disabled={w.busy || w.paused}
+            disabled={w.busy || w.paused || !matches}
             aria-busy={w.busy}
           >
             {w.busy ? "Saving" : w.asking.confirm}

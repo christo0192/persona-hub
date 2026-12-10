@@ -166,6 +166,33 @@ class ActivityRow:
     source: str = "salesforce"
 
 
+@dataclass(frozen=True)
+class PodMapRow:
+    """One advisor spelling of the pod mapping table, as the source groups it (one row per
+    normalised spelling; `sync.pods` normalises and validates it again)."""
+
+    pa_key: str  # the normalised spelling: trimmed, single spaces, lower case
+    pa_name: str  # the first spelling as written (MIN), trimmed
+    pod: str | None  # the label when `pods` == 1
+    pods: int  # distinct non-empty labels on this spelling (0: empty, 2 or more: a conflict)
+    source_rows: int
+
+
+class PodMappingUnavailable(RuntimeError):
+    """The pod mapping could not be read (the message is the class name of the source's error,
+    never a name or a label). The facts run goes on with the last good mapping."""
+
+
+def read_pod_mapping(source: object) -> list[PodMapRow] | None:
+    """The source's pod mapping, or None when it has none (not configured, or a source without
+    the method). `PodMappingUnavailable` passes through."""
+    take = getattr(source, "pod_mapping", None)
+    if not callable(take):
+        return None
+    rows = take()
+    return None if rows is None else list(rows)
+
+
 class FactsSource(Protocol):
     def people(self) -> list[PersonRow]: ...
 
@@ -201,4 +228,10 @@ class FactsSource(Protocol):
         """Every call of the given leads, whenever made (for leads pulled in from outside the
         working set, so their earlier calls count towards qualification), only those the
         source's `CallKeep` keeps; with the dials on, every dial with `kept` set instead."""
+        ...
+
+    def pod_mapping(self) -> list[PodMapRow] | None:
+        """The pod mapping, one row per normalised advisor spelling. None: not configured.
+        Optional: the facts sync reads it through `read_pod_mapping`, so a source without the
+        method means "off". Any read failure is raised as `PodMappingUnavailable`."""
         ...

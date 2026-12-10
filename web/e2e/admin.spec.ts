@@ -6,7 +6,7 @@
  */
 import { expect, test, type Page } from "@playwright/test";
 import { sql } from "./db";
-import { signIn } from "./helpers";
+import { clippedText, signIn } from "./helpers";
 import { USERS, fmt, rpcAs } from "./stack";
 
 const tabNames = (page: Page) => page.getByRole("tablist", { name: "Admin sections" }).getByRole("tab").allTextContents();
@@ -63,6 +63,7 @@ test.describe("Admin", () => {
     expect(await tabNames(page)).toEqual([
       "Leadership access",
       "People and access",
+      "Teams and pods",
       "Owners without a match",
       "Working days",
       "Program facts",
@@ -118,6 +119,65 @@ test.describe("Admin", () => {
       sql("delete from app.program_fact where topic = %s", [topic]);
     }
     expect(await rpcAs<unknown[]>(USERS.leadership, "admin_list_program_facts", { p_topic: topic, p_include_retired: true })).toEqual([]);
+  });
+});
+
+test.describe("Teams and pods", () => {
+  type Teams = {
+    team_source: "hr" | "pod";
+    pods: { pod: string; decision: string }[];
+    warnings: { pods_undecided: number };
+    preview: { leads_changing: number };
+  };
+
+  test("the section shows the API's pods and preview, at desktop and 375 px, both looks, nothing clipped", async ({ page }) => {
+    const t = await rpcAs<Teams>(USERS.admin, "admin_teams");
+    await signIn(page, USERS.admin, "/admin?tab=teams");
+    await expect(page.getByTestId("admin-teams")).toBeVisible();
+    await expect(page.getByTestId("teams-source-line")).toContainText(t.team_source === "pod" ? "pod mapping" : "HR reporting lines");
+    if (t.pods.length) await expect(page.getByTestId("pods-table").locator("tbody tr")).toHaveCount(t.pods.length);
+    await expect(page.getByTestId("teams-preview")).toContainText(t.preview.leads_changing ? fmt(t.preview.leads_changing) : "No lead would change manager.");
+    if (t.team_source === "hr" && t.warnings.pods_undecided) await expect(page.getByTestId("flip-blocked")).toBeVisible();
+    for (const look of ["Dark", "Bold"] as const) {
+      await page.getByRole("radio", { name: look }).click();
+      for (const width of [375, 1024, 1440]) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.waitForTimeout(150);
+        expect(await clippedText(page), `teams ${look} ${width}`).toEqual([]);
+      }
+    }
+  });
+
+  test("keyboard through the decide form and its question; cancelling writes nothing", async ({ page }) => {
+    const before = await rpcAs<Teams>(USERS.admin, "admin_teams");
+    test.skip(!before.pods.length, "no pod in the seed");
+    const first = before.pods[0]!;
+    await signIn(page, USERS.admin, "/admin?tab=teams");
+    const decide = page.getByRole("button", { name: `Decide the leader of ${first.pod}` });
+    await decide.focus();
+    await page.keyboard.press("Enter");
+    const form = page.getByTestId("pod-form");
+    await expect(form).toBeVisible();
+    await expect(form.getByRole("group", { name: "Who sees this pod’s leads" })).toBeVisible();
+    await form.getByRole("radio", { name: "No leader: leadership and admin only" }).focus();
+    await page.keyboard.press("Space");
+    await form.getByRole("button", { name: "Save" }).focus();
+    await page.keyboard.press("Enter");
+    const confirm = page.getByTestId("pod-confirm");
+    await expect(confirm).toContainText(`Give ${first.pod} no leader?`);
+    await expect(confirm.getByRole("button", { name: "Save" })).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(confirm.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(confirm).toHaveCount(0);
+    const after = await rpcAs<Teams>(USERS.admin, "admin_teams");
+    expect(after.pods.map((p) => [p.pod, p.decision])).toEqual(before.pods.map((p) => [p.pod, p.decision]));
+  });
+
+  test("leadership cannot open it", async ({ page }) => {
+    await signIn(page, USERS.leadership, "/admin?tab=teams");
+    await expect(page.getByTestId("admin-leadership")).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Teams and pods" })).toHaveCount(0);
   });
 });
 

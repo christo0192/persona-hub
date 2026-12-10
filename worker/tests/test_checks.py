@@ -27,15 +27,22 @@ FORBIDDEN = re.compile(
 )
 
 
+def example_with_pods() -> FactsSourcesConfig:
+    """The example sources with the invented pod mapping block switched on."""
+    data = json.loads((EXAMPLE / "sources.json").read_text(encoding="utf-8"))
+    block = data["_pod_mapping_example"]
+    data["tables"]["pod_mapping"] = block["tables_pod_mapping"]
+    data["pod_mapping"] = block["pod_mapping"]
+    return FactsSourcesConfig.from_dict(data)
+
+
 def ctx(transcripts: str | None = TRANSCRIPTS) -> CheckContext:
-    return CheckContext(
-        FactsSourcesConfig.load(EXAMPLE), transcripts, location="US", status_map=StatusMap.load(EXAMPLE)
-    )
+    return CheckContext(example_with_pods(), transcripts, location="US", status_map=StatusMap.load(EXAMPLE))
 
 
 def configured_tables(c: CheckContext) -> set[str]:
     cfg = c.cfg
-    names = {cfg.leads, cfg.calls, cfg.people, cfg.lookup or "", TRANSCRIPTS}
+    names = {cfg.leads, cfg.calls, cfg.people, cfg.lookup or "", cfg.pod_mapping or "", TRANSCRIPTS}
     checks = cfg.checks
     names.add(checks["change_log"]["table"])
     names.add(checks["owner_key"]["table"])
@@ -164,6 +171,36 @@ def test_v2_numbers_pods_instead_of_naming_them() -> None:
     assert result["coverage"] == round(79 / 90, 4)
 
 
+def test_check_pod_mapping_numbered_pods() -> None:
+    c = ctx()
+    (name, sql, params), = BY_NAME["pod_mapping"].build(c)
+    assert name == "pod_mapping" and [p.name for p in params] == ["active_values"]
+    assert set(re.findall(r"m\.`([^`]+)`", sql)) == {"advisor_name", "pod_label"}  # two columns only
+    row = {"rows_read": 410, "blank_rows": 8, "spellings": 402, "duplicate_spellings": 3, "empty_pod": 28,
+           "conflicts": 0, "labels": 3, "spellings_per_pod": [40, 300, 34], "hr_people": 209,
+           "hr_matched_by_pa_name": 135, "active": 58, "active_same_pod": 43, "active_other_pod": 2,
+           "active_no_row": 13, "active_hr_pod_not_a_label": 1,
+           "pod": "Pod Person A", "pa_name": "x"}  # fmt: skip
+    result = BY_NAME["pod_mapping"].reduce(c, {"pod_mapping": [row]})
+    text = json.dumps(result)
+    assert "Person" not in text and '"x"' not in text
+    assert result["spellings_per_pod"] == [
+        {"pod": "pod_1", "spellings": 300},
+        {"pod": "pod_2", "spellings": 40},
+        {"pod": "pod_3", "spellings": 34},
+    ]
+    assert BY_NAME["pod_mapping"].summary(result) == (
+        "402 names in 3 pods; 135 of 209 HR people found by PA name; "
+        "active: 43 same pod, 2 other pod, 13 no row"
+    )
+
+
+def test_check_pod_mapping_needs_the_key() -> None:
+    plain = CheckContext(FactsSourcesConfig.load(EXAMPLE), TRANSCRIPTS, location="US")
+    with pytest.raises(CheckNotConfigured):
+        BY_NAME["pod_mapping"].build(plain)
+
+
 def test_statuses_are_mapped_with_the_private_status_map() -> None:
     c = ctx()
     rows = [
@@ -208,7 +245,9 @@ def test_dry_run_reports_bytes_runs_nothing_and_writes_nothing(tmp_path: Path) -
     assert code == 0
     assert fake.runs() == [] and {c.kind for c in fake.calls} == {"dry"}
     assert list(tmp_path.iterdir()) == []
-    assert len([ln for ln in lines if "dry run" in ln]) == len(CHECKS)
+    # the example sources do not read the pod mapping: that check is skipped, every other runs
+    assert len([ln for ln in lines if "dry run" in ln]) == len(CHECKS) - 1
+    assert any(ln.startswith("pod_mapping") and "skipped" in ln for ln in lines)
     assert lines[-1].startswith("total: 0 bytes")
 
 
