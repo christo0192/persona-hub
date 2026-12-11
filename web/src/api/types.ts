@@ -103,6 +103,11 @@ export interface HomeCounts {
 export interface WorkCounts {
   leads: number;
   my_leads: number;
+  /**
+   * Leads in the dcd status bucket (Discovery call done), from 20261220002700; a server without
+   * that migration leaves the key out, and the figure is shown as not known.
+   */
+  dcd?: number;
   calls_today: number;
   promises_due: number;
   going_quiet: number;

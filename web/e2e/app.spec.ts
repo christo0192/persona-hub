@@ -190,17 +190,22 @@ test.describe("shell behaviour", () => {
 
 test.describe("no clipped labels", () => {
   for (const role of ["pa", "manager", "leadership"] as const) {
-    test(`Home for ${role} at 1024, 1280, 1440 and 1920 wide, both looks`, async ({ page }) => {
+    test(`Home for ${role} at 1024, 1280, 1357, 1440 and 1920 wide, both looks`, async ({ page }) => {
       await signIn(page, USERS[role]);
       await expect(page.locator("main h1")).toBeVisible();
       await expect(page.locator(".sk")).toHaveCount(0, { timeout: 30_000 });
       for (const look of ["Dark", "Bold"] as const) {
         await page.getByRole("radio", { name: look }).click();
-        for (const width of [1024, 1280, 1440, 1920]) {
+        for (const width of [1024, 1280, 1357, 1440, 1920]) {
           await page.setViewportSize({ width, height: 900 });
           await page.waitForTimeout(150);
           await expect(page.locator(".loading")).toHaveCount(0);
           expect(await clippedText(page), `${role} ${look} ${width}`).toEqual([]);
+          // the work tables (ten columns for pods) fit their card: no sideways scroll inside it
+          const wide = await page.locator('[data-testid="pods-table"], [data-testid="owners-table"]').evaluateAll((els) =>
+            els.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => `${el.getAttribute("data-testid")} ${el.scrollWidth} > ${el.clientWidth}`),
+          );
+          expect(wide, `${role} ${look} ${width}`).toEqual([]);
         }
       }
     });

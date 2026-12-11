@@ -196,6 +196,72 @@ def test_home_breakdown_counts_enrolments_this_month(as_user, su):
     assert row["enrolled_this_month"] == expected + 1
 
 
+# 20261220002700_home_dcd: every by_owner and by_pod row counts its leads in the dcd bucket
+# (Discovery call done), on the same base as the other counts, so each figure equals the total
+# the leads list gives for the same caller, that row's pa or pod and buckets ["dcd"].
+
+def world_pod(world, lead: str) -> str:
+    return "Pod North" if world.leads[lead]["group"] in ("A1", "A2", "MA", "L") else "Pod South"
+
+
+@pytest.mark.parametrize("key", ["mgr_a", "mgr_b", "mgr_top", "leader", "admin"])
+def test_home_breakdown_dcd_equals_the_leads_list(as_user, world, key):
+    api = as_user(key)
+    hb = api.call("home_breakdown")
+    counts = api.call("home_counts")
+    dcd = {lead for lead in world.scope[key] if world.leads[lead]["bucket"] == "dcd"}
+    assert dcd, "the fixture world has dcd leads in every scope used here"
+    owners = hb["by_owner"]
+    assert all(isinstance(o["dcd"], int) for o in owners)
+    for o in owners:
+        if o["person_id"] is None:
+            assert o["dcd"] == sum(1 for lead in dcd if world.leads[lead]["owner"] is None)
+        else:
+            assert o["dcd"] == total(api, {"pa": o["person_id"], "buckets": ["dcd"]}), o
+            assert o["dcd"] <= o["my_leads"] <= o["leads"]
+    assert sum(o["dcd"] for o in owners) == len(dcd) == counts["by_bucket"]["dcd"]
+    assert total(api, {"buckets": ["dcd"]}) == len(dcd)
+    if world.users[key].role == "manager":
+        assert hb["by_pod"] is None
+        return
+    for p in hb["by_pod"]:
+        assert p["dcd"] == total(api, {"pod": p["pod"], "buckets": ["dcd"]}), p
+        assert p["dcd"] == sum(1 for lead in dcd if world_pod(world, lead) == p["pod"])
+    assert sum(p["dcd"] for p in hb["by_pod"]) == len(dcd)
+
+
+def test_home_breakdown_dcd_follows_removed_pod_and_enrolment(as_user, world):
+    """A removed lead leaves every count; a lead without a pod is in the No pod row; an enrolled
+    lead whose status is still Discovery call done stays counted, as in the leads list."""
+    south = sorted(lead for lead, f in world.leads.items() if f["bucket"] == "dcd" and f["group"] == "BULK")
+    removed, podless, enrolled = south[:3]
+    setup = [("update private.lead set removed_at = now() where lead_id = %s", [removed]),
+             ("update private.lead set pod = null where lead_id = %s", [podless]),
+             ("update private.lead set enrolled = true, stage = 'enrolled' where lead_id = %s", [enrolled])]
+    leader = as_user("leader")
+    before = leader.call("home_breakdown")
+    after = leader.call("home_breakdown", rollback=True, setup=setup)
+    pods_before = {p["pod"]: p for p in before["by_pod"]}
+    pods_after = {p["pod"]: p for p in after["by_pod"]}
+    assert None not in pods_before
+    assert pods_after["Pod South"]["dcd"] == pods_before["Pod South"]["dcd"] - 2
+    assert pods_after[None]["dcd"] == pods_after[None]["leads"] == 1
+    assert pods_after["Pod North"]["dcd"] == pods_before["Pod North"]["dcd"]
+    owner = world.person_ids["pa_bulk"]
+    row_before = next(o for o in before["by_owner"] if o["person_id"] == owner)
+    row_after = next(o for o in after["by_owner"] if o["person_id"] == owner)
+    # the owner row holds the lead without a pod; only the removed one leaves it
+    assert row_after["dcd"] == row_before["dcd"] - 1
+    assert sum(o["dcd"] for o in after["by_owner"]) == sum(o["dcd"] for o in before["by_owner"]) - 1
+    listed = leader.call("list_leads", rollback=True, setup=setup, p_filters={"buckets": ["dcd"]}, p_size=1)
+    assert listed["total"] == sum(p["dcd"] for p in after["by_pod"])
+
+
+def test_home_breakdown_dcd_for_an_advisor_is_not_given(as_user):
+    hb = as_user("pa_a1").call("home_breakdown")
+    assert hb["by_owner"] is None and hb["by_pod"] is None
+
+
 # ---------------------------------------------------------------------------
 # personas and persona_page
 # ---------------------------------------------------------------------------

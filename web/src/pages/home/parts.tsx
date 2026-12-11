@@ -91,6 +91,21 @@ export function ObjectionList({ breakdown }: { breakdown: HomeBreakdown }) {
 // Work tables: PAs (manager) and pods (leadership and admin)
 // ---------------------------------------------------------------------------
 
+/** Headers of two or more words may take two lines in a narrow card (app.css), so the tables fit. */
+const WRAP = "c-wrap";
+
+/** The DCD column's name in full: the status bucket dcd. */
+export const DCD_TITLE = "Discovery call done";
+
+/**
+ * A figure an older server may leave out (WorkCounts.dcd before 20261220002700): "Not known" in
+ * the muted colour, as the app shows other figures it does not have, never 0 and never a link.
+ */
+export function MaybeNumLink({ n, to, label }: { n: number | undefined; to?: string; label: string }) {
+  if (typeof n !== "number") return <span className="muted">Not known</span>;
+  return <NumLink n={n} to={to} label={label} />;
+}
+
 export function OwnersTable({ rows, monthStart, myPersonId }: { rows: OwnerRow[]; monthStart: string; myPersonId: number | null }) {
   const month = monthName(monthStart);
   const f = (r: OwnerRow) => (r.person_id != null ? { pa: r.person_id } : null);
@@ -113,30 +128,44 @@ export function OwnersTable({ rows, monthStart, myPersonId }: { rows: OwnerRow[]
     { id: "leads", header: "Leads", num: true, cell: (r) => <NumLink n={r.leads} to={f(r) ? leadsHref(f(r)!) : undefined} label={`${r.leads} leads for ${r.name ?? "this owner"}`} /> },
     {
       id: "my",
-      header: "Working leads",
+      header: "Working leads", className: WRAP,
       num: true,
       cell: (r) => <NumLink n={r.my_leads} to={f(r) ? workingLeadsHref(f(r)!) : undefined} label={`${r.my_leads} working leads for ${r.name ?? "this owner"}`} />,
     },
     {
       id: "today",
-      header: "Calls today",
+      header: "Calls today", className: WRAP,
       num: true,
       cell: (r) => <NumLink n={r.calls_today} to={f(r) ? leadsHref({ ...f(r)!, todo: "today" }) : undefined} label={`${r.calls_today} calls today for ${r.name ?? "this owner"}`} />,
     },
     {
       id: "due",
-      header: "Promises due",
+      header: "Promises due", className: WRAP,
       num: true,
       cell: (r) => <NumLink n={r.promises_due} to={f(r) ? leadsHref({ ...f(r)!, todo: "promise" }) : undefined} label={`${r.promises_due} promises due for ${r.name ?? "this owner"}`} />,
     },
     {
       id: "quiet",
-      header: "Going quiet",
+      header: "Going quiet", className: WRAP,
       num: true,
       cell: (r) => <NumLink n={r.going_quiet} to={f(r) ? leadsHref({ ...f(r)!, stages: ["going_quiet"] }) : undefined} label={`${r.going_quiet} going quiet for ${r.name ?? "this owner"}`} />,
     },
-    { id: "rte", header: "Ready to enrol", num: true, cell: (r) => <NumLink n={r.ready_to_enrol} label="" /> },
-    { id: "enr", header: `Enrolled in ${month}`, num: true, cell: (r) => <NumLink n={r.enrolled_this_month} label="" /> },
+    {
+      id: "dcd",
+      header: "DCD",
+      title: DCD_TITLE,
+      ariaLabel: DCD_TITLE,
+      num: true,
+      cell: (r) => (
+        <MaybeNumLink
+          n={r.dcd}
+          to={f(r) ? leadsHref({ ...f(r)!, buckets: ["dcd"] }) : undefined}
+          label={`${r.dcd} leads in ${DCD_TITLE} for ${r.name ?? "this owner"}`}
+        />
+      ),
+    },
+    { id: "rte", header: "Ready to enrol", className: WRAP, num: true, cell: (r) => <NumLink n={r.ready_to_enrol} label="" /> },
+    { id: "enr", header: `Enrolled in ${month}`, className: WRAP, num: true, cell: (r) => <NumLink n={r.enrolled_this_month} label="" /> },
   ];
   return <DataTable caption="PAs on the team" columns={columns} rows={rows} getRowId={(r) => String(r.person_id ?? "unmatched")} testId="owners-table" />;
 }
@@ -159,12 +188,20 @@ export function PodsTable({ rows, monthStart }: { rows: PodRow[]; monthStart: st
     },
     { id: "owners", header: "PAs", num: true, cell: (r) => <span className="num">{fmt(r.owners)}</span> },
     { id: "leads", header: "Leads", num: true, cell: (r) => <NumLink n={r.leads} to={link(r)} label={`${r.leads} leads in ${r.pod ?? "no pod"}`} /> },
-    { id: "my", header: "Working leads", num: true, cell: (r) => <NumLink n={r.my_leads} to={r.pod ? workingLeadsHref({ pod: r.pod }) : undefined} label={`${r.my_leads} working leads in ${r.pod ?? "no pod"}`} /> },
-    { id: "today", header: "Calls today", num: true, cell: (r) => <NumLink n={r.calls_today} to={link(r, { todo: "today" })} label={`${r.calls_today} calls today in ${r.pod ?? "no pod"}`} /> },
-    { id: "due", header: "Promises due", num: true, cell: (r) => <NumLink n={r.promises_due} to={link(r, { todo: "promise" })} label={`${r.promises_due} promises due in ${r.pod ?? "no pod"}`} /> },
-    { id: "quiet", header: "Going quiet", num: true, cell: (r) => <NumLink n={r.going_quiet} to={link(r, { stages: ["going_quiet"] })} label={`${r.going_quiet} going quiet in ${r.pod ?? "no pod"}`} /> },
-    { id: "rte", header: "Ready to enrol", num: true, cell: (r) => <NumLink n={r.ready_to_enrol} label="" /> },
-    { id: "enr", header: `Enrolled in ${month}`, num: true, cell: (r) => <NumLink n={r.enrolled_this_month} label="" /> },
+    { id: "my", header: "Working leads", className: WRAP, num: true, cell: (r) => <NumLink n={r.my_leads} to={r.pod ? workingLeadsHref({ pod: r.pod }) : undefined} label={`${r.my_leads} working leads in ${r.pod ?? "no pod"}`} /> },
+    { id: "today", header: "Calls today", className: WRAP, num: true, cell: (r) => <NumLink n={r.calls_today} to={link(r, { todo: "today" })} label={`${r.calls_today} calls today in ${r.pod ?? "no pod"}`} /> },
+    { id: "due", header: "Promises due", className: WRAP, num: true, cell: (r) => <NumLink n={r.promises_due} to={link(r, { todo: "promise" })} label={`${r.promises_due} promises due in ${r.pod ?? "no pod"}`} /> },
+    { id: "quiet", header: "Going quiet", className: WRAP, num: true, cell: (r) => <NumLink n={r.going_quiet} to={link(r, { stages: ["going_quiet"] })} label={`${r.going_quiet} going quiet in ${r.pod ?? "no pod"}`} /> },
+    {
+      id: "dcd",
+      header: "DCD",
+      title: DCD_TITLE,
+      ariaLabel: DCD_TITLE,
+      num: true,
+      cell: (r) => <MaybeNumLink n={r.dcd} to={link(r, { buckets: ["dcd"] })} label={`${r.dcd} leads in ${DCD_TITLE} in ${r.pod ?? "no pod"}`} />,
+    },
+    { id: "rte", header: "Ready to enrol", className: WRAP, num: true, cell: (r) => <NumLink n={r.ready_to_enrol} label="" /> },
+    { id: "enr", header: `Enrolled in ${month}`, className: WRAP, num: true, cell: (r) => <NumLink n={r.enrolled_this_month} label="" /> },
   ];
   return <DataTable caption="Pods" columns={columns} rows={rows} getRowId={(r) => r.pod ?? "none"} testId="pods-table" />;
 }

@@ -348,3 +348,64 @@ def test_pod_teams_down_refuses_while_an_apply_back_to_hr_is_unfinished(server):
             assert wrong == 0
     finally:
         pgtest.drop_database(server, name)
+
+
+HOME_DCD = "20261220002700_home_dcd.sql"
+
+
+def home_breakdown_entry(url: str) -> tuple:
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            """select p.prosrc, pg_get_function_arguments(p.oid), pg_get_function_result(p.oid), p.prosecdef,
+                      p.proconfig, pg_get_userbyid(p.proowner), p.provolatile, p.proacl::text, p.prolang
+               from pg_proc p join pg_namespace ns on ns.oid = p.pronamespace
+               where ns.nspname = 'api' and p.proname = 'home_breakdown'""").fetchall()
+
+
+def function_text(path, head: str) -> str:
+    text = path.read_text(encoding="utf-8")
+    start = text.index(head)
+    return text[start:text.index("\n$$;\n", start) + len("\n$$;\n")]
+
+
+def test_home_dcd_replaces_only_the_text_and_its_down_puts_the_pod_teams_text_back(server):
+    """20261220002700_home_dcd changes the text of api.home_breakdown and nothing else in its catalog
+    entry; the down file holds the 20261215002200 text verbatim and puts it back (up, down, up)."""
+    head = "create or replace function api.home_breakdown()"
+    migrations = ROOT / "supabase" / "migrations"
+    down_path = ROOT / "supabase" / "migrations_down" / HOME_DCD
+    previous = function_text(migrations / POD_TEAMS, head)
+    assert previous in down_path.read_text(encoding="utf-8")
+    assert later_texts(head) == [HOME_DCD], "a later migration replaces api.home_breakdown"
+    new = function_text(migrations / HOME_DCD, head)
+    assert new.count("'dcd', x.dcd") == 2 and "status_bucket = 'dcd') as dcd" in new
+    # the only lines the migration adds or changes are the dcd ones
+    added = [line for line in new.splitlines() if line not in previous.splitlines()]
+    assert all("dcd" in line or "going_quiet, g.ready_to_enrol" in line for line in added), added
+    assert len(added) == 7, added
+
+    name = f"hub_test_{os.getpid()}_homedcd"
+    url = pgtest.create_database(server, name)
+    try:
+        pgtest.bootstrap(url)
+        files = pgtest.migration_files()
+        down = [p for p in pgtest.down_files() if p.name == HOME_DCD]
+        pgtest.apply_files(url, [p for p in files if p.name < HOME_DCD])
+        before = home_breakdown_entry(url)
+        pgtest.apply_files(url, [p for p in files if p.name == HOME_DCD])
+        after = home_breakdown_entry(url)
+        assert len(before) == len(after) == 1
+        assert before[0][0] != after[0][0]
+        assert before[0][1:] == after[0][1:]
+        pgtest.apply_files(url, down)
+        assert home_breakdown_entry(url) == before
+        pgtest.apply_files(url, [p for p in files if p.name == HOME_DCD])
+        assert home_breakdown_entry(url) == after
+    finally:
+        pgtest.drop_database(server, name)
+
+
+def later_texts(head: str) -> list[str]:
+    """The migrations after 20261215002200 that define api.home_breakdown."""
+    return [p.name for p in sorted((ROOT / "supabase" / "migrations").glob("*.sql"))
+            if p.name > POD_TEAMS and head in p.read_text(encoding="utf-8")]
