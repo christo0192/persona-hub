@@ -159,6 +159,10 @@ export interface ObjectionRow {
   /** an exchange was recorded for it */
   paired: boolean;
   reply: string | null;
+  /** the advisor's own words in the exchange (the export lists them; the page shows the summary) */
+  advisorWords: string | null;
+  /** the exchange happened before the sale (null: not known, or no exchange) */
+  beforeSale: boolean | null;
   approach: string | null;
   result: Outcome | null;
   main: boolean;
@@ -217,6 +221,8 @@ export function pairObjections(
       minute: i.minute,
       paired: !!x,
       reply: x?.advisor_reply_summary ?? null,
+      advisorWords: x?.advisor_turn ?? null,
+      beforeSale: x?.before_sale ?? null,
       approach: x?.approach_code ?? null,
       result: x?.outcome ?? fromItem,
       main: i.is_primary,
@@ -240,6 +246,8 @@ export function pairObjections(
       minute: null,
       paired: true,
       reply: x.advisor_reply_summary,
+      advisorWords: x.advisor_turn,
+      beforeSale: x.before_sale,
       approach: x.approach_code,
       result: x.outcome,
       main: false,

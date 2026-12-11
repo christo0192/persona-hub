@@ -159,6 +159,8 @@ PRIVATE_TABLES = [
     "lead_signal", "call_list_done",
     # 20261215002200_pod_teams: the stored pod mapping and the pod leader decisions
     "pod_member", "pod_leader",
+    # 20261219002600_exports: the export runs
+    "export_run",
 ]
 
 

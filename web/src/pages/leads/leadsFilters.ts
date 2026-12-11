@@ -22,6 +22,18 @@ export const SORT_DIR: Record<LeadSort, "asc" | "desc"> = {
   entry_date: "desc",
 };
 
+const SORT_WORDS: Record<LeadSort, string> = {
+  priority: "most urgent first",
+  last_call: "latest call first",
+  entry_date: "newest formatted date first",
+  lead_id: "by lead ID",
+};
+
+/** The sort in words, as the page header says it ("most urgent first"). */
+export function sortWords(sort: LeadSort): string {
+  return SORT_WORDS[sort];
+}
+
 /** Drops the filters a role has no control for, so nothing invisible narrows the list. */
 export function filtersForRole(filters: LeadFilters, role: AppRole): LeadFilters {
   const out: LeadFilters = { ...filters };

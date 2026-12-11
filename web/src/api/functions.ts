@@ -13,11 +13,16 @@ import type {
   CallCard,
   DataFreshness,
   DecidePodResult,
+  ExportLeadsPage,
+  ExportLeadsStart,
+  ExportLeadStart,
   HomeBreakdown,
   HomeCounts,
   IsoDate,
   Json,
   LeadFilterOptions,
+  LeadFilters,
+  LeadSort,
   LeadershipEntry,
   ListLeadsArgs,
   ListLeadsResult,
@@ -71,6 +76,13 @@ export const api = {
     write<MarkPromiseResult>("mark_promise", a, o),
   personas: (o?: CallOptions) => call<PersonasResult>("personas", {}, o),
   persona_page: (a: { p_pid: string }, o?: CallOptions) => call<PersonaPage>("persona_page", a, o),
+
+  // ---- export to Excel (20261219002600); reads, so not refused while writes are paused ----
+  export_leads_start: (a: { p_filters?: LeadFilters; p_sort?: LeadSort }, o?: CallOptions) =>
+    call<ExportLeadsStart>("export_leads_start", a, o),
+  export_leads_page: (a: { p_export_id: string; p_after?: string | null }, o?: CallOptions) =>
+    call<ExportLeadsPage>("export_leads_page", a, o),
+  export_lead_start: (a: { p_lead_id: string }, o?: CallOptions) => call<ExportLeadStart>("export_lead_start", a, o),
 
   // ---- lead chat (20261213002000); the caller's own thread only ----
   chat_open: (a: { p_lead_id: string; p_before?: number | null }, o?: CallOptions) =>

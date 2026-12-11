@@ -1316,7 +1316,10 @@ def test_chat_erasure_cascades(as_user, world, su):
 def test_the_down_file_keeps_audit_rows_and_the_up_file_puts_everything_back(as_user, su):
     ask(as_user, "pa_a1")
     later = "20261214002100_chat_transcripts.sql"  # builds on this migration: down first, up last
+    # 20261219002600 adds a rate action the restored check would refuse: down first, up last too
+    exports = "20261219002600_exports.sql"
     with su.transaction(force_rollback=True):
+        su.execute((ROOT / "supabase" / "migrations_down" / exports).read_text(encoding="utf-8"))
         su.execute((ROOT / "supabase" / "migrations_down" / later).read_text(encoding="utf-8"))
         su.execute(DOWN.read_text(encoding="utf-8"))
         assert su.execute("select to_regclass('private.chat_request')").fetchone()[0] is None
@@ -1340,6 +1343,7 @@ def test_the_down_file_keeps_audit_rows_and_the_up_file_puts_everything_back(as_
         assert su.execute("select has_function_privilege('authenticated', %s, 'execute')", [oid]).fetchone()[0]
         assert not su.execute("select has_function_privilege('anon', %s, 'execute')", [oid]).fetchone()[0]
         su.execute((ROOT / "supabase" / "migrations" / later).read_text(encoding="utf-8"))
+        su.execute((ROOT / "supabase" / "migrations" / exports).read_text(encoding="utf-8"))
 
 
 # ---------------------------------------------------------------------------

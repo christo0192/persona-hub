@@ -23,6 +23,7 @@ import { ENTRY_HELP } from "../../lib/entryDate";
 import { TODO_STATE } from "../../lib/labels";
 import { WORKING_BUCKETS } from "../../lib/leadsLink";
 import { EntryDateCell, LastCallCell, LeadLink, PersonaCell, RoleCell, StageCell, StatusCell, leadHref } from "./cells";
+import { ExportLeadsButton } from "./ExportLeadsButton";
 import {
   SORT_DIR,
   bucketLeaves,
@@ -51,16 +52,7 @@ export function useFilterOptions(pod: string | undefined, enabled = true) {
   });
 }
 
-const SORT_WORDS: Record<LeadSort, string> = {
-  priority: "most urgent first",
-  last_call: "latest call first",
-  entry_date: "newest formatted date first",
-  lead_id: "by lead ID",
-};
-
-export function sortWords(sort: LeadSort): string {
-  return SORT_WORDS[sort];
-}
+export { sortWords } from "./leadsFilters";
 
 export function LeadsList({ me }: { me: Me }) {
   const location = useLocation();
@@ -119,6 +111,7 @@ export function LeadsList({ me }: { me: Me }) {
       flush
       className="leads"
       testId="leads-card"
+      actions={<ExportLeadsButton me={me} filters={filters} sort={sort} options={opts} disabledReason={noneChecked ? "Check a lead status first" : null} />}
     >
       <Toolbar
         me={me}

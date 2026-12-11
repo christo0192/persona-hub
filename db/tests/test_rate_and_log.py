@@ -3,6 +3,8 @@ where design 5.2 says (and only there)."""
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 from test_role_matrix import ALL_FUNCTIONS, args_for
 
@@ -28,11 +30,15 @@ ACTION = {
     **{fn: "admin" for fn in NEW_ADMIN},
     # 20261216002300_call_list
     "call_list": "list", "call_list_team": "list", "lead_brief": "open", "call_list_mark": "mark",
+    # 20261219002600_exports: starts of both kinds share export; a page counts as a list page
+    "export_leads_start": "export", "export_lead_start": "export", "export_leads_page": "list",
 }
 LIMITS = {"list": 600, "search": 300, "home": 600, "open": 300, "calls": 600, "mark": 300, "fresh": 600,
           "admin": 300, "me": 600, "options": 600, "persona": 600,
           # 20261213002000_lead_chat
-          "chat": 10, "chat_poll": 1200, "chat_read": 300}
+          "chat": 10, "chat_poll": 1200, "chat_read": 300,
+          # 20261219002600_exports
+          "export": 20}
 LOGGED = {
     "list_leads": "list", "search_leads": "search", "open_lead": "open_lead", "lead_activity": "lead_activity",
     "call_card": "call_card", "mark_promise": "mark_promise",
@@ -42,6 +48,8 @@ LOGGED = {
     **{fn: "admin" for fn in NEW_ADMIN},
     # 20261216002300_call_list: the brief is a lead read; the lists and the tick are list rows
     "call_list": "list", "call_list_team": "list", "lead_brief": "open_lead", "call_list_mark": "list",
+    # 20261219002600_exports: one export row per start, none per page
+    "export_leads_start": "export", "export_lead_start": "export",
 }
 
 
@@ -145,6 +153,10 @@ def test_access_log_written_where_the_design_says(su, as_user, world, fn):
     # commit the call (no rollback) so the log row, if any, persists; undo side effects after
     kwargs = args_for(world, fn, key)
     try:
+        if fn == "export_leads_page":
+            # a real run of the caller's: its start writes the export row, the page writes nothing
+            kwargs = {"p_export_id": uuid.UUID(api.call("export_leads_start")["export_id"])}
+            before = len(log_rows(su, user.user_id))
         api.call(fn, **kwargs)
     finally:
         su.execute("delete from private.promise_mark")
@@ -164,7 +176,7 @@ def test_access_log_written_where_the_design_says(su, as_user, world, fn):
         action, role, lead_id, filters, _rows_returned = rows[0]
         assert action == LOGGED[fn]
         assert role == user.role
-        if fn in ("open_lead", "lead_activity", "call_card", "mark_promise"):
+        if fn in ("open_lead", "lead_activity", "call_card", "mark_promise", "export_lead_start"):
             assert lead_id == kwargs.get("p_lead_id") or lead_id in world.calls
         if action == "admin":
             assert filters["fn"] == fn

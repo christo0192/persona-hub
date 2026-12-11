@@ -11,5 +11,5 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "vitest.config.ts", "playwright.config.ts", "playwright.csp.config.ts", "e2e", "scripts/*.d.mts", "src/auth/dev/exclusion.test.ts", "src/styles/uiScale.test.ts"]
+  "include": ["vite.config.ts", "vitest.config.ts", "playwright.config.ts", "playwright.csp.config.ts", "e2e", "scripts/*.d.mts", "src/auth/dev/exclusion.test.ts", "src/styles/uiScale.test.ts", "src/lib/xlsx/zip.test.ts"]
 }

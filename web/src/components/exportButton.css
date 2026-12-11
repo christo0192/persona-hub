@@ -1,0 +1,10 @@
+/* "Export to Excel": the button, or the status line, progress bar and Cancel while it runs. */
+.xp{position:relative;display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px 12px;min-width:0;max-width:100%}
+.xp-msg{font-size:13px;line-height:20px;color:var(--tx2);max-width:46ch;overflow-wrap:anywhere}
+/* empty, the live region stays in the page (so its first message is announced) but takes no room */
+.xp-msg:empty{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+/* unavailable (the reason is beside it): still focusable, so keyboard users reach the reason */
+.xp .btn[aria-disabled="true"]{opacity:.55;cursor:default;transform:none}
+.xp .btn[aria-disabled="true"]:hover{background:var(--s1)}
+.xp-bar{width:120px;height:8px;accent-color:var(--bp)}
+.card-a:has(.xp){flex:0 1 auto;min-width:0}

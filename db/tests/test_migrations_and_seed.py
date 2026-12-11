@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+import uuid
 
 import psycopg
 
@@ -222,6 +223,14 @@ def test_seed_fills_a_fresh_database(server):
             assert options["entry_months"][4]["leads"] == 3
             assert conn.execute("select count(*) from private.lead where entry_date < %s",
                                 [options["entry_months"][3]["to"]]).fetchone()[0] > 0
+
+            # 20261219002600: a leads export on the seed holds what the list holds; a lead export opens
+            m0 = options["entry_months"][0]["leads"]
+            run = Api(conn, leader).call("export_leads_start", p_filters={"entry_month": "m0"}, p_sort="last_call")
+            assert run["ok"] is True and run["total"] == m0
+            got = Api(conn, leader).call("export_leads_page", p_export_id=uuid.UUID(run["export_id"]))
+            assert len(got["rows"]) == got["sent"] == m0 and got["next_after"] is None
+            assert Api(conn, leader).call("export_lead_start", p_lead_id=got["rows"][0]["lead_id"])["export_id"]
     finally:
         pgtest.drop_database(server, name)
 
