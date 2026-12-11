@@ -82,7 +82,7 @@ from hub_worker.chat.store import DbChatStore
 from hub_worker.chat.transcripts import MASK_VERSION
 from hub_worker.chat.tx_fill import TxFiller
 from hub_worker.chat.tx_store import DbTxStore
-from hub_worker.config import Settings, _backoff, facts_times
+from hub_worker.config import ConfigError, Settings, _backoff, facts_times
 from hub_worker.db import bookkeeping, queue
 from hub_worker.db.connection import Timeouts, connect_from, is_transient, transaction
 from hub_worker.db.settings import DbSettings
@@ -120,6 +120,7 @@ from hub_worker.sources.transcripts import TranscriptSource
 from hub_worker.stats import write_approach_stats, write_persona_stats
 from hub_worker.status_map import StatusMap
 from hub_worker.sync import poller
+from hub_worker.sync.beat import STAGE_MAX_S
 from hub_worker.sync.calls_refresh import CallsRefresher, check_settings
 from hub_worker.sync.facts import run_facts_sync
 from hub_worker.sync.settings import load_calls_refresh_settings, load_facts_settings, load_poller_settings
@@ -259,9 +260,20 @@ class Service:
         # the calls refresh (sync.calls_refresh), off unless HUB_CALLS_REFRESH_MIN is set; one lock
         # keeps it and the fixed facts runs from overlapping
         self.refresh_settings = load_calls_refresh_settings(env)
-        check_settings(self.refresh_settings, self.facts_settings)
+        if self.refresh_settings.on and sources.bq_day is None:
+            raise ConfigError(
+                "HUB_CALLS_REFRESH_MIN is on, but there is no BigQuery day account to keep the fixed "
+                "facts runs' reserve"
+            )
+        check_settings(
+            self.refresh_settings,
+            self.facts_settings,
+            facts_times=facts_times(settings),
+            facts_allowance=None if sources.bq_day is None else sources.bq_day.limit("facts"),
+        )
         self._facts_lock = threading.Lock()
         self.facts_lock_beat_s = 20.0  # a facts run waiting for the lock beats this often
+        self.facts_lock_beat_max_s = STAGE_MAX_S  # and for at most this long
         self.calls_refresher: CallsRefresher | None = None
         if self.refresh_settings.on:
             self.calls_refresher = CallsRefresher(
@@ -502,10 +514,24 @@ class Service:
         finally:
             self._facts_lock.release()
 
-    def _take_facts_lock(self, ctx: LoopContext) -> None:
-        """Wait for the facts lock (a calls refresh may hold it for one read), beating meanwhile."""
+    def _take_facts_lock(self, ctx: LoopContext) -> bool:
+        """Wait for the facts lock (a calls refresh may hold it for one read). The wait beats the
+        loop's heartbeat for at most `facts_lock_beat_max_s` (the longest stage), then stops beating
+        so a refresh that hangs shows as a stale heartbeat; False when the worker stops first."""
+        started = time.monotonic()
+        quiet = False
         while not self._facts_lock.acquire(timeout=self.facts_lock_beat_s):
-            ctx.beat()
+            if ctx.stopping():
+                return False
+            if time.monotonic() - started <= self.facts_lock_beat_max_s:
+                ctx.beat()
+            elif not quiet:
+                quiet = True
+                log.warning(
+                    "facts sync: waited %.0f s for a calls refresh to finish; no longer beating",
+                    self.facts_lock_beat_max_s,
+                )
+        return True
 
     def run_jobs(self, ctx: LoopContext) -> None:
         self.runner.tick(ctx.stopping, ctx.beat)
@@ -544,7 +570,9 @@ class Service:
             try:
                 # each attempt holds the facts lock (a calls refresh never runs beside it); it is
                 # released before a backoff sleep
-                self._take_facts_lock(ctx)
+                if not self._take_facts_lock(ctx):
+                    log.info("facts sync: stopping while waiting for a calls refresh; not run")
+                    return
                 try:
                     with self.connect() as conn:
                         # the run and the re-check beat the loop's heartbeat between

@@ -113,8 +113,9 @@ class InMemoryFactsSource:
     dials_enabled: bool | None = None
     fail_on: str | None = None  # name of a method that raises, to test a failing source
     calls_since: list[datetime | None] = field(default_factory=list)
-    # every calls_between read: (since, until, name, keep)
+    # every calls_between read: (since, until, name, keep), and the ids it was restricted to
     calls_between_log: list[tuple[datetime, datetime | None, str, int]] = field(default_factory=list)
+    calls_between_india: list[frozenset[str] | None] = field(default_factory=list)
     activity_since: list[datetime | None] = field(default_factory=list)
     lookups: list[tuple[str, ...]] = field(default_factory=list)
     dial_loads: list[tuple[tuple[str, ...], datetime]] = field(default_factory=list)
@@ -124,6 +125,9 @@ class InMemoryFactsSource:
     pod_reads: int = 0
     pod_managers_pod: str | None = None
     pod_no_leader_pods: tuple[str, ...] = ()
+    # the India ids `calls_between` is restricted to, as on BigQuery: set by a leads read or by
+    # `prime_india` (None: not known yet, nothing is filtered)
+    _known_india: frozenset[str] | None = field(default=None, repr=False)
 
     def _check(self, name: str) -> None:
         if self.fail_on == name:
@@ -135,7 +139,20 @@ class InMemoryFactsSource:
 
     def leads(self) -> list[LeadRow]:
         self._check("leads")
+        self._known_india = frozenset(
+            self.india_ids if self.india_ids is not None else {r.lead_id for r in self.lead_rows}
+        )
         return list(self.lead_rows)
+
+    def known_india(self) -> frozenset[str] | None:
+        return self._known_india
+
+    def prime_india(self, ids: Iterable[str]) -> bool:
+        """As on BigQuery: restrict `calls_between` to `ids` unless a leads read already did."""
+        if self._known_india is not None:
+            return False
+        self._known_india = frozenset(i for i in ids if i)
+        return True
 
     def india_lead_ids(self) -> set[str]:
         self._check("india_lead_ids")
@@ -158,14 +175,28 @@ class InMemoryFactsSource:
         return self._handed_over(rows)
 
     def calls_between(
-        self, since: datetime, until: datetime | None, *, name: str = "calls", keep: int = 0
+        self,
+        since: datetime,
+        until: datetime | None,
+        *,
+        name: str = "calls",
+        keep: int = 0,
+        timeout_s: float | None = None,
     ) -> list[CallRow]:
-        """The rows `calls(since)` hands over, started before `until` when it is set; each read is
-        logged in `calls_between_log` as (since, until, name, keep)."""
+        """The rows `calls(since)` hands over, started before `until` when it is set, of the known
+        India ids only once they are known (as on BigQuery); each read is logged in
+        `calls_between_log` as (since, until, name, keep) and its restriction in
+        `calls_between_india`."""
         self._check("calls")
         self.calls_between_log.append((since, until, name, keep))
+        india = self._known_india
+        self.calls_between_india.append(india)
         rows = [
-            c for c in self.call_rows if c.started_at >= since and (until is None or c.started_at < until)
+            c
+            for c in self.call_rows
+            if c.started_at >= since
+            and (until is None or c.started_at < until)
+            and (india is None or c.lead_id in india)
         ]
         return self._handed_over(rows)
 

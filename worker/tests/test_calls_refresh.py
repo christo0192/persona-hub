@@ -72,12 +72,12 @@ def test_throttle_counts_refreshes_and_fixed_runs() -> None:
     assert decide(now=now, last_fixed_attempt=now - timedelta(minutes=30)).outcome == cr.READ
     # the last refresh attempt counts like a fixed run's start
     recent = stored(now, last_attempt_at=now - timedelta(minutes=14))
-    assert decide(ON, now=now, stored=recent, last_fixed_attempt=None).outcome == "gap"
+    assert decide(ON, now=now, stored=recent, last_fixed_attempt=ist(8)).outcome == "gap"
     gap15 = CallsRefreshSettings(gap_min=15)
     recent = stored(now, gap15, last_attempt_at=now - timedelta(minutes=14))
-    assert decide(gap15, now=now, stored=recent, last_fixed_attempt=None).outcome == "gap"
+    assert decide(gap15, now=now, stored=recent, last_fixed_attempt=ist(8)).outcome == "gap"
     at15 = stored(now, gap15, last_attempt_at=now - timedelta(minutes=15))
-    assert decide(gap15, now=now, stored=at15, last_fixed_attempt=None).outcome == cr.READ
+    assert decide(gap15, now=now, stored=at15, last_fixed_attempt=ist(8)).outcome == cr.READ
     # a fixed run that started 5 minutes ago is the last attempt
     assert decide(gap15, now=now, stored=at15, last_fixed_attempt=now - timedelta(minutes=5)).outcome == "gap"
 
@@ -90,8 +90,28 @@ def test_no_read_just_before_a_fixed_run() -> None:
     assert decide(gap15, now=ist(10, 44), last_fixed_attempt=early).outcome == cr.READ
     # after the last fixed time the next one is tomorrow
     assert decide(gap15, now=ist(20, 30), last_fixed_attempt=ist(20)).outcome == cr.READ
-    assert cr.next_fixed_in(ist(20, 30), FIXED, STOP) is None
-    assert cr.next_fixed_in(ist(10, 50), FIXED, STOP) == timedelta(minutes=10)
+    assert cr.next_fixed_in(ist(20, 30), FIXED, STOP, ist(20)) is None
+    assert cr.next_fixed_in(ist(10, 50), FIXED, STOP, ist(8)) == timedelta(minutes=10)
+
+
+def test_a_passed_time_counts_until_its_run_has_started() -> None:
+    """The 11:00 run, its start-up catch-up or its retry is still to come while no facts run
+    started at or after 11:00: no read, and its reserve is still kept."""
+    now = ist(11) + timedelta(seconds=30)
+    for before_slot in (ist(8), ist(11) - timedelta(seconds=1), None):
+        assert cr.next_fixed_in(now, FIXED, STOP, before_slot) == timedelta(0)
+        assert cr.due_runs(now, FIXED, STOP, before_slot) == 4  # 11 (pending), 14, 17, 20
+    assert decide(now=ist(11, 40), last_fixed_attempt=ist(8)).outcome == "fixed_run_soon"
+    # once a run started at or after the time, only the times ahead count
+    assert cr.due_runs(now, FIXED, STOP, ist(11)) == 3
+    assert cr.next_fixed_in(ist(11, 40), FIXED, STOP, ist(11) + timedelta(seconds=2)) == timedelta(
+        hours=2, minutes=20
+    )
+    assert decide(now=ist(11, 40), last_fixed_attempt=ist(11) + timedelta(seconds=2)).outcome == cr.READ
+    # a fixed run retried after its first attempt: the slot is started, the gap still counts
+    assert decide(now=ist(11, 20), last_fixed_attempt=ist(11, 5)).outcome == "gap"
+    # before the first time of the day nothing has passed
+    assert cr.due_runs(ist(7, 30), FIXED, STOP, None) == 5
 
 
 def test_nothing_resolvable_and_no_watermark() -> None:
@@ -116,11 +136,11 @@ def test_each_waiting_transcript_counts_for_two_reads_at_most() -> None:
     assert cr.is_resolvable(ist(10, 40), now - timedelta(hours=23), second, now)
 
 
-@pytest.mark.parametrize(("now", "due"), [(ist(8, 30), 4), (ist(14, 30), 2), (ist(20, 30), 0)])
+@pytest.mark.parametrize(("now", "due"), [(ist(8, 45), 4), (ist(14, 45), 2), (ist(20, 45), 0)])
 def test_the_reserve_follows_the_fixed_runs_still_due(now: datetime, due: int) -> None:
     reserve = (due + 1) * 4_500_000_000
-    assert cr.reserve_bytes(ON, now, FIXED, STOP) == reserve
-    fixed = now - timedelta(minutes=31)
+    fixed = now - timedelta(minutes=40)  # the run of the time that passed has started
+    assert cr.reserve_bytes(ON.run_reserve_bytes, now, FIXED, STOP, fixed) == reserve
     expected = cr.EXPECTED_BYTES_FIRST
 
     def room(left: int):
@@ -150,9 +170,9 @@ def test_failure_backoff() -> None:
     assert [cr.backoff_after(n) for n in (1, 2, 3, 4)] == [timedelta(minutes=m) for m in (15, 30, 60, 60)]
     now = ist(12)
     waiting = stored(now, next_allowed_at=now + timedelta(minutes=1), failures_in_row=2)
-    assert decide(now=now, stored=waiting, last_fixed_attempt=ist(8)).outcome == "backoff"
+    assert decide(now=now, stored=waiting, last_fixed_attempt=ist(11)).outcome == "backoff"
     passed = stored(now, next_allowed_at=now - timedelta(minutes=1), failures_in_row=2)
-    assert decide(now=now, stored=passed, last_fixed_attempt=ist(8)).outcome == cr.READ
+    assert decide(now=now, stored=passed, last_fixed_attempt=ist(11)).outcome == cr.READ
 
 
 def test_the_adaptive_gap() -> None:
@@ -162,9 +182,9 @@ def test_the_adaptive_gap() -> None:
     assert cr.next_gap(CallsRefreshSettings(gap_min=90), 0) == 90  # never below the setting
     now = ist(12)
     doubled = stored(now, gap_now_min=60, last_attempt_at=now - timedelta(minutes=45))
-    assert decide(now=now, stored=doubled, last_fixed_attempt=ist(8)).outcome == "gap"
+    assert decide(now=now, stored=doubled, last_fixed_attempt=ist(11)).outcome == "gap"
     reset = stored(now, gap_now_min=30, last_attempt_at=now - timedelta(minutes=45))
-    assert decide(now=now, stored=reset, last_fixed_attempt=ist(8)).outcome == cr.READ
+    assert decide(now=now, stored=reset, last_fixed_attempt=ist(11)).outcome == cr.READ
     # a stored doubled gap follows a changed setting
     changed = cr.normalise({"gap_now_min": 60}, CallsRefreshSettings(gap_min=15), now.date())
     assert changed["gap_now_min"] == 30
@@ -189,6 +209,54 @@ def test_normalise_makes_an_odd_row_safe() -> None:
     d = cr.normalise(odd, ON, ist(9).date())
     assert d["ok_reads"] == [] and d["today"]["reads"] == 0 and d["last"]["bytes"] == 0
     assert set(d["today"]["skips"]) == set(cr.SKIP_REASONS)
+    today = ist(9).date()
+    empty = cr.normalise({}, ON, today)
+    for bad in ([1, 2], "text", 5, None, {"ok_reads": {"a": 1}}, {"ok_reads": 5}, {"ok_reads": "2026"},
+                {"status": ["ok"], "skip_reason": {"gap": 1}, "error": 3, "today": [], "waiting": 7,
+                 "last_attempt_at": 12, "next_allowed_at": ["x"], "gap_now_min": "60"}):  # fmt: skip
+        assert cr.normalise(bad, ON, today) == empty, bad
+        assert decide(stored=bad).outcome == cr.READ
+    # every parseable start counts, the newest two kept, whatever their order
+    mixed = cr.normalise({"ok_reads": ["x", ist(8).isoformat(), ist(9).isoformat()]}, ON, today)
+    assert mixed["ok_reads"] == [ist(9).isoformat(), ist(8).isoformat()]
+
+
+def test_the_remembered_detail_never_lets_the_throttle_move_back() -> None:
+    now = ist(12)
+    on_record = stored(now, last_attempt_at=ist(10), next_allowed_at=None, failures_in_row=0)
+    on_record["today"]["reads"] = 3
+    on_record["ok_reads"] = [ist(10).isoformat()]
+    memory = stored(now, last_attempt_at=ist(11, 30), next_allowed_at=ist(11, 45), failures_in_row=1,
+                    stopped_until=ist(23), gap_now_min=60)  # fmt: skip
+    memory["today"]["reads"] = 4
+    memory["ok_reads"] = [ist(11).isoformat()]
+    for merged in (cr.merge_details(on_record, memory), cr.merge_details(memory, on_record)):
+        assert merged["last_attempt_at"] == ist(11, 30).isoformat()
+        assert merged["next_allowed_at"] == ist(11, 45).isoformat() and merged["failures_in_row"] == 1
+        assert merged["stopped_until"] == ist(23).isoformat() and merged["gap_now_min"] == 60
+        assert merged["today"]["reads"] == 4
+        assert merged["ok_reads"] == [ist(11).isoformat(), ist(10).isoformat()]
+
+
+def test_the_reserve_per_run_follows_what_the_fixed_runs_bill() -> None:
+    assert cr.run_reserve(ON) == ON.run_reserve_bytes
+    assert cr.run_reserve(ON, 2 * GB) == ON.run_reserve_bytes  # the setting is the floor
+    assert cr.run_reserve(ON, 6 * GB) == 6 * GB
+    now = ist(14, 45)
+    plan = decide(now=now, last_fixed_attempt=ist(14, 5), fixed_run_bytes=6 * GB)
+    assert plan.reserve == 3 * 6 * GB  # 17:00, 20:00 and one more
+    low = decide(now=now, last_fixed_attempt=ist(14, 5), fixed_run_bytes=6 * GB,
+                 room=lambda keep: 3 * 6 * GB + cr.EXPECTED_BYTES_FIRST - keep - 1)  # fmt: skip
+    assert low.outcome == "allowance_low"
+
+
+def test_the_start_check_of_the_reserve_against_the_allowance() -> None:
+    facts = FactsSettings()
+    cr.check_settings(ON, facts, facts_times=FIXED, facts_allowance=27 * GB + 1)  # 6 x 4.5 < cap
+    for cap in (27 * GB, 25 * GB):
+        with pytest.raises(ConfigError, match="HUB_BQ_DAY_MAX_BYTES"):
+            cr.check_settings(ON, facts, facts_times=FIXED, facts_allowance=cap)
+    cr.check_settings(CallsRefreshSettings(), facts, facts_times=FIXED, facts_allowance=GB)  # off
 
 
 def test_steady_state_of_reads_that_never_resolve() -> None:

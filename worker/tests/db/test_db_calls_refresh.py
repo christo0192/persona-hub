@@ -1,20 +1,25 @@
 """The calls refresh (sync.calls_refresh) against a real Postgres as role hub_worker, with the
 in-memory sources: a fresh transcript waiting for its call row gets it from a calls-only read and
 becomes a job in the same tick; what makes it skip (nothing to help, the gap, the allowance), how
-failures back off and roll back, how it shares the facts lock with the fixed runs, and that it
-writes exactly what a fixed run would. Every id and name is invented."""
+failures back off and roll back, how the throttle survives a lost state write, how it shares the
+facts lock with the fixed runs, and that it writes what a fixed run would, never more. Every id
+and name is invented."""
 
 from __future__ import annotations
 
+import logging
 import threading
 import time as clock
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from datetime import time as dtime
 from typing import Any
 
+import psycopg
 import pytest
+from psycopg.types.json import Jsonb
 
-from hub_worker.config import load_settings
+from hub_worker.config import ConfigError, load_settings
 from hub_worker.db import load_db_settings
 from hub_worker.service import Service, Sources
 from hub_worker.sources import (
@@ -25,6 +30,7 @@ from hub_worker.sources import (
     PersonRow,
     TranscriptRow,
 )
+from hub_worker.sources.bq_day import DayAccount
 from hub_worker.sources.bq_runner import PollReserveRefusal
 from hub_worker.status_map import StatusMap
 from hub_worker.sync import calls_refresh as cr
@@ -32,11 +38,13 @@ from hub_worker.sync import facts as facts_sync
 from hub_worker.sync import poller
 from hub_worker.sync.facts import run_facts_sync
 from hub_worker.sync.settings import CallsRefreshSettings, FactsSettings, PollerSettings
+from hub_worker.workdays import IST
 
 LEAD, OTHER, NEWCOMER = "700001", "700002", "700009"
 ADV = "advisor.one@example.test"
 ON = CallsRefreshSettings(gap_min=30)
 MIN = timedelta(minutes=1)
+GB = 1_000_000_000
 
 
 class Ctx:
@@ -58,11 +66,13 @@ def status_map(example_dir) -> StatusMap:
 class World:
     """Two loaded leads, each qualified by an old long call; one fixed facts run two hours ago."""
 
-    def __init__(self, su, wconn, new_wconn, status_map, *, settings=ON, dials=None, run=True) -> None:
+    def __init__(self, su, wconn, new_wconn, status_map, *, settings=ON, dials=None, run=True,
+                 source_cls: type[InMemoryFactsSource] = InMemoryFactsSource) -> None:  # fmt: skip
         self.su, self.wconn, self.status_map = su, wconn, status_map
+        self.new_wconn, self.settings = new_wconn, settings
         self.now: datetime = su.execute("select now()").fetchone()[0]
         old = self.now - timedelta(days=3)
-        self.facts = InMemoryFactsSource(
+        self.facts = source_cls(
             people_rows=[PersonRow(ADV, "Advisor One")],
             lead_rows=[
                 LeadRow(lead, owner_name="Advisor One", lead_status="chasing") for lead in (LEAD, OTHER)
@@ -74,12 +84,17 @@ class World:
             dials_enabled=dials,
         )
         self.transcripts = InMemoryTranscriptSource()
-        self.refresher = cr.CallsRefresher(
-            new_wconn, settings, FactsSettings(), PollerSettings(), facts_times=(), work_stop=dtime(23, 59)
-        )
+        self.refresher = self.new_refresher()
         if run:
             self.fixed_run()
             self.age_fixed_runs(timedelta(hours=2))
+
+    def new_refresher(self) -> cr.CallsRefresher:
+        """A refresher with nothing in memory, as after a restart."""
+        return cr.CallsRefresher(
+            self.new_wconn, self.settings, FactsSettings(), PollerSettings(), facts_times=(),
+            work_stop=dtime(23, 59),
+        )  # fmt: skip
 
     def fixed_run(self) -> None:
         run_facts_sync(self.wconn, self.facts, self.status_map, FactsSettings())
@@ -233,7 +248,7 @@ def test_too_little_allowance_left_skips_without_a_query(world: World) -> None:
         return cr.EXPECTED_BYTES_FIRST - 1
 
     assert world.tick(room=room).outcome == "allowance_low"
-    assert asked == [cr.reserve_bytes(ON, world.now, (), dtime(23, 59))]
+    assert asked == [cr.reserve_bytes(ON.run_reserve_bytes, world.now, (), dtime(23, 59))]
     assert world.facts.calls_between_log == [] and world.seen("C-NEW")[1] == "call_not_loaded"
 
 
@@ -392,7 +407,9 @@ def test_dials_written_as_a_fixed_run_would(su, wconn, new_wconn, status_map, re
 # ---------------------------------------------------------------------------
 
 
-def make_service(worker_url, example_dir, transcripts, facts, **env_extra: str) -> Service:
+def make_service(worker_url, example_dir, transcripts, facts, *, facts_allowance: int | None = 100 * GB,
+                 **env_extra: str) -> Service:  # fmt: skip
+    """The service on the in-memory sources, with a day account of `facts_allowance` (None: none)."""
     env = {
         "HUB_PRIVATE_DIR": str(example_dir),
         "HUB_MASK_REQUIRE_NER": "false",
@@ -402,7 +419,7 @@ def make_service(worker_url, example_dir, transcripts, facts, **env_extra: str) 
     svc = Service(
         load_settings(env),
         load_db_settings(env),
-        Sources(transcripts, facts),
+        Sources(transcripts, facts, bq_day=account(facts_allowance)),
         env=env,
         facts_backoff_s=(0.0, 0.0, 0.0),
         wait=lambda s: None,
@@ -465,11 +482,296 @@ def test_a_fixed_run_waits_for_a_refresh_and_beats_meanwhile(world: World, worke
     svc._facts_lock.release()
 
 
+def account(facts_allowance: int | None) -> DayAccount | None:
+    if facts_allowance is None:
+        return None
+    return DayAccount({"facts": facts_allowance, "transcripts": 100 * GB}, None, zone=IST)
+
+
 def test_a_bad_setting_stops_the_start(worker_url, example_dir) -> None:
-    from hub_worker.config import ConfigError
+    def start(**kw: Any) -> Service:
+        return make_service(worker_url, example_dir, InMemoryTranscriptSource(), None, **kw)
 
     with pytest.raises(ConfigError):
-        make_service(worker_url, example_dir, InMemoryTranscriptSource(), None, HUB_CALLS_REFRESH_MIN="5")
+        start(HUB_CALLS_REFRESH_MIN="5")
     with pytest.raises(ConfigError):
-        make_service(worker_url, example_dir, InMemoryTranscriptSource(), None,
-                     HUB_CALLS_REFRESH_MIN="30", HUB_FACTS_OVERLAP_D="1")  # fmt: skip
+        start(HUB_CALLS_REFRESH_MIN="30", HUB_FACTS_OVERLAP_D="1")
+    # no day account: nothing would keep the fixed runs' reserve
+    with pytest.raises(ConfigError, match="day account"):
+        start(facts_allowance=None, HUB_CALLS_REFRESH_MIN="30")
+    assert start(facts_allowance=None).calls_refresher is None  # off: as before
+    # five fixed times and one more need 6 x 4.5 GB of the facts allowance, and some room above
+    five = {"HUB_FACTS_AT": "08:00,11:00,14:00,17:00,20:00"}
+    with pytest.raises(ConfigError, match="HUB_BQ_DAY_MAX_BYTES"):
+        start(facts_allowance=27 * GB, HUB_CALLS_REFRESH_MIN="30", **five)
+    assert start(facts_allowance=50 * GB, HUB_CALLS_REFRESH_MIN="30", **five).calls_refresher is not None
+    assert start(facts_allowance=GB, **five).calls_refresher is None  # off: not checked
+
+
+# ---------------------------------------------------------------------------
+# A lost state write, a malformed state row
+# ---------------------------------------------------------------------------
+
+
+def early_in_the_day(w: World) -> datetime:
+    """01:00 IST of the database's day, for tests that count reads over hours of one IST day; the
+    fixed runs are moved to more than two hours before it."""
+    base = datetime.combine(w.now.astimezone(IST).date(), dtime(1), IST)
+    w.age_fixed_runs(max(timedelta(0), w.now - base) + MIN)
+    return base
+
+
+def seen_at(w: World, call_id: str, at: datetime) -> None:
+    w.su.execute("update private.transcript_seen set first_seen_at = %s where call_id = %s", [at, call_id])
+
+
+def lose_state_writes(monkeypatch, lost) -> None:
+    """State row writes of the refresh for which `lost(detail)` is true fail like a dropped
+    connection; every other write goes through."""
+    real = cr.bookkeeping.put_state
+
+    def put(conn, lane, source, *, watermark, detail):
+        if source == cr.SOURCE and lost(detail):
+            raise psycopg.OperationalError("connection to the database lost")
+        return real(conn, lane, source, watermark=watermark, detail=detail)
+
+    monkeypatch.setattr(cr.bookkeeping, "put_state", put)
+
+
+def after_read(detail: dict[str, Any]) -> bool:
+    return detail.get("status") != "reading"
+
+
+def test_without_the_attempt_on_record_there_is_no_read(world: World, monkeypatch) -> None:
+    world.transcript("C-NEW", "T-1")
+    world.call("C-NEW")
+    lose_state_writes(monkeypatch, lambda d: d.get("status") == "reading")
+    assert world.tick().outcome == "state_unavailable"
+    assert world.facts.calls_between_log == [] and "C-NEW" not in world.calls()
+    monkeypatch.undo()
+    assert world.tick().outcome == "ok"  # the write works again: the read goes ahead
+
+
+def test_a_lost_write_after_a_read_keeps_the_gap_and_the_cap(su, wconn, new_wconn, status_map,
+                                                             monkeypatch) -> None:  # fmt: skip
+    w = World(su, wconn, new_wconn, status_map, settings=CallsRefreshSettings(gap_min=30, day_max_reads=2))
+    base = early_in_the_day(w)
+    w.transcript("C-DIAL", "T-1")  # an unanswered dial: no read resolves it, the gap doubles
+    seen_at(w, "C-DIAL", base)
+    lose_state_writes(monkeypatch, after_read)
+    assert w.tick(now=base).outcome == "ok"
+    assert w.state()[1]["status"] == "reading"  # type: ignore[index]
+    # the stored row still has the old gap of 30; the remembered one says 60
+    assert w.tick(now=base + 31 * MIN).outcome == "gap"
+    # after a restart only the row is left: its attempt keeps the gap
+    w.refresher = w.new_refresher()
+    assert w.tick(now=base + 29 * MIN).outcome == "gap"
+    assert w.tick(now=base + 61 * MIN).outcome == "ok"
+    w.transcript("C-DIAL-2", "T-2")
+    seen_at(w, "C-DIAL-2", base + 100 * MIN)
+    w.refresher = w.new_refresher()
+    assert w.tick(now=base + 125 * MIN).outcome == "day_reads_cap"  # 2 reads on record
+    assert len(w.facts.calls_between_log) == 2
+
+
+def test_a_lost_write_after_a_failed_read_keeps_the_backoff(world: World, monkeypatch) -> None:
+    world.transcript("C-NEW", "T-1")
+    world.call("C-NEW")
+    world.facts.fail_on = "calls"
+    lose_state_writes(monkeypatch, after_read)
+    assert world.tick(now=world.now).outcome == "failed"
+    assert world.tick(now=world.now + 30 * MIN).outcome == "failed"  # second in a row: 30 min
+    monkeypatch.undo()
+    world.facts.fail_on = None
+    # the row shows no failure (both writes lost); the remembered backoff runs to +60
+    assert world.tick(now=world.now + 45 * MIN).outcome == "backoff"
+    assert world.tick(now=world.now + 61 * MIN).outcome == "ok"
+    assert len(world.facts.calls_between_log) == 1  # the failed reads never reached the source
+
+
+def test_steady_state_through_real_ticks(world: World) -> None:
+    """A new unanswered dial waits on every poll for three hours: the reads come once per gap,
+    and a read that resolves nothing doubles it to 60 minutes."""
+    base = early_in_the_day(world)
+    reads: list[datetime] = []
+    for step in range(19):
+        at = base + step * 10 * MIN
+        world.transcript(f"C-DIAL-{step}", f"T-{step}")
+        seen_at(world, f"C-DIAL-{step}", at)
+        if world.tick(now=at).outcome == "ok":
+            reads.append(at)
+    assert [r - base for r in reads] == [timedelta(hours=h) for h in (0, 1, 2, 3)]
+    _, detail = world.state()  # type: ignore[misc]
+    assert detail["today"]["reads"] == 4 and detail["gap_now_min"] == 60
+
+
+@pytest.mark.parametrize("odd", [[1, 2], {"ok_reads": {"a": 1}}, {"ok_reads": 5, "today": "x"}])
+def test_a_malformed_state_row_is_read_as_empty_and_rewritten(world: World, odd) -> None:
+    world.su.execute(
+        "insert into private.sync_state (lane, source, detail) values ('analysis', 'calls_refresh', %s)",
+        [Jsonb(odd)],
+    )
+    world.transcript("C-NEW", "T-1")
+    world.call("C-NEW")
+    assert world.tick().outcome == "ok"
+    _, detail = world.state()  # type: ignore[misc]
+    assert detail["status"] == "ok" and len(detail["ok_reads"]) == 1 and detail["today"]["reads"] == 1
+
+
+# ---------------------------------------------------------------------------
+# What the read is restricted to, and what it may write
+# ---------------------------------------------------------------------------
+
+
+def test_after_a_restart_the_read_is_primed_with_stored_leads_not_removed(world: World) -> None:
+    world.su.execute("update private.lead set removed_at = now() where lead_id = %s", [OTHER])
+    restarted = InMemoryFactsSource(
+        people_rows=world.facts.people_rows, lead_rows=world.facts.lead_rows, call_rows=world.facts.call_rows
+    )
+    world.facts = restarted  # no leads read in this process yet
+    world.refresher = world.new_refresher()
+    world.transcript("C-NEW", "T-1")
+    world.call("C-NEW")
+    world.call("C-REM", lead=OTHER)
+    assert world.tick().outcome == "ok"
+    assert restarted.calls_between_india == [frozenset({LEAD})]
+    assert "C-NEW" in world.calls() and "C-REM" not in world.calls()
+
+
+def test_calls_of_a_removed_lead_are_left_to_the_fixed_runs(world: World) -> None:
+    world.su.execute("update private.lead set removed_at = now() where lead_id = %s", [OTHER])
+    world.transcript("C-NEW", "T-1")
+    world.call("C-NEW")
+    world.call("C-REM", lead=OTHER)  # the read still returns it (the lead is in the read set)
+    report = world.tick()
+    # its new call and its old one, both in the read window, are left alone
+    assert report.outcome == "ok" and report.calls_unknown_lead == 2
+    assert "C-REM" not in world.calls()
+    assert world.state()[1]["last"]["calls_unknown_lead"] == 2  # type: ignore[index]
+
+
+def test_a_stored_lead_outside_the_read_set_keeps_its_dials(su, wconn, new_wconn, status_map) -> None:
+    w = World(su, wconn, new_wconn, status_map, dials=True, run=False)
+    w.call("D-OTHER", lead=OTHER, ago=50 * MIN, ms=15_000, connected=False)
+    w.fixed_run()
+    w.age_fixed_runs(timedelta(hours=2))
+    dials = "select dialled_at from private.lead_dial where lead_id = %s"
+    before = su.execute(dials, [OTHER]).fetchall()
+    assert before  # the fixed run stored the dial, inside the next read's window
+    w.facts.india_ids = {LEAD}  # the lead left the view: a later leads read no longer lists it
+    w.facts.leads()
+    w.transcript("C-NEW", "T-1")
+    w.call("C-NEW")
+    assert w.tick().outcome == "ok"
+    assert w.facts.calls_between_india[-1] == frozenset({LEAD})
+    assert su.execute(dials, [OTHER]).fetchall() == before
+
+
+@dataclass
+class CountingSource(InMemoryFactsSource):
+    """Reports its queries as the BigQuery source does: each name once, until taken."""
+
+    names: list[str] = field(default_factory=list)
+
+    def people(self):
+        self.names.append("people")
+        return super().people()
+
+    def calls(self, since):
+        self.names.append("calls")
+        return super().calls(since)
+
+    def calls_between(self, since, until, **kw):
+        self.names.append(kw.get("name", "calls"))
+        return super().calls_between(since, until, **kw)
+
+    def query_stats(self) -> dict[str, Any]:
+        names, self.names = self.names, []
+        per_query = {n: {"queries": names.count(n), "dry_run_bytes": 0, "bytes_billed": 1_000} for n in names}
+        return {"queries": len(names), "bytes_billed": 1_000 * len(names), "per_query": per_query}
+
+
+def test_a_fixed_run_records_only_its_own_queries(su, wconn, new_wconn, status_map) -> None:
+    w = World(su, wconn, new_wconn, status_map, source_cls=CountingSource)
+    w.transcript("C-NEW", "T-1")
+    w.call("C-NEW")
+    report = w.tick()
+    assert report.outcome == "ok" and report.bytes == 1_000
+    w.fixed_run()
+    bq = su.execute("select rows -> 'bq' from private.sync_run order by run_id desc limit 1").fetchone()[0]
+    assert bq["per_query"] and "calls_refresh" not in bq["per_query"]
+
+
+def test_the_reserve_per_run_follows_the_bytes_the_fixed_runs_billed(world: World) -> None:
+    world.su.execute("""update private.sync_run set rows = rows || '{"bq": {"bytes_billed": 6000000000}}'""")
+    world.transcript("C-NEW", "T-1")
+    world.call("C-NEW")
+    assert world.tick().outcome == "ok"
+    ((_, _, _, keep),) = world.facts.calls_between_log
+    assert keep == 6 * GB  # no fixed time left in this test's day: one run's reserve
+
+
+# ---------------------------------------------------------------------------
+# The facts lock: a fixed run that waits
+# ---------------------------------------------------------------------------
+
+
+class TimedCtx(Ctx):
+    def __init__(self) -> None:
+        super().__init__()
+        self.times: list[float] = []
+
+    def beat(self) -> None:
+        super().beat()
+        self.times.append(clock.monotonic())
+
+
+class StopAfter(Ctx):
+    def __init__(self, beats: int) -> None:
+        super().__init__()
+        self.limit = beats
+
+    def stopping(self) -> bool:
+        return self.beats >= self.limit
+
+
+def test_a_waiting_fixed_run_gives_up_when_the_worker_stops(world: World, worker_url, example_dir) -> None:
+    svc = make_service(worker_url, example_dir, world.transcripts, world.facts, HUB_CALLS_REFRESH_MIN="30")
+    svc.facts_lock_beat_s = 0.01
+    runs = world.runs()
+    assert svc._facts_lock.acquire(blocking=False)  # a refresh holds it
+    try:
+        ctx = StopAfter(3)
+        svc.sync_facts(ctx)
+    finally:
+        svc._facts_lock.release()
+    assert ctx.beats == 3 and world.runs() == runs
+
+
+def test_a_waiting_fixed_run_beats_for_a_bounded_time(world: World, worker_url, example_dir, caplog) -> None:
+    svc = make_service(worker_url, example_dir, world.transcripts, world.facts, HUB_CALLS_REFRESH_MIN="30")
+    svc.facts_lock_beat_s = 0.01
+    svc.facts_lock_beat_max_s = 0.05
+    runs = world.runs()
+    held = threading.Event()
+    released: list[float] = []
+
+    def hung_refresh() -> None:
+        with svc._facts_lock:
+            held.set()
+            clock.sleep(0.8)
+            released.append(clock.monotonic())
+
+    holder = threading.Thread(target=hung_refresh)
+    holder.start()
+    held.wait(5)
+    ctx = TimedCtx()
+    started = clock.monotonic()
+    with caplog.at_level(logging.WARNING):
+        svc.sync_facts(ctx)
+    holder.join()
+    # it beats at first, then not at all for the rest of the wait (the run itself beats again)
+    assert any(t < started + 0.1 for t in ctx.times)
+    assert not [t for t in ctx.times if started + 0.2 < t < released[0] - 0.05]
+    assert "no longer beating" in caplog.text
+    assert world.runs() == runs + 1  # the run went ahead once the lock was free

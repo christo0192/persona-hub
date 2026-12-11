@@ -256,10 +256,20 @@ def test_a_calls_refresh_read_names_itself_and_carries_its_reserve() -> None:
     assert set(source.query_stats()["per_query"]) == {"calls_refresh", "calls"}
 
 
+def test_a_calls_read_with_a_timeout_gives_it_to_the_dry_run_and_the_query() -> None:
+    source, fake, _ = make()
+    source.calls_between(NOW - timedelta(days=5), None, name="calls_refresh", keep=GB, timeout_s=600.0)
+    assert [(c.kind, c.timeout_s) for c in fake.calls] == [("dry", 600.0), ("run", 600.0)]
+    source.calls(NOW - timedelta(days=5))  # a fixed run's read keeps the client's own limit
+    assert [c.timeout_s for c in fake.calls[2:]] == [None, None]
+
+
 def test_primed_india_ids_spare_the_leads_view_scan() -> None:
     source, fake, _ = make()
     cfg = config()
+    assert source.known_india() is None
     assert source.prime_india(["300001", "", "300002"]) is True
+    assert source.known_india() == {"300001", "300002"}
     source.calls_between(NOW - timedelta(days=5), None, name="calls_refresh")
     run = fake.runs()[-1]
     assert "IN UNNEST(@india)" in run.sql and cfg.leads not in run.sql

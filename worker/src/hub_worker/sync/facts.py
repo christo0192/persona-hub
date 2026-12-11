@@ -1504,21 +1504,27 @@ def write_calls_only(
     settings: FactsSettings,
     now: datetime,
     report: FactsReport,
+    *,
+    read_ids: Iterable[str] = (),
 ) -> set[str]:
-    """Calls (and dials) of one calls read outside a facts run, written exactly as a facts run
-    writes them, in the caller's transaction. Returns the lead ids whose calls changed.
+    """Calls (and dials) of one calls read outside a facts run, in the caller's transaction, with
+    the facts run's own writers. Returns the lead ids whose calls changed.
 
-    The leads are the stored ones (a new lead is left to the next facts run), the people, the
-    owner lookup and the India ids those the facts runs stored. With `window` (the dials on) the
-    dials of the read replace the stored ones of that window per lead, as in a facts run with no
-    pulled lead; None writes no dial. The calls watermark moves to the newest kept call read (never
-    back). Nothing else is written: no person, alias, pod, team, lead, India id, activity or run."""
-    lead_ids = {r[0] for r in conn.execute("select lead_id from worker.lead").fetchall()}
+    The leads are the stored ones not removed (a new or removed lead is left to the next facts
+    run: its calls count as `calls_unknown_lead`), the people and the owner lookup those the facts
+    runs stored. With `window` (the dials on) the dials of the read replace the stored ones of that
+    window per lead, as in a facts run with no pulled lead, but only for the leads the read could
+    have returned (`read_ids`: the ids the calls query was restricted to; empty when not known, so
+    only leads with dials in the read are rebuilt): a stored lead outside them keeps its dials.
+    None writes no dial. The calls watermark moves to the newest kept call read (never back).
+    Nothing else is written: no person, alias, pod, team, lead, India id, activity or run."""
+    lead_ids = {
+        r[0] for r in conn.execute("select lead_id from worker.lead where removed_at is null").fetchall()
+    }
     suppressed = {r[0] for r in conn.execute("select lead_id from worker.erasure_suppression").fetchall()}
     person_ids: dict[str, int] = dict(conn.execute("select email, person_id from worker.person").fetchall())
     owner_of = stored_owner_lookup(conn)
-    india_ids = {r[0] for r in conn.execute("select lead_id from worker.india_lead_id").fetchall()}
-    india_ids -= suppressed
+    india_ids = set(read_ids) - suppressed
     touched = _write_calls(conn, kept, lead_ids, suppressed, person_ids, owner_of, settings, report)
     if window is not None:
         _write_dials(

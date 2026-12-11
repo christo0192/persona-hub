@@ -617,6 +617,11 @@ class BigQueryFactsSource:
         rows = self.runner.query("india_ids", india_ids_sql(self.config), [])
         return {t for r in rows if (t := _text(r.get("lead_id"))) is not None}
 
+    def known_india(self) -> frozenset[str] | None:
+        """The ids the calls and activity queries are restricted to (None: not known in this
+        process yet; the queries then join the leads view)."""
+        return self._known_india
+
     def prime_india(self, ids: Iterable[str]) -> bool:
         """Restrict the calls and activity queries to `ids` (the India lead ids the database keeps)
         when no leads read in this process has set them yet, so a calls read after a restart does
@@ -628,10 +633,17 @@ class BigQueryFactsSource:
         return True
 
     def calls_between(
-        self, since: datetime, until: datetime | None, *, name: str = "calls", keep: int = 0
+        self,
+        since: datetime,
+        until: datetime | None,
+        *,
+        name: str = "calls",
+        keep: int = 0,
+        timeout_s: float | None = None,
     ) -> list[CallRow]:
         """Calls from `since` to `until`. `keep`: bytes of the day's facts allowance the read must
-        leave (the calls refresh's reserve for the fixed runs; 0 for the fixed runs)."""
+        leave (the calls refresh's reserve for the fixed runs; 0 for the fixed runs). `timeout_s`:
+        how long the dry run and the query may take (None: the client's own limit)."""
         india = self._india()
         call_keep = self.call_keep
         params = [
@@ -642,7 +654,10 @@ class BigQueryFactsSource:
             *keep_params(call_keep),
         ]
         sql = calls_sql(self.config, india_ids=bool(india), keep=call_keep, dials=self.dials)
-        rows = self.runner.query(name, sql, params, keep=keep)
+        if timeout_s is None:
+            rows = self.runner.query(name, sql, params, keep=keep)
+        else:
+            rows = self.runner.query_counted(name, sql, params, keep=keep, timeout_s=timeout_s)[0]
         return [c for r in rows if (c := call_from_row(r)) is not None]
 
     def calls(self, since: datetime | None) -> list[CallRow]:
