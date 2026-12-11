@@ -21,6 +21,6 @@ known-first-party = [
   "helpers", "pgtest", "seed",
   # tools/deploy and deploy/worker modules, imported by path from their own folders
   "conftest", "deploylib", "migrate", "provision", "auth_config", "verify", "rehearse", "dump",
-  "monitor_schedule",
+  "monitor_schedule", "reclaim",
   "hub_model_gate", "hub_watchdog",
 ]
