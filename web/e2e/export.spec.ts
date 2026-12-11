@@ -208,7 +208,7 @@ test("Cancel stops the export: no download, and the status says so", async ({ pa
 });
 
 test("each export writes one Exported row to the access log", async ({ page }) => {
-  type Row = { id: number; filters: { kind?: string; export_id?: string } | null; lead_id: string | null };
+  type Row = { id: number; filters: { kind?: string; export_id?: string; stage?: string } | null; lead_id: string | null };
   await signIn(page, USERS.pa, "/leads?todo=today");
   await expect(page.getByTestId("match-line")).not.toHaveText("");
   // the run this test starts, by the id its start returned (other tests export as the same person in parallel)
@@ -217,9 +217,10 @@ test("each export writes one Exported row to the access log", async ({ page }) =
   const start = (await (await started).json()) as { ok: boolean; export_id?: string };
   expect(start.ok).toBe(true);
   expect(start.export_id).toBeTruthy();
-  // exactly one row for this export (its pages write none)
+  // exactly one start row for this export: its pages write none, and a closing row (it has a
+  // stage) is written only when the run ends with a different count than it started with
   const log = await rpcAs<{ rows: Row[] }>(USERS.admin, "admin_access_log", { p_email: USERS.pa, p_action: "export" });
-  const mine = log.rows.filter((r) => r.filters?.export_id === start.export_id);
+  const mine = log.rows.filter((r) => r.filters?.export_id === start.export_id && !r.filters?.stage);
   expect(mine).toHaveLength(1);
   expect(mine[0]!.filters?.kind).toBe("leads");
   expect(mine[0]!.lead_id).toBeNull();

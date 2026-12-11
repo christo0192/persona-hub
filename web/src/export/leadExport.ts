@@ -579,7 +579,7 @@ export async function buildLeadExport(a: LeadExportArgs): Promise<{ blob: Blob; 
 
 /**
  * The lead for the export, apart from the page's query: the page's copy when it is under a minute
- * old and not marked out of date (an export right after opening reads once), else its own
+ * old, not marked out of date and nothing is being saved (an export right after opening reads once), else its own
  * api.open_lead, stopped only by the export's Cancel. That read is never written into the page's
  * cache, so the page does not re-render from it, and nothing the page does (a promise mark
  * refreshing its query) can stop it. The time is the one the data was read at.
@@ -588,7 +588,10 @@ export async function readLeadForExport(qc: QueryClient, leadId: string, signal?
   const key = ["open_lead", leadId] as const;
   const cached = qc.getQueryData<OpenLead>(key);
   const state = qc.getQueryState(key);
-  if (cached && state && !state.isInvalidated && state.dataUpdatedAt > 0 && now - state.dataUpdatedAt < LEAD_FRESH_MS) {
+  // while a change is still being saved (a promise mark), the page's copy shows it before the
+  // server has confirmed it: the file must hold only what the server holds, so read again
+  const saving = qc.isMutating() > 0;
+  if (cached && state && !saving && !state.isInvalidated && state.dataUpdatedAt > 0 && now - state.dataUpdatedAt < LEAD_FRESH_MS) {
     return { data: cached, readAt: new Date(state.dataUpdatedAt).toISOString() };
   }
   const data = await api.open_lead({ p_lead_id: leadId }, { signal });

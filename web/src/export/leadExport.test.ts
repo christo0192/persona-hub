@@ -124,6 +124,22 @@ describe("the lead workbook", () => {
     await qc.invalidateQueries({ queryKey: key, refetchType: "none" });
     await readLeadForExport(qc, BUSY_ID);
     expect(calls.filter((c) => c.fn === "open_lead")).toHaveLength(2);
+    // a fresh copy while a change is still being saved (its unconfirmed state is in the copy): read again
+    qc.setQueryData(key, busyLead(), { updatedAt: Date.now() });
+    let saved: () => void = () => undefined;
+    const saving = qc
+      .getMutationCache()
+      .build(qc, { mutationFn: () => new Promise<void>((resolve) => (saved = resolve)) })
+      .execute(undefined);
+    await vi.waitFor(() => expect(qc.isMutating()).toBe(1));
+    await readLeadForExport(qc, BUSY_ID);
+    expect(calls.filter((c) => c.fn === "open_lead")).toHaveLength(3);
+    saved();
+    await saving;
+    // once it is saved, the fresh copy is used again
+    qc.setQueryData(key, busyLead(), { updatedAt: Date.now() });
+    await readLeadForExport(qc, BUSY_ID);
+    expect(calls.filter((c) => c.fn === "open_lead")).toHaveLength(3);
   });
 
   it("is not stopped by the page refreshing its query (a promise marked meanwhile), only by Cancel", async () => {

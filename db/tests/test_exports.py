@@ -588,9 +588,10 @@ def test_a_repeat_serves_the_whole_id_range_of_the_lost_page(su, as_user, world,
         su.execute("delete from private.lead where lead_id = %s", [new])
 
 
-def test_a_finished_runs_last_page_again_keeps_the_final_count(su, as_user, world, bulk):
-    """Once the closing row is written the count is final: the last page asked for again holds at
-    most the leads the lost answer held, and says more_exist when more match in its range now."""
+def test_a_finished_runs_last_page_again_serves_its_whole_range(su, as_user, world, bulk):
+    """The page that finished the run, asked for again after a lead started to match inside its
+    range: the repeat holds every lead of the lost answer plus the new one, more_exist stays false
+    below the cap, and the count and a closing row say what left."""
     api = as_user("mgr_b")
     s, rows, _n = export_all(api)
     run = run_row(su, s["export_id"])
@@ -601,12 +602,65 @@ def test_a_finished_runs_last_page_again_keeps_the_final_count(su, as_user, worl
                "values (%s, %s, %s, 'dcd', 'new')", [new, world.person_ids["pa_b1"], world.person_ids["mgr_b"]])
     try:
         again = page(api, s["export_id"], run["page_after"])
-        assert again["repeated"] is True and len(again["rows"]) == len(last) and again["more_exist"] is True
-        assert again["sent"] == s["total"] and again["next_after"] is None
-        assert run_row(su, s["export_id"])["rows_sent"] == s["total"]
-        assert start_rows(su, s["export_id"]) == [s["total"]] and closing_rows(su, s["export_id"]) == []
+        got = [r["lead_id"] for r in again["rows"]]
+        assert again["repeated"] is True and set(got) == set(last) | {new} and len(got) == len(last) + 1
+        assert again["more_exist"] is False and again["next_after"] is None
+        assert again["sent"] == s["total"] + 1 == run_row(su, s["export_id"])["rows_sent"]
+        assert start_rows(su, s["export_id"]) == [s["total"]]
+        assert closing_rows(su, s["export_id"]) == [("finished", s["total"] + 1, s["total"] + 1)]
+        # the same again: nothing new left, so no further closing row
+        again2 = page(api, s["export_id"], run["page_after"])
+        assert [r["lead_id"] for r in again2["rows"]] == got and again2["sent"] == s["total"] + 1
+        assert closing_rows(su, s["export_id"]) == [("finished", s["total"] + 1, s["total"] + 1)]
+        # past the end: empty, finished
+        end = page(api, s["export_id"], run["last_lead_id"])
+        assert end["rows"] == [] and end["next_after"] is None and end["more_exist"] is False
     finally:
         su.execute("delete from private.lead where lead_id = %s", [new])
+
+
+def test_a_repeat_that_fills_the_cap_ends_the_run_on_the_next_page(su, as_user, world, bulk):
+    """The first page's answer is lost and leads start to match inside its range until the repeat
+    holds exactly the cap: the next page has no room, finds the leads still left, ends the run and
+    says more leads match (the file is not complete)."""
+    api = as_user("pa_bulk")
+    total = len(scope_of(world, bulk, "pa_bulk"))
+    cap = total + 10
+    with flag(su, "export_max_rows", cap):
+        s = start(api)
+    assert (s["total"], s["cap"]) == (total, cap)
+    p1 = page(api, s["export_id"])
+    ids1 = [r["lead_id"] for r in p1["rows"]]
+    extra = [i + "b" for i in ids1[:cap - 2000]]
+    su.execute("insert into private.lead (lead_id, owner_person_id, manager_person_id, status_bucket, stage) "
+               "select x, %s, %s, 'dcd', 'new' from unnest(%s::text[]) as t (x)",
+               [world.person_ids["pa_bulk"], world.person_ids["mgr_b"], extra])
+    try:
+        again = page(api, s["export_id"])
+        assert again["repeated"] is True and len(again["rows"]) == cap and again["sent"] == cap
+        assert again["next_after"] == p1["next_after"] and again["more_exist"] is False
+        p2 = page(api, s["export_id"], again["next_after"])
+        assert p2["rows"] == [] and p2["next_after"] is None and p2["more_exist"] is True and p2["sent"] == cap
+        run = run_row(su, s["export_id"])
+        assert run["done"] is True and run["closed"] is True and run["more_exist"] is True
+        assert closing_rows(su, s["export_id"]) == [("finished", cap, cap)]
+    finally:
+        su.execute("delete from private.lead where lead_id = any (%s)", [extra])
+
+
+def test_a_page_waiting_while_the_run_is_settled_is_refused(su, as_user, bulk):
+    """A page that began just before the 30 minutes were over, served after another start closed the
+    run as expired: refused, so nothing leaves that the closing row does not count."""
+    api = as_user("mgr_b")
+    s = start(api)
+    p1 = page(api, s["export_id"])
+    with clock(su, "2026-12-02T12:30:01+05:30"):
+        start(as_user("leader"))  # settles the run: closed, expired row written
+    assert closing_rows(su, s["export_id"]) == [("expired", 2000, 2000)]
+    # the page's own clock is still inside the 30 minutes
+    err = expect_error("invalid_state", page, api, s["export_id"], p1["next_after"])
+    assert (err.sqlstate, err.detail) == ("55000", "export_expired")
+    assert run_row(su, s["export_id"])["rows_sent"] == 2000
 
 
 def test_the_cap_stops_a_run_and_says_more_leads_match(su, as_user, world):

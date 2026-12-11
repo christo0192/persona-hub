@@ -30,14 +30,16 @@
 -- run older than 2 days, anyone's (by export_run_started_idx), so no prune job is needed.
 --
 -- Audit of a leads export: the start row (rows_returned = the leads counted, details with the cap,
--- the most the run can ever send) and, when the count of leads sent ends different, ONE closing row
+-- the most the run can ever send) and, when the count of leads sent ends different, a closing row
 -- for the run (action export, same export_id, stage "finished" or "expired", rows_returned = the
--- leads sent). "finished" is written by the page that ends the run; a run that stops early
--- (cancelled, abandoned) is settled once it has expired, by the next export start of anyone
--- (private.export_settle), before it can be pruned. Until then the run row holds the count, and
--- nothing more can leave an expired run. Once the closing row is written the count is final: the
--- finished run's last page asked for again holds at most as many leads as the lost answer did
--- (and says more_exist when more match in its range now).
+-- leads sent). "finished" is written by the page that ends the run, and again when the finished
+-- run's last page asked for again raises the count (the latest closing row holds the run's count);
+-- a run that stops early (cancelled, abandoned) is settled once it has expired, by the next export
+-- start of anyone (private.export_settle), before it can be pruned. Until then the run row holds
+-- the count, and nothing more can leave an expired run (a page that waited while the run was
+-- settled is refused). The count is the leads of the caller's file when every answer arrived; a
+-- page asked for again adds only the leads beyond the lost answer's count, so a lead that stopped
+-- matching while another started in the same range in between is counted once for the two.
 --
 -- "Today" (the IST day) is pinned at start: every page computes the to-do state and the
 -- formatted-date months with the run's day, so an export that runs across midnight (or across the
@@ -505,6 +507,11 @@ begin
   if r.started_at < v_now - interval '30 minutes' then
     raise exception 'invalid_state' using errcode = '55000', detail = 'export_expired';
   end if;
+  -- Closed but not done: settled as expired by a start that held the run first (this call began
+  -- just before the 30 minutes were over); its closing row is written, so nothing more is sent.
+  if r.closed and not r.done then
+    raise exception 'invalid_state' using errcode = '55000', detail = 'export_expired';
+  end if;
 
   -- One forward pass: the next page, or the last page again.
   if p_after is not null and p_after !~ '^[A-Za-z0-9_-]{1,64}$' then
@@ -518,16 +525,16 @@ begin
     raise exception 'invalid_cursor' using errcode = '22023';
   end if;
 
-  -- At most 2,000 leads a page, and never past the run's cap. A finished run sends nothing more.
-  -- A repeat serves the lost page's id range again, up to and including its last lead: before
-  -- the run is done, every lead in the range that matches now (bounded only by the cap); once it
-  -- is done, at most as many as the lost answer held, so the finished count stays what it was.
+  -- At most 2,000 leads a page, and never past the run's cap. A finished run sends nothing more
+  -- after its last page. A repeat serves the lost page's id range again, up to and including its
+  -- last lead: every lead in the range that matches now, bounded only by the cap (finished run or
+  -- not). A page with no room left under the cap (v_n = 0) still reads one lead, to tell whether
+  -- more match, and ends the run.
   v_n := case
            when not v_repeat then least(2000, r.cap - r.rows_sent)
-           when r.done then r.last_page_rows
            else r.cap - (r.rows_sent - r.last_page_rows)
          end;
-  if (r.done or v_n <= 0) and not v_repeat then
+  if r.done and not v_repeat then
     return jsonb_build_object('rows', '[]'::jsonb, 'next_after', null, 'sent', r.rows_sent,
                               'planned', r.planned, 'cap', r.cap, 'more_exist', r.more_exist,
                               'repeated', false);
@@ -582,27 +589,22 @@ begin
   ) as pg;
   perform set_config('plan_cache_mode', v_pcm, true);
 
-  if v_repeat and r.done then
-    -- the finished run's last page again: the count is final; more_exist says when more leads
-    -- match in the range now than the lost answer held
-    v_sent := r.rows_sent;
-    v_more := r.more_exist or v_more;
-    v_next := null;
-    v_done := false;
-  elsif v_repeat then
-    -- the leads beyond the lost answer's count are added (the count never goes down); the run
-    -- goes on after the same lead, unless the cap cut the range (then it is done, and says more
-    -- leads match)
+  if v_repeat then
+    -- The lost page's range again. The leads beyond the lost answer's count are added (the count
+    -- never goes down). v_more here means the cap cut the range: the run is then done and says more
+    -- leads match. Otherwise a run goes on after the same lead, and a finished run stays finished.
     v_sent := r.rows_sent + greatest(0, v_count - r.last_page_rows);
-    v_done := v_more;
+    v_done := r.done or v_more;
+    v_more := r.more_exist or v_more;
     update private.export_run x
        set rows_sent = v_sent,
            last_page_rows = greatest(x.last_page_rows, v_count),
-           last_lead_id = case when v_more then coalesce(v_last, x.last_lead_id) else x.last_lead_id end,
-           done = v_more,
+           last_lead_id = case when v_more and not r.done then coalesce(v_last, x.last_lead_id)
+                               else x.last_lead_id end,
+           done = v_done,
            more_exist = v_more
      where x.export_id = r.export_id;
-    v_next := case when not v_more then r.last_lead_id end;
+    v_next := case when not v_done then r.last_lead_id end;
   else
     v_sent := r.rows_sent + v_count;
     -- done when no matching lead is left after this page, or the cap is reached
@@ -620,8 +622,10 @@ begin
     v_next := case when not v_done then v_last end;
   end if;
 
-  -- The run has just finished: one closing access-log row when the leads it sent differ from the
-  -- start row's count, written once (the run is closed with it).
+  -- Closing access-log rows ("finished"): when the run has just finished with a count different
+  -- from the start row's (the run is closed with it, so this happens once), and again whenever the
+  -- finished run's last page asked for again raises the count. The latest closing row of a run
+  -- holds its count.
   if v_done and not r.closed then
     if v_sent <> r.planned then
       perform private.log_access(
@@ -631,6 +635,12 @@ begin
         v_sent);
     end if;
     update private.export_run x set closed = true where x.export_id = r.export_id;
+  elsif r.done and v_sent <> r.rows_sent then
+    perform private.log_access(
+      v, 'export', null,
+      jsonb_build_object('kind', 'leads', 'export_id', r.export_id, 'stage', 'finished', 'sent', v_sent,
+                         'planned', r.planned, 'cap', r.cap, 'more_exist', v_more),
+      v_sent);
   end if;
 
   return jsonb_build_object('rows', v_rows, 'next_after', v_next, 'sent', v_sent, 'planned', r.planned,
