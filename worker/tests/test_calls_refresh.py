@@ -94,24 +94,56 @@ def test_no_read_just_before_a_fixed_run() -> None:
     assert cr.next_fixed_in(ist(10, 50), FIXED, STOP, ist(8)) == timedelta(minutes=10)
 
 
-def test_a_passed_time_counts_until_its_run_has_started() -> None:
+def test_a_passed_time_counts_until_a_run_covers_it() -> None:
     """The 11:00 run, its start-up catch-up or its retry is still to come while no facts run
-    started at or after 11:00: no read, and its reserve is still kept."""
+    covers 11:00: no read, and its reserve is still kept."""
     now = ist(11) + timedelta(seconds=30)
-    for before_slot in (ist(8), ist(11) - timedelta(seconds=1), None):
-        assert cr.next_fixed_in(now, FIXED, STOP, before_slot) == timedelta(0)
-        assert cr.due_runs(now, FIXED, STOP, before_slot) == 4  # 11 (pending), 14, 17, 20
-    assert decide(now=ist(11, 40), last_fixed_attempt=ist(8)).outcome == "fixed_run_soon"
-    # once a run started at or after the time, only the times ahead count
+    for not_covering in (ist(8), ist(10, 54), None):
+        assert cr.next_fixed_in(now, FIXED, STOP, not_covering) == timedelta(0)
+        assert cr.due_runs(now, FIXED, STOP, not_covering) == 4  # 11 (pending), 14, 17, 20
+    assert decide(now=ist(11, 20), last_fixed_attempt=ist(8)).outcome == "fixed_run_soon"
+    # once a run covers the time, only the times ahead count
     assert cr.due_runs(now, FIXED, STOP, ist(11)) == 3
-    assert cr.next_fixed_in(ist(11, 40), FIXED, STOP, ist(11) + timedelta(seconds=2)) == timedelta(
-        hours=2, minutes=20
-    )
-    assert decide(now=ist(11, 40), last_fixed_attempt=ist(11) + timedelta(seconds=2)).outcome == cr.READ
-    # a fixed run retried after its first attempt: the slot is started, the gap still counts
+    assert cr.next_fixed_in(ist(11, 40), FIXED, STOP, ist(11, 2)) == timedelta(hours=2, minutes=20)
+    assert decide(now=ist(11, 40), last_fixed_attempt=ist(11, 2)).outcome == cr.READ
+    # a fixed run retried after its first attempt: the slot is covered, the gap still counts
     assert decide(now=ist(11, 20), last_fixed_attempt=ist(11, 5)).outcome == "gap"
     # before the first time of the day nothing has passed
     assert cr.due_runs(ist(7, 30), FIXED, STOP, None) == 5
+
+
+def test_a_run_a_little_before_the_time_covers_it() -> None:
+    """The scheduler's clock may run ahead of the database's: a run whose recorded start is up to
+    5 minutes before the time covers it."""
+    now = ist(11, 10)
+    for early in (timedelta(seconds=1), timedelta(minutes=4), cr.SLOT_EARLY):
+        assert cr.due_runs(now, FIXED, STOP, ist(11) - early) == 3, early
+        assert cr.next_fixed_in(now, FIXED, STOP, ist(11) - early) == timedelta(hours=2, minutes=50)
+    assert cr.due_runs(now, FIXED, STOP, ist(11) - cr.SLOT_EARLY - timedelta(seconds=1)) == 4
+
+
+def test_a_run_of_the_previous_time_never_covers_the_next() -> None:
+    """With fixed times 5 minutes apart, the run of the first does not cover the second."""
+    close = (dtime(11), dtime(11, 5))
+    now = ist(11, 6)
+    assert cr.due_runs(now, close, STOP, ist(11)) == 1  # 11:05 still pending
+    assert cr.due_runs(now, close, STOP, ist(10, 59)) == 1
+    assert cr.due_runs(now, close, STOP, ist(11) + timedelta(seconds=1)) == 0
+    # the first time of the day has no previous time: 5 minutes early is enough
+    assert cr.due_runs(ist(8, 1), FIXED, STOP, ist(7, 55)) == 4
+
+
+def test_a_time_no_run_covers_is_waited_for_30_minutes() -> None:
+    late = ist(8)  # the last run, of 08:00; nothing started for 11:00
+    assert cr.next_fixed_in(ist(11, 30), FIXED, STOP, late) == timedelta(0)
+    assert cr.due_runs(ist(11, 30), FIXED, STOP, late) == 4
+    assert cr.overdue_slot(ist(11, 30), FIXED, STOP, late) is None
+    after = ist(11, 30) + timedelta(seconds=1)
+    assert cr.next_fixed_in(after, FIXED, STOP, late) == timedelta(hours=2, minutes=30) - timedelta(seconds=1)
+    assert cr.due_runs(after, FIXED, STOP, late) == 3  # 14, 17, 20: no longer kept for 11:00
+    assert cr.overdue_slot(after, FIXED, STOP, late) == dtime(11)
+    assert decide(now=ist(11, 20), last_fixed_attempt=late).outcome == "fixed_run_soon"
+    assert decide(now=ist(11, 40), last_fixed_attempt=late).outcome == cr.READ
 
 
 def test_nothing_resolvable_and_no_watermark() -> None:
@@ -238,25 +270,33 @@ def test_the_remembered_detail_never_lets_the_throttle_move_back() -> None:
         assert merged["ok_reads"] == [ist(11).isoformat(), ist(10).isoformat()]
 
 
-def test_the_reserve_per_run_follows_what_the_fixed_runs_bill() -> None:
-    assert cr.run_reserve(ON) == ON.run_reserve_bytes
-    assert cr.run_reserve(ON, 2 * GB) == ON.run_reserve_bytes  # the setting is the floor
-    assert cr.run_reserve(ON, 6 * GB) == 6 * GB
+def test_the_reserve_per_run_is_the_median_billed_within_bounds() -> None:
+    setting = ON.run_reserve_bytes  # 4.5 GB
+    assert cr.run_reserve(ON) == setting  # none recorded
+    assert cr.run_reserve(ON, [2 * GB, 3 * GB, 4 * GB]) == setting  # never below the setting
+    assert cr.run_reserve(ON, [5 * GB, 6 * GB, 7 * GB]) == 6 * GB  # the median
+    assert cr.run_reserve(ON, [5 * GB, 50 * GB, 6 * GB]) == 6 * GB  # one heavy run does not count
+    assert cr.run_reserve(ON, [20 * GB, 30 * GB, 6 * GB]) == 2 * setting  # never above twice it
+    assert cr.run_reserve(ON, [0, 6 * GB]) == 6 * GB  # a run that records none adds nothing
     now = ist(14, 45)
-    plan = decide(now=now, last_fixed_attempt=ist(14, 5), fixed_run_bytes=6 * GB)
+    plan = decide(now=now, last_fixed_attempt=ist(14, 5), fixed_run_bytes=[6 * GB, 6 * GB, 7 * GB])
     assert plan.reserve == 3 * 6 * GB  # 17:00, 20:00 and one more
-    low = decide(now=now, last_fixed_attempt=ist(14, 5), fixed_run_bytes=6 * GB,
+    low = decide(now=now, last_fixed_attempt=ist(14, 5), fixed_run_bytes=[6 * GB],
                  room=lambda keep: 3 * 6 * GB + cr.EXPECTED_BYTES_FIRST - keep - 1)  # fmt: skip
     assert low.outcome == "allowance_low"
 
 
-def test_the_start_check_of_the_reserve_against_the_allowance() -> None:
-    facts = FactsSettings()
-    cr.check_settings(ON, facts, facts_times=FIXED, facts_allowance=27 * GB + 1)  # 6 x 4.5 < cap
+def test_why_the_refresh_stays_off_at_start() -> None:
+    assert cr.why_not_started(ON, facts_times=FIXED, facts_allowance=27 * GB + 1) is None  # 6 x 4.5 < cap
     for cap in (27 * GB, 25 * GB):
-        with pytest.raises(ConfigError, match="HUB_BQ_DAY_MAX_BYTES"):
-            cr.check_settings(ON, facts, facts_times=FIXED, facts_allowance=cap)
-    cr.check_settings(CallsRefreshSettings(), facts, facts_times=FIXED, facts_allowance=GB)  # off
+        why = cr.why_not_started(ON, facts_times=FIXED, facts_allowance=cap)
+        assert why is not None and "HUB_CALLS_REFRESH_RUN_RESERVE_BYTES" in why
+        assert f"{cap / 1e9:.1f} GB" in why and "27.0 GB" in why
+    why = cr.why_not_started(ON, facts_times=FIXED, facts_allowance=None)
+    assert why is not None and "day account" in why
+    assert cr.why_not_started(CallsRefreshSettings(), facts_times=FIXED, facts_allowance=GB) is None  # off
+    with pytest.raises(ConfigError):  # a bad setting still stops the start
+        cr.check_settings(ON, FactsSettings(overlap=timedelta(days=1)))
 
 
 def test_steady_state_of_reads_that_never_resolve() -> None:

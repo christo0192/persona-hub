@@ -82,7 +82,7 @@ from hub_worker.chat.store import DbChatStore
 from hub_worker.chat.transcripts import MASK_VERSION
 from hub_worker.chat.tx_fill import TxFiller
 from hub_worker.chat.tx_store import DbTxStore
-from hub_worker.config import ConfigError, Settings, _backoff, facts_times
+from hub_worker.config import Settings, _backoff, facts_times
 from hub_worker.db import bookkeeping, queue
 from hub_worker.db.connection import Timeouts, connect_from, is_transient, transaction
 from hub_worker.db.settings import DbSettings
@@ -121,7 +121,7 @@ from hub_worker.stats import write_approach_stats, write_persona_stats
 from hub_worker.status_map import StatusMap
 from hub_worker.sync import poller
 from hub_worker.sync.beat import STAGE_MAX_S
-from hub_worker.sync.calls_refresh import CallsRefresher, check_settings
+from hub_worker.sync.calls_refresh import CallsRefresher, check_settings, why_not_started
 from hub_worker.sync.facts import run_facts_sync
 from hub_worker.sync.settings import load_calls_refresh_settings, load_facts_settings, load_poller_settings
 from hub_worker.workdays import IST
@@ -260,22 +260,21 @@ class Service:
         # the calls refresh (sync.calls_refresh), off unless HUB_CALLS_REFRESH_MIN is set; one lock
         # keeps it and the fixed facts runs from overlapping
         self.refresh_settings = load_calls_refresh_settings(env)
-        if self.refresh_settings.on and sources.bq_day is None:
-            raise ConfigError(
-                "HUB_CALLS_REFRESH_MIN is on, but there is no BigQuery day account to keep the fixed "
-                "facts runs' reserve"
-            )
-        check_settings(
+        check_settings(self.refresh_settings, self.facts_settings)
+        # without a day account, or with a reserve the facts allowance cannot hold, the refresh
+        # stays off for this process and the rest of the worker starts
+        refresh_off = why_not_started(
             self.refresh_settings,
-            self.facts_settings,
             facts_times=facts_times(settings),
             facts_allowance=None if sources.bq_day is None else sources.bq_day.limit("facts"),
         )
+        if refresh_off is not None:
+            log.error("calls refresh: off for this process. %s", refresh_off)
         self._facts_lock = threading.Lock()
         self.facts_lock_beat_s = 20.0  # a facts run waiting for the lock beats this often
         self.facts_lock_beat_max_s = STAGE_MAX_S  # and for at most this long
         self.calls_refresher: CallsRefresher | None = None
-        if self.refresh_settings.on:
+        if self.refresh_settings.on and refresh_off is None:
             self.calls_refresher = CallsRefresher(
                 lambda: self.connect(),
                 self.refresh_settings,

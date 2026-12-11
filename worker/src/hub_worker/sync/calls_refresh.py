@@ -26,19 +26,26 @@ Each poll tick decides with `plan()` (pure), the first rule that applies winning
    rows resolvable when it started it is twice that, capped at 60 minutes (never below the
    setting); a read that resolves at least one row sets it back;
 8. `fixed_run_soon`: a fixed facts time today (IST, before HUB_WORK_STOP) is at most
-   HUB_CALLS_REFRESH_MIN minutes away, or the latest one that passed has no facts run started at or
-   after it yet (its run, the start-up catch-up or a retry is still to come or under way);
+   HUB_CALLS_REFRESH_MIN minutes away, or the latest one that passed is pending: no facts run covers
+   it yet (its run, the start-up catch-up or a retry is still to come or under way). A run covers a
+   time when it started after the previous fixed time and no earlier than 5 minutes before it (the
+   scheduler's clock and the database's may differ, `SLOT_EARLY`). A time stays pending for at most
+   30 minutes (`SLOT_WAIT_MAX`); after that it no longer blocks a read or adds to the reserve, and
+   one info line says its fixed run has not started;
 9. `day_reads_cap`: HUB_CALLS_REFRESH_DAY_MAX_READS reads made today (IST);
 10. `allowance_low`: the facts allowance left above the reserve is below the bytes the read is
     expected to take (the last read's bytes, 1.2 GB before the first). The reserve is one run's
-    reserve for every fixed facts time still due today (later today, plus a passed one with no run
-    started since, as in rule 8) and one more. One run's reserve is the larger of
-    HUB_CALLS_REFRESH_RUN_RESERVE_BYTES and the most bytes billed by one of the last three facts
-    runs that ended ok (`sync_run.rows`, `bq.bytes_billed`; a run that records none adds nothing);
+    reserve for every fixed facts time still due today (later today, plus a pending one as in
+    rule 8) and one more. One run's reserve is the median of the bytes billed by the last three
+    facts runs that ended ok (`sync_run.rows`, `bq.bytes_billed`, of those that record it), never
+    below HUB_CALLS_REFRESH_RUN_RESERVE_BYTES nor above twice it, so one heavy run cannot hold the
+    refresh back; the setting when none is recorded;
 11. otherwise one read.
-At start, with the refresh on, the service refuses to start without the BigQuery day account, or
-when (fixed facts times + 1) x HUB_CALLS_REFRESH_RUN_RESERVE_BYTES is not below the day's facts
-allowance, or when HUB_FACTS_OVERLAP_D does not reach past `CALL_MAX_AGE` (`check_settings`).
+At start, with the refresh on, the service refuses to start when HUB_FACTS_OVERLAP_D does not reach
+past `CALL_MAX_AGE` (`check_settings`). Without the BigQuery day account, or when (fixed facts
+times + 1) x HUB_CALLS_REFRESH_RUN_RESERVE_BYTES is not below the day's facts allowance, the refresh
+stays off for that process with one error line naming the settings and the numbers, and the rest
+of the worker starts normally (`why_not_started`).
 
 The attempt is on record before a byte is spent: its start and today's read count are written to
 the state row first (status `reading`), and without that write there is no read
@@ -91,6 +98,7 @@ at most every 30 minutes when only skips happen. Logs carry counts only, never a
 from __future__ import annotations
 
 import copy
+import statistics
 import time as clock
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -138,8 +146,14 @@ SKIP_FLUSH = timedelta(minutes=30)
 # so every fixed run) for as long as it hangs; it stays below the longest stage the heartbeat
 # helper covers (sync.beat.STAGE_MAX_S) and below the shortest gap
 READ_TIMEOUT_S = 600.0
-# facts runs whose billed bytes set the reserve per run (with the setting as the floor)
+# facts runs whose billed bytes set the reserve per run (their median, between the setting and
+# RESERVE_MAX_FACTOR times the setting)
 RESERVE_RUNS = 3
+RESERVE_MAX_FACTOR = 2
+# a facts run that started this long before a fixed time still covers it (clock difference)
+SLOT_EARLY = timedelta(minutes=5)
+# a fixed time with no run covering it is waited for this long, then no longer blocks the refresh
+SLOT_WAIT_MAX = timedelta(minutes=30)
 
 READ = "read"
 OFF = "off"
@@ -157,16 +171,9 @@ _STATUSES = ("reading", "ok", "failed", "refused", "skipped")
 _TODAY_KEYS = ("reads", "ok", "failed", "refused", "bytes", "calls_inserted", "jobs_created")
 
 
-def check_settings(
-    settings: CallsRefreshSettings,
-    facts: FactsSettings,
-    *,
-    facts_times: Sequence[dtime] = (),
-    facts_allowance: int | None = None,
-) -> None:
+def check_settings(settings: CallsRefreshSettings, facts: FactsSettings) -> None:
     """At start, with the refresh on: the call age it looks back on must stay inside the read
-    window (HUB_FACTS_OVERLAP_D), and the reserve for every fixed facts time and one more must
-    leave room in the day's facts allowance (`facts_allowance`; None: not checked here)."""
+    window (HUB_FACTS_OVERLAP_D); a bad setting stops the start."""
     if not settings.on:
         return
     if facts.overlap <= CALL_MAX_AGE:
@@ -175,14 +182,32 @@ def check_settings(
             f"{int(CALL_MAX_AGE.total_seconds() // 3600)} hours of call age the calls refresh looks at, "
             f"got {facts.overlap.days} days"
         )
-    if facts_allowance is not None:
-        reserve = (len(facts_times) + 1) * settings.run_reserve_bytes
-        if reserve >= facts_allowance:
-            raise ConfigError(
-                f"HUB_CALLS_REFRESH_MIN is on, but the reserve for {len(facts_times)} fixed facts times "
-                f"and one more ({len(facts_times) + 1} x HUB_CALLS_REFRESH_RUN_RESERVE_BYTES = {reserve}) "
-                f"leaves no room in the day's facts allowance of {facts_allowance} (HUB_BQ_DAY_MAX_BYTES)"
-            )
+
+
+def why_not_started(
+    settings: CallsRefreshSettings, *, facts_times: Sequence[dtime], facts_allowance: int | None
+) -> str | None:
+    """Why the refresh, though on, stays off for this process (None: it can run): no BigQuery day
+    account (`facts_allowance` None), or the reserve for every fixed facts time and one more leaves
+    no room in the day's facts allowance. The rest of the worker starts either way."""
+    if not settings.on:
+        return None
+    if facts_allowance is None:
+        return (
+            "HUB_CALLS_REFRESH_MIN is on, but there is no BigQuery day account (HUB_BQ_DAY_MAX_BYTES) "
+            "to keep the fixed facts runs' reserve"
+        )
+    times = len(facts_times)
+    reserve = (times + 1) * settings.run_reserve_bytes
+    if reserve >= facts_allowance:
+        # in GB: the log filter masks long digit runs
+        return (
+            f"HUB_CALLS_REFRESH_MIN is on, but the reserve for {times} fixed facts times and one more "
+            f"({times + 1} x HUB_CALLS_REFRESH_RUN_RESERVE_BYTES {settings.run_reserve_bytes / 1e9:.1f} GB "
+            f"= {reserve / 1e9:.1f} GB) leaves no room in the day's facts allowance of "
+            f"{facts_allowance / 1e9:.1f} GB (HUB_BQ_DAY_MAX_BYTES)"
+        )
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -222,37 +247,59 @@ def next_midnight(now: datetime) -> datetime:
     return datetime.combine(ist_day(now) + timedelta(days=1), dtime(0), IST)
 
 
+def _covered(slot: datetime, previous: datetime | None, last_fixed_attempt: datetime | None) -> bool:
+    """A facts run covers a fixed time when it started after the previous fixed time and no
+    earlier than `SLOT_EARLY` before it (the scheduler's clock and the database's may differ)."""
+    if last_fixed_attempt is None or last_fixed_attempt < slot - SLOT_EARLY:
+        return False
+    return previous is None or last_fixed_attempt > previous
+
+
 def _slots(
     now: datetime, facts_times: Sequence[dtime], work_stop: dtime, last_fixed_attempt: datetime | None
-) -> tuple[list[dtime], bool]:
-    """Today's fixed facts times (IST, before the work stop) still ahead of `now`, and whether the
-    latest one that passed has no facts run started at or after it."""
+) -> tuple[list[dtime], dtime | None, dtime | None]:
+    """Today's fixed facts times (IST, before the work stop) still ahead of `now`; the latest one
+    that passed if no facts run covers it and it passed at most `SLOT_WAIT_MAX` ago (pending: still
+    due); and the same if it passed longer ago (overdue: no longer waited for)."""
     local = now.astimezone(IST)
+    day = local.date()
     times = sorted(t for t in facts_times if t < work_stop)
     later = [t for t in times if local.time() < t]
     passed = [t for t in times if t <= local.time()]
-    pending = bool(passed) and (
-        last_fixed_attempt is None or last_fixed_attempt < datetime.combine(local.date(), passed[-1], IST)
-    )
-    return later, pending
+    if not passed:
+        return later, None, None
+    slot = datetime.combine(day, passed[-1], IST)
+    previous = datetime.combine(day, passed[-2], IST) if len(passed) > 1 else None
+    if _covered(slot, previous, last_fixed_attempt):
+        return later, None, None
+    if local - slot <= SLOT_WAIT_MAX:
+        return later, passed[-1], None
+    return later, None, passed[-1]
+
+
+def overdue_slot(
+    now: datetime, facts_times: Sequence[dtime], work_stop: dtime, last_fixed_attempt: datetime | None
+) -> dtime | None:
+    """The latest fixed time that passed more than `SLOT_WAIT_MAX` ago with no facts run covering it."""
+    return _slots(now, facts_times, work_stop, last_fixed_attempt)[2]
 
 
 def due_runs(
     now: datetime, facts_times: Sequence[dtime], work_stop: dtime, last_fixed_attempt: datetime | None = None
 ) -> int:
     """Fixed facts runs still due today (IST): one per time later than now and before the work
-    stop, and one for the latest time that passed with no facts run started since."""
-    later, pending = _slots(now, facts_times, work_stop, last_fixed_attempt)
-    return len(later) + (1 if pending else 0)
+    stop, and one for a pending time (see `_slots`)."""
+    later, pending, _ = _slots(now, facts_times, work_stop, last_fixed_attempt)
+    return len(later) + (1 if pending is not None else 0)
 
 
 def next_fixed_in(
     now: datetime, facts_times: Sequence[dtime], work_stop: dtime, last_fixed_attempt: datetime | None = None
 ) -> timedelta | None:
-    """How far away the next fixed facts run today (IST) is: zero while the latest time that passed
-    has no run started since; None when none is left today."""
-    later, pending = _slots(now, facts_times, work_stop, last_fixed_attempt)
-    if pending:
+    """How far away the next fixed facts run today (IST) is: zero while a passed time is pending;
+    None when none is left today."""
+    later, pending, _ = _slots(now, facts_times, work_stop, last_fixed_attempt)
+    if pending is not None:
         return timedelta(0)
     if not later:
         return None
@@ -260,9 +307,15 @@ def next_fixed_in(
     return datetime.combine(local.date(), later[0], IST) - local
 
 
-def run_reserve(settings: CallsRefreshSettings, fixed_run_bytes: int = 0) -> int:
-    """One fixed run's reserve: the setting, or more when a recent facts run billed more."""
-    return max(settings.run_reserve_bytes, _count(fixed_run_bytes))
+def run_reserve(settings: CallsRefreshSettings, billed: Sequence[int] = ()) -> int:
+    """One fixed run's reserve: the median of the bytes the last facts runs that ended ok billed
+    (`billed`, those that record it), never below the setting nor above twice the setting; the
+    setting when none is recorded."""
+    measured = sorted(b for b in (_count(x) for x in billed) if b > 0)
+    if not measured:
+        return settings.run_reserve_bytes
+    median = int(statistics.median(measured))
+    return min(max(median, settings.run_reserve_bytes), RESERVE_MAX_FACTOR * settings.run_reserve_bytes)
 
 
 def reserve_bytes(
@@ -412,11 +465,11 @@ def plan(
     facts_times: Sequence[dtime],
     work_stop: dtime,
     room: Callable[[int], int] | None,
-    fixed_run_bytes: int = 0,
+    fixed_run_bytes: Sequence[int] = (),
 ) -> Plan:
     """What this tick does (the rules of the module text, in order). Pure. `room(keep)`: the bytes
     the facts allowance can still take above `keep`; None when no day account limits it here.
-    `fixed_run_bytes`: the most bytes one of the last facts runs that ended ok billed."""
+    `fixed_run_bytes`: the bytes the last facts runs that ended ok billed (see `run_reserve`)."""
     if not settings.on:
         return Plan(OFF, dict(_mapping(stored)))
     detail = normalise(stored, settings, ist_day(now))
@@ -466,12 +519,13 @@ _STATE = "select detail from worker.sync_state where lane = %s and source = %s"
 _FIXED_ATTEMPT = "select max(started_at) from worker.sync_run where lane = 'facts'"
 
 # the most bytes one of the last facts runs that ended ok billed (0: none recorded)
+# the bytes the last facts runs that ended ok billed (those that record it)
 _FIXED_BYTES = f"""
-select coalesce(max(case when jsonb_typeof(r.bq_rows -> 'bq' -> 'bytes_billed') = 'number'
-                         then (r.bq_rows -> 'bq' ->> 'bytes_billed')::numeric end), 0)::bigint
-  from (select s.rows as bq_rows from worker.sync_run s
-         where s.lane = 'facts' and s.status = 'ok'
-         order by s.started_at desc limit {RESERVE_RUNS}) as r
+select (s.rows -> 'bq' ->> 'bytes_billed')::numeric::bigint
+  from (select rows from worker.sync_run
+         where lane = 'facts' and status = 'ok'
+         order by started_at desc limit {RESERVE_RUNS}) as s
+ where jsonb_typeof(s.rows -> 'bq' -> 'bytes_billed') = 'number'
 """
 
 _RESOLVABLE = """
@@ -518,7 +572,7 @@ class View:
     calls_watermark: datetime | None
     fixed_ok: list[datetime]
     last_fixed_attempt: datetime | None
-    fixed_run_bytes: int
+    fixed_run_bytes: tuple[int, ...]
     second_ok_read: datetime | None
     waiting_call: int
     waiting_lead: int
@@ -592,6 +646,7 @@ class CallsRefresher:
         self._last_flush: datetime | None = None
         self._last_outcome: str | None = None
         self._refusal_logged: date | None = None
+        self._overdue_logged: tuple[date, dtime] | None = None
         self._bytes_note_logged = False
         self._state_warned = False
 
@@ -650,6 +705,7 @@ class CallsRefresher:
             fixed_run_bytes=view.fixed_run_bytes,
         )
         self._log_change(decided)
+        self._log_overdue(view)
         if decided.outcome != READ:
             self._skip(view, decided.detail, decided.outcome)
             return RefreshReport(decided.outcome, resolvable=view.resolvable)
@@ -668,11 +724,11 @@ class CallsRefresher:
             watermark = bookkeeping.get_state(conn, facts_sync.LANE, "calls").watermark
             fixed_ok = [r[0] for r in conn.execute(_FIXED_OK).fetchall()]
             attempt = conn.execute(_FIXED_ATTEMPT).fetchone()[0]  # type: ignore[index]
-            fixed_bytes = int(conn.execute(_FIXED_BYTES).fetchone()[0] or 0)  # type: ignore[index]
+            fixed_bytes = tuple(int(r[0]) for r in conn.execute(_FIXED_BYTES).fetchall() if r[0] is not None)
             second = second_ok_read(fixed_ok, [p for p in (_parse(v) for v in stored["ok_reads"]) if p])
             row = conn.execute(_WAITING, {"second_ok_read": second, "oldest": at - CALL_MAX_AGE}).fetchone()
         assert row is not None
-        if fixed_ok and fixed_bytes == 0 and not self._bytes_note_logged:
+        if fixed_ok and not fixed_bytes and not self._bytes_note_logged:
             self._bytes_note_logged = True
             log.info(
                 "calls refresh: the last facts runs record no billed bytes; the reserve per run stays "
@@ -689,6 +745,17 @@ class CallsRefresher:
             waiting_call=int(row[0] or 0),
             waiting_lead=int(row[1] or 0),
             resolvable=int(row[2] or 0),
+        )
+
+    def _log_overdue(self, view: View) -> None:
+        """One info line per fixed time that passed `SLOT_WAIT_MAX` ago with no facts run covering it."""
+        slot = overdue_slot(view.now, self.facts_times, self.work_stop, view.last_fixed_attempt)
+        if slot is None or self._overdue_logged == (ist_day(view.now), slot):
+            return
+        self._overdue_logged = (ist_day(view.now), slot)
+        log.info(
+            "calls refresh: the fixed facts run of %s IST has not started; no longer waiting for it",
+            slot.strftime("%H:%M"),
         )
 
     def _log_change(self, decided: Plan) -> None:

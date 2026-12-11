@@ -31,7 +31,7 @@ from hub_worker.sources import (
     TranscriptRow,
 )
 from hub_worker.sources.bq_day import DayAccount
-from hub_worker.sources.bq_runner import PollReserveRefusal
+from hub_worker.sources.bq_runner import DayAccountUnavailable, PollReserveRefusal
 from hub_worker.status_map import StatusMap
 from hub_worker.sync import calls_refresh as cr
 from hub_worker.sync import facts as facts_sync
@@ -496,16 +496,32 @@ def test_a_bad_setting_stops_the_start(worker_url, example_dir) -> None:
         start(HUB_CALLS_REFRESH_MIN="5")
     with pytest.raises(ConfigError):
         start(HUB_CALLS_REFRESH_MIN="30", HUB_FACTS_OVERLAP_D="1")
-    # no day account: nothing would keep the fixed runs' reserve
-    with pytest.raises(ConfigError, match="day account"):
-        start(facts_allowance=None, HUB_CALLS_REFRESH_MIN="30")
-    assert start(facts_allowance=None).calls_refresher is None  # off: as before
-    # five fixed times and one more need 6 x 4.5 GB of the facts allowance, and some room above
     five = {"HUB_FACTS_AT": "08:00,11:00,14:00,17:00,20:00"}
-    with pytest.raises(ConfigError, match="HUB_BQ_DAY_MAX_BYTES"):
-        start(facts_allowance=27 * GB, HUB_CALLS_REFRESH_MIN="30", **five)
     assert start(facts_allowance=50 * GB, HUB_CALLS_REFRESH_MIN="30", **five).calls_refresher is not None
-    assert start(facts_allowance=GB, **five).calls_refresher is None  # off: not checked
+    assert start(facts_allowance=None).calls_refresher is None  # off: as before
+
+
+@pytest.mark.parametrize("allowance", [25 * GB, None], ids=["reserve_does_not_fit", "no_day_account"])
+def test_a_refresh_that_cannot_keep_the_reserve_stays_off_and_the_worker_starts(
+    world: World, worker_url, example_dir, caplog, allowance
+) -> None:
+    """Five fixed times and one more need 6 x 4.5 GB: a 25 GB allowance, or none at all, leaves
+    the refresh off for the process with one error line; the worker itself starts."""
+    world.transcript("C-NEW", "T-1")
+    world.call("C-NEW")
+    with caplog.at_level(logging.ERROR):
+        svc = make_service(
+            worker_url, example_dir, world.transcripts, world.facts, facts_allowance=allowance,
+            HUB_CALLS_REFRESH_MIN="30", HUB_FACTS_AT="08:00,11:00,14:00,17:00,20:00",
+        )  # fmt: skip
+    assert svc.calls_refresher is None
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1 and "HUB_CALLS_REFRESH_MIN" in errors[0] and "HUB_BQ_DAY_MAX_BYTES" in errors[0]
+    if allowance is not None:
+        assert "4.5 GB" in errors[0] and "27.0 GB" in errors[0] and "25.0 GB" in errors[0]
+    svc._refresh_calls(Ctx())
+    assert world.facts.calls_between_log == [] and "C-NEW" not in world.calls()
+    assert world.state() is None
 
 
 # ---------------------------------------------------------------------------
@@ -775,3 +791,50 @@ def test_a_waiting_fixed_run_beats_for_a_bounded_time(world: World, worker_url, 
     assert not [t for t in ctx.times if started + 0.2 < t < released[0] - 0.05]
     assert "no longer beating" in caplog.text
     assert world.runs() == runs + 1  # the run went ahead once the lock was free
+
+
+# ---------------------------------------------------------------------------
+# The day account unavailable; the remembered detail across the IST day change
+# ---------------------------------------------------------------------------
+
+
+def test_an_unavailable_day_account_is_not_an_attempt(world: World, monkeypatch) -> None:
+    world.transcript("C-NEW", "T-1")
+    world.call("C-NEW")
+    real = world.facts.calls_between
+
+    def unavailable(*args: Any, **kw: Any) -> Any:
+        raise DayAccountUnavailable("the day account could not be read")
+
+    monkeypatch.setattr(world.facts, "calls_between", unavailable)
+    assert world.tick().outcome == "day_account_unavailable"
+    _, detail = world.state()  # type: ignore[misc]
+    assert detail["status"] == "skipped" and detail["skip_reason"] == "day_account_unavailable"
+    assert detail["today"]["reads"] == 0 and detail["last_attempt_at"] is None
+    assert detail["today"]["skips"]["day_account_unavailable"] == 1
+    monkeypatch.setattr(world.facts, "calls_between", real)
+    assert world.tick().outcome == "ok"  # tried again at the next tick, no gap
+    assert "C-NEW" in world.calls()
+
+
+def test_the_remembered_detail_follows_the_ist_day(su, wconn, new_wconn, status_map) -> None:
+    w = World(su, wconn, new_wconn, status_map, settings=CallsRefreshSettings(gap_min=30, day_max_reads=1))
+    base = early_in_the_day(w)
+    w.transcript("C-NEW", "T-1")
+    w.call("C-NEW")
+    seen_at(w, "C-NEW", base)
+    yesterday = base - timedelta(days=1)
+    full = cr.normalise({}, w.settings, cr.ist_day(yesterday))
+    full.update(last_attempt_at=yesterday.isoformat(), stopped_until=(base + 60 * MIN).isoformat())
+    full["today"]["reads"] = 1
+    w.refresher._memory = full  # at its cap and stopped, but yesterday
+    assert w.tick(now=base).outcome == "ok"
+    # the same, today: the remembered cap holds though the stored row never saw it
+    w.refresher = w.new_refresher()
+    w.su.execute("delete from private.sync_state where lane = 'analysis' and source = 'calls_refresh'")
+    today = cr.normalise({}, w.settings, cr.ist_day(base))
+    today["today"]["reads"] = 1
+    w.refresher._memory = today
+    w.transcript("C-DIAL", "T-2")
+    seen_at(w, "C-DIAL", base + 100 * MIN)
+    assert w.tick(now=base + 2 * 60 * MIN).outcome == "day_reads_cap"
