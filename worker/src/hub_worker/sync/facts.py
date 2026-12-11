@@ -1329,7 +1329,8 @@ def _write_calls(
     owner_of: dict[str, int | None],
     settings: FactsSettings,
     report: FactsReport,
-) -> None:
+) -> set[str]:
+    """Write the calls; returns the lead ids whose calls changed (their `call_no` recomputed)."""
     valid, rejected, unknown_lead = [], 0, 0
     for row in rows:
         _aware(row.started_at, "call started_at")
@@ -1367,6 +1368,7 @@ def _write_calls(
     touched = sorted({w[1] for w in writes} | {existing[w[0]][0] for w in writes if w[0] in existing})
     for chunk in _chunks(touched, settings.batch_size):
         conn.execute(_CALL_NUMBERS, [list(chunk)])
+    return set(touched)
 
 
 def _write_dials(
@@ -1385,6 +1387,7 @@ def _write_dials(
     *,
     read: int,
     insert_only: bool = False,
+    count_overlapping: bool = False,
 ) -> None:
     """The lead's dials without a call row (sync.dials), right after the calls, in the run's
     transaction. `rows`: the dials this run read (kept false), from the calls read of `window` and
@@ -1394,7 +1397,8 @@ def _write_dials(
     returned (in `india_ids` and in the table) are rebuilt; another stored row overlapping the
     window is left as it is. The window guard turns the run insert-only when the source returned
     far fewer dials than are stored for the window; `insert_only` does so too (the run cannot be
-    sure which window its read covered). Counts go to `sync_run.rows`."""
+    sure which window its read covered). Counts go to `sync_run.rows`; `count_overlapping` adds
+    `dials_overlapping`, the stored rows read for the window (the calls refresh logs it)."""
     lo, hi = window
     valid: list[CallRow] = []
     rejected = unknown_lead = 0
@@ -1488,6 +1492,61 @@ def _write_dials(
         dials_guard_held=1 if held else 0,
         dials_window_moved=1 if insert_only else 0,
     )
+    if count_overlapping:
+        report.counts["dials_overlapping"] = len(overlapping)
+
+
+def write_calls_only(
+    conn: psycopg.Connection,
+    kept: list[CallRow],
+    dials: list[CallRow],
+    window: tuple[datetime, datetime | None] | None,
+    settings: FactsSettings,
+    now: datetime,
+    report: FactsReport,
+) -> set[str]:
+    """Calls (and dials) of one calls read outside a facts run, written exactly as a facts run
+    writes them, in the caller's transaction. Returns the lead ids whose calls changed.
+
+    The leads are the stored ones (a new lead is left to the next facts run), the people, the
+    owner lookup and the India ids those the facts runs stored. With `window` (the dials on) the
+    dials of the read replace the stored ones of that window per lead, as in a facts run with no
+    pulled lead; None writes no dial. The calls watermark moves to the newest kept call read (never
+    back). Nothing else is written: no person, alias, pod, team, lead, India id, activity or run."""
+    lead_ids = {r[0] for r in conn.execute("select lead_id from worker.lead").fetchall()}
+    suppressed = {r[0] for r in conn.execute("select lead_id from worker.erasure_suppression").fetchall()}
+    person_ids: dict[str, int] = dict(conn.execute("select email, person_id from worker.person").fetchall())
+    owner_of = stored_owner_lookup(conn)
+    india_ids = {r[0] for r in conn.execute("select lead_id from worker.india_lead_id").fetchall()}
+    india_ids -= suppressed
+    touched = _write_calls(conn, kept, lead_ids, suppressed, person_ids, owner_of, settings, report)
+    if window is not None:
+        _write_dials(
+            conn,
+            dials,
+            window,
+            set(),
+            lead_ids,
+            india_ids,
+            suppressed,
+            person_ids,
+            owner_of,
+            settings,
+            now,
+            report,
+            read=len(kept) + len(dials),
+            insert_only=False,
+            count_overlapping=True,
+        )
+    starts = [c.started_at for c in kept if c.started_at is not None]
+    if starts:
+        bookkeeping.put_state(conn, LANE, "calls", watermark=max(starts), detail={})
+    return touched
+
+
+# what the calls refresh (sync.calls_refresh) uses of a facts run's read side
+split_kept = _split_kept
+trim_calls = _trim_calls
 
 
 def _dials_off(conn: psycopg.Connection) -> None:

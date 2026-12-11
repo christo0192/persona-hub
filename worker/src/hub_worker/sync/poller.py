@@ -576,6 +576,47 @@ def recheck_open(
     return report
 
 
+_OPEN_KEYS_OF_LEADS = """
+select call_id, transcript_id
+  from worker.transcript_seen
+ where state in ('pending_lead', 'waiting_qualification')
+   and hubspot_id = any(%s)
+ order by first_seen_at, call_id, transcript_id
+"""
+
+
+def recheck_leads(
+    conn: psycopg.Connection,
+    settings: PollerSettings | None = None,
+    lead_ids: Iterable[str] = (),
+    *,
+    now: datetime | None = None,
+    timeouts: Timeouts = DEFAULT_TIMEOUTS,
+    beat: Callable[[], None] | None = None,
+    batch_size: int = RECHECK_BATCH,
+) -> PollReport:
+    """Re-decide the open rows of the given leads at once, after their calls were written outside
+    a facts run (sync.calls_refresh). By lead, not by call: a newly stored call over the
+    qualifying length qualifies the lead, so its other waiting rows become jobs too. The same
+    decision the poll makes, with no retry counted (retries count re-checks after facts runs). In
+    batches of `batch_size` rows, each its own short transaction, with `beat` between them."""
+    settings = settings or PollerSettings()
+    report = PollReport()
+    leads = sorted({i for i in lead_ids if i})
+    if not leads:
+        return report
+    with transaction(conn, timeouts):
+        now = now or conn.execute("select now()").fetchone()[0]  # type: ignore[index]
+        keys = [(r[0], r[1]) for r in conn.execute(_OPEN_KEYS_OF_LEADS, [leads]).fetchall()]
+    step = batch_size if batch_size > 0 else max(1, len(keys))
+    for i in range(0, len(keys), step):
+        if beat is not None:
+            beat()
+        with transaction(conn, timeouts):
+            _evaluate_open(conn, now, settings, report, count_retry=False, keys=keys[i : i + step])
+    return report
+
+
 def transcript_keys(conn: psycopg.Connection, jobs: Sequence[Job]) -> list[TranscriptKey]:
     """What the job runner passes to `TranscriptSource.fetch_text` for claimed jobs."""
     if not jobs:

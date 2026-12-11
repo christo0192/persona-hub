@@ -110,7 +110,8 @@ class PollReserveRefusal(TotalBytesCapExceeded):
     """A transcript text fetch would leave less of the day's transcripts allowance than the
     reserve kept for detect polls and the nightly sweep (HUB_BQ_POLL_RESERVE_BYTES). Unlike a
     spent allowance it stops text fetches only: polls go on using the reserve. `resets_at` is
-    the next 00:00 of the day's zone."""
+    the next 00:00 of the day's zone. On the facts allowance it is a calls refresh that would leave
+    less than the reserve kept for today's remaining fixed facts runs (those go on)."""
 
 
 class QueryTimedOut(SourceTransientError):

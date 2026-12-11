@@ -617,18 +617,32 @@ class BigQueryFactsSource:
         rows = self.runner.query("india_ids", india_ids_sql(self.config), [])
         return {t for r in rows if (t := _text(r.get("lead_id"))) is not None}
 
-    def calls_between(self, since: datetime, until: datetime | None, *, name: str = "calls") -> list[CallRow]:
+    def prime_india(self, ids: Iterable[str]) -> bool:
+        """Restrict the calls and activity queries to `ids` (the India lead ids the database keeps)
+        when no leads read in this process has set them yet, so a calls read after a restart does
+        not scan the leads view as well. A later leads read replaces them as usual. Returns whether
+        the ids were set."""
+        if self._known_india is not None:
+            return False
+        self._known_india = frozenset(i for i in ids if i)
+        return True
+
+    def calls_between(
+        self, since: datetime, until: datetime | None, *, name: str = "calls", keep: int = 0
+    ) -> list[CallRow]:
+        """Calls from `since` to `until`. `keep`: bytes of the day's facts allowance the read must
+        leave (the calls refresh's reserve for the fixed runs; 0 for the fixed runs)."""
         india = self._india()
-        keep = self.call_keep
+        call_keep = self.call_keep
         params = [
             self._zone(),
             Param("since", "TIMESTAMP", since),
             Param("until", "TIMESTAMP", until),
             *india,
-            *keep_params(keep),
+            *keep_params(call_keep),
         ]
-        sql = calls_sql(self.config, india_ids=bool(india), keep=keep, dials=self.dials)
-        rows = self.runner.query(name, sql, params)
+        sql = calls_sql(self.config, india_ids=bool(india), keep=call_keep, dials=self.dials)
+        rows = self.runner.query(name, sql, params, keep=keep)
         return [c for r in rows if (c := call_from_row(r)) is not None]
 
     def calls(self, since: datetime | None) -> list[CallRow]:

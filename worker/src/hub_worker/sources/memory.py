@@ -113,6 +113,8 @@ class InMemoryFactsSource:
     dials_enabled: bool | None = None
     fail_on: str | None = None  # name of a method that raises, to test a failing source
     calls_since: list[datetime | None] = field(default_factory=list)
+    # every calls_between read: (since, until, name, keep)
+    calls_between_log: list[tuple[datetime, datetime | None, str, int]] = field(default_factory=list)
     activity_since: list[datetime | None] = field(default_factory=list)
     lookups: list[tuple[str, ...]] = field(default_factory=list)
     dial_loads: list[tuple[tuple[str, ...], datetime]] = field(default_factory=list)
@@ -153,6 +155,18 @@ class InMemoryFactsSource:
         self._check("calls")
         self.calls_since.append(since)
         rows = [c for c in self.call_rows if since is None or c.started_at >= since]
+        return self._handed_over(rows)
+
+    def calls_between(
+        self, since: datetime, until: datetime | None, *, name: str = "calls", keep: int = 0
+    ) -> list[CallRow]:
+        """The rows `calls(since)` hands over, started before `until` when it is set; each read is
+        logged in `calls_between_log` as (since, until, name, keep)."""
+        self._check("calls")
+        self.calls_between_log.append((since, until, name, keep))
+        rows = [
+            c for c in self.call_rows if c.started_at >= since and (until is None or c.started_at < until)
+        ]
         return self._handed_over(rows)
 
     def calls_window(self, since: datetime | None) -> tuple[datetime, datetime | None]:
