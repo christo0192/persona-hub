@@ -2,7 +2,9 @@
 (design 7.12). `__main__` builds one `Service` and hands its loops to the scheduler.
 
 Loops (the table of design 7.12):
-- poller, every 5 minutes: detect transcripts and create jobs (sync.poller.poll);
+- poller, every 5 minutes: detect transcripts and create jobs (sync.poller.poll); then, with
+  HUB_CALLS_REFRESH_MIN set, the calls refresh (sync.calls_refresh): a calls-only read when a
+  fresh transcript waits for its call row, never beside a facts run (one lock for both);
 - job_runner, continuous: two slots work the queue (job_runner.JobRunner);
 - facts_sync, at the HUB_FACTS_AT times (default: on the hour in working hours), and at once on
   start when one of those times passed since the last good facts run (or there is none);
@@ -118,8 +120,10 @@ from hub_worker.sources.transcripts import TranscriptSource
 from hub_worker.stats import write_approach_stats, write_persona_stats
 from hub_worker.status_map import StatusMap
 from hub_worker.sync import poller
+from hub_worker.sync.beat import STAGE_MAX_S
+from hub_worker.sync.calls_refresh import CallsRefresher, check_settings, why_not_started
 from hub_worker.sync.facts import run_facts_sync
-from hub_worker.sync.settings import load_facts_settings, load_poller_settings
+from hub_worker.sync.settings import load_calls_refresh_settings, load_facts_settings, load_poller_settings
 from hub_worker.workdays import IST
 
 log = get_logger(__name__)
@@ -253,6 +257,33 @@ class Service:
         self.sources = sources
         self.poller_settings = load_poller_settings(env)
         self.facts_settings = load_facts_settings(env)
+        # the calls refresh (sync.calls_refresh), off unless HUB_CALLS_REFRESH_MIN is set; one lock
+        # keeps it and the fixed facts runs from overlapping
+        self.refresh_settings = load_calls_refresh_settings(env)
+        check_settings(self.refresh_settings, self.facts_settings)
+        # without a day account, or with a reserve the facts allowance cannot hold, the refresh
+        # stays off for this process and the rest of the worker starts
+        refresh_off = why_not_started(
+            self.refresh_settings,
+            facts_times=facts_times(settings),
+            facts_allowance=None if sources.bq_day is None else sources.bq_day.limit("facts"),
+        )
+        if refresh_off is not None:
+            log.error("calls refresh: off for this process. %s", refresh_off)
+        self._facts_lock = threading.Lock()
+        self.facts_lock_beat_s = 20.0  # a facts run waiting for the lock beats this often
+        self.facts_lock_beat_max_s = STAGE_MAX_S  # and for at most this long
+        self.calls_refresher: CallsRefresher | None = None
+        if self.refresh_settings.on and refresh_off is None:
+            self.calls_refresher = CallsRefresher(
+                lambda: self.connect(),
+                self.refresh_settings,
+                self.facts_settings,
+                self.poller_settings,
+                facts_times=facts_times(settings),
+                work_stop=settings.work_stop,
+                write_timeouts=Timeouts.from_settings(db, facts=True),
+            )
         self.status_map = StatusMap.load(settings.private_dir)
         self.model = model or CodexRunner(settings)
         # the weekly limit floor: one guard for every model call of this process, its state saved
@@ -434,26 +465,72 @@ class Service:
     def poll(self, ctx: LoopContext) -> None:
         """One detect poll. When the day's transcript allowance is used up the poll skips until it
         resets (00:00 IST), saying so once, and never counts as a failed tick; while the day
-        account cannot be read or saved, each poll skips (no BigQuery read runs then)."""
+        account cannot be read or saved, each poll skips (no BigQuery read runs then). Then, with
+        the calls refresh on, its turn (`_refresh_calls`, on the facts allowance), also while the
+        poll skips; an unexpected error of the poll itself skips it and propagates as before."""
         now = datetime.fromtimestamp(self._clock(), UTC)
+        paused = False
         if self._poll_paused_until is not None:
             if now < self._poll_paused_until:
-                return
-            self._poll_paused_until = None
-            log.info("transcript poll: the day's transcript allowance has reset; polling again")
+                paused = True
+            else:
+                self._poll_paused_until = None
+                log.info("transcript poll: the day's transcript allowance has reset; polling again")
+        if not paused:
+            try:
+                with self.connect() as conn:
+                    poller.poll(conn, self.sources.transcripts, self.poller_settings)
+            except TotalBytesCapExceeded as exc:
+                if exc.resets_at is None:
+                    raise
+                self._poll_paused_until = exc.resets_at
+                log.warning(
+                    "transcript poll: the day's BigQuery transcript allowance is used up; polls skip "
+                    "until %s",
+                    exc.resets_at.isoformat(),
+                )
+            except DayAccountUnavailable:
+                log.warning("transcript poll: skipped, the BigQuery day account cannot be read or saved")
+        self._refresh_calls(ctx)
+
+    def _refresh_calls(self, ctx: LoopContext | None) -> None:
+        """The calls refresh's turn in the poll tick (sync.calls_refresh): only while no fixed
+        facts run holds the facts lock (else a `fixed_run_running` skip). Never raises."""
+        refresher, source = self.calls_refresher, self.sources.facts
+        if refresher is None or source is None or not callable(getattr(source, "calls_between", None)):
+            return
+        if ctx is not None and ctx.stopping():
+            return
+        if not self._facts_lock.acquire(blocking=False):
+            refresher.skipped("fixed_run_running")
+            return
         try:
-            with self.connect() as conn:
-                poller.poll(conn, self.sources.transcripts, self.poller_settings)
-        except TotalBytesCapExceeded as exc:
-            if exc.resets_at is None:
-                raise
-            self._poll_paused_until = exc.resets_at
-            log.warning(
-                "transcript poll: the day's BigQuery transcript allowance is used up; polls skip until %s",
-                exc.resets_at.isoformat(),
-            )
-        except DayAccountUnavailable:
-            log.warning("transcript poll: skipped, the BigQuery day account cannot be read or saved")
+            account = self.sources.bq_day
+            room = None if account is None else (lambda keep: account.room("facts", keep=keep))
+            refresher.tick(source, room=room, beat=None if ctx is None else ctx.beat)
+        except Exception:
+            log.error("calls refresh: failed unexpectedly; the poll goes on", exc_info=True)
+        finally:
+            self._facts_lock.release()
+
+    def _take_facts_lock(self, ctx: LoopContext) -> bool:
+        """Wait for the facts lock (a calls refresh may hold it for one read). The wait beats the
+        loop's heartbeat for at most `facts_lock_beat_max_s` (the longest stage), then stops beating
+        so a refresh that hangs shows as a stale heartbeat; False when the worker stops first."""
+        started = time.monotonic()
+        quiet = False
+        while not self._facts_lock.acquire(timeout=self.facts_lock_beat_s):
+            if ctx.stopping():
+                return False
+            if time.monotonic() - started <= self.facts_lock_beat_max_s:
+                ctx.beat()
+            elif not quiet:
+                quiet = True
+                log.warning(
+                    "facts sync: waited %.0f s for a calls refresh to finish; no longer beating",
+                    self.facts_lock_beat_max_s,
+                )
+        return True
 
     def run_jobs(self, ctx: LoopContext) -> None:
         self.runner.tick(ctx.stopping, ctx.beat)
@@ -490,19 +567,27 @@ class Service:
         attempts = len(self.facts_backoff_s) + 1
         for attempt in range(attempts):
             try:
-                with self.connect() as conn:
-                    # the run and the re-check beat the loop's heartbeat between
-                    # their stages and batches, and while a stage waits (sync.beat)
-                    run_facts_sync(
-                        conn,
-                        source,
-                        self.status_map,
-                        self.facts_settings,
-                        timeouts=Timeouts.from_settings(self.db, facts=True),
-                        beat=ctx.beat,
-                    )
-                    ctx.beat()
-                    poller.recheck_open(conn, self.poller_settings, beat=ctx.beat)
+                # each attempt holds the facts lock (a calls refresh never runs beside it); it is
+                # released before a backoff sleep
+                if not self._take_facts_lock(ctx):
+                    log.info("facts sync: stopping while waiting for a calls refresh; not run")
+                    return
+                try:
+                    with self.connect() as conn:
+                        # the run and the re-check beat the loop's heartbeat between
+                        # their stages and batches, and while a stage waits (sync.beat)
+                        run_facts_sync(
+                            conn,
+                            source,
+                            self.status_map,
+                            self.facts_settings,
+                            timeouts=Timeouts.from_settings(self.db, facts=True),
+                            beat=ctx.beat,
+                        )
+                        ctx.beat()
+                        poller.recheck_open(conn, self.poller_settings, beat=ctx.beat)
+                finally:
+                    self._facts_lock.release()
                 self.maskers.invalidate()
                 return
             except Exception as exc:

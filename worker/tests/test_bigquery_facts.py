@@ -239,6 +239,50 @@ def test_calls_watermark_window_and_the_india_restriction() -> None:
     assert fake.runs()[-1].params["until"] == NOW
 
 
+def test_a_calls_refresh_read_names_itself_and_carries_its_reserve() -> None:
+    source, _fake, _ = make()
+    seen: list[tuple[str, int]] = []
+    query = source.runner.query
+
+    def spy(name: str, sql: str, params: Any, *, keep: int = 0) -> Any:
+        seen.append((name, keep))
+        return query(name, sql, params, keep=keep)
+
+    source.runner.query = spy  # type: ignore[method-assign]
+    since = NOW - timedelta(days=5)
+    source.calls_between(since, None, name="calls_refresh", keep=7 * GB)
+    source.calls(since)
+    assert seen == [("calls_refresh", 7 * GB), ("calls", 0)]
+    assert set(source.query_stats()["per_query"]) == {"calls_refresh", "calls"}
+
+
+def test_a_calls_read_with_a_timeout_gives_it_to_the_dry_run_and_the_query() -> None:
+    source, fake, _ = make()
+    source.calls_between(NOW - timedelta(days=5), None, name="calls_refresh", keep=GB, timeout_s=600.0)
+    assert [(c.kind, c.timeout_s) for c in fake.calls] == [("dry", 600.0), ("run", 600.0)]
+    source.calls(NOW - timedelta(days=5))  # a fixed run's read keeps the client's own limit
+    assert [c.timeout_s for c in fake.calls[2:]] == [None, None]
+
+
+def test_primed_india_ids_spare_the_leads_view_scan() -> None:
+    source, fake, _ = make()
+    cfg = config()
+    assert source.known_india() is None
+    assert source.prime_india(["300001", "", "300002"]) is True
+    assert source.known_india() == {"300001", "300002"}
+    source.calls_between(NOW - timedelta(days=5), None, name="calls_refresh")
+    run = fake.runs()[-1]
+    assert "IN UNNEST(@india)" in run.sql and cfg.leads not in run.sql
+    assert sorted(run.params["india"]) == ["300001", "300002"]
+    # a leads read in this process already knows them: priming changes nothing
+    fresh, fresh_fake, world = make()
+    world.rows["leads"] = []
+    fresh.leads()
+    assert fresh.prime_india(["999999"]) is False
+    fresh.calls(NOW - timedelta(days=5))
+    assert fresh_fake.runs()[-1].params["india"] == []
+
+
 def test_byte_caps_apply_to_every_source_query() -> None:
     source, fake, _ = make(dry_bytes=6 * GB)
     with pytest.raises(BytesCapExceeded):

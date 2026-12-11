@@ -23,6 +23,10 @@ Rules:
   sweep, which may use it. A text fetch that would not is refused (`PollReserveRefusal`, with
   `resets_at`) WITHOUT marking the kind spent, and from then on every text fetch of that IST day
   is refused without a dry run (kept in memory; one log line per day says so).
+- The facts reserve works the same way on the `facts` allowance: a calls refresh (sync.calls_refresh)
+  must leave HUB_CALLS_REFRESH_RUN_RESERVE_BYTES for every fixed facts run still due today and one
+  more; one that would not is refused without marking the allowance spent, so the fixed facts runs
+  (which keep nothing) go on, and calls refreshes stop until midnight IST.
 - While a query runs, its dry-run bytes are held against the allowance, so two threads cannot
   both take the last gap. When it ends, what BigQuery billed (or processed, if larger) counts.
 - The count survives a restart: after every query that used bytes (and after a refusal) the day
@@ -331,9 +335,26 @@ class DayAccount:
     def _keep_refusal(self, kind: str, day: date, name: str, keep: int, text: str) -> PollReserveRefusal:
         """A read that must leave `keep` bytes found no room above it: such reads stop for the
         rest of the day (one log line per day says so); the allowance is NOT marked spent, so
-        the reads that may use the reserve (detect polls, the sweep) go on. Call with `_lock`
-        held."""
+        the reads that may use the reserve go on (transcripts: detect polls and the sweep; facts:
+        the fixed facts runs). Call with `_lock` held."""
         self._keep_stopped[kind] = day
+        nxt = day + timedelta(days=1)
+        if kind == FACTS:
+            if self._keep_logged[kind] != day:
+                self._keep_logged[kind] = day
+                log.warning(
+                    "BigQuery day account: a calls refresh would leave less than the reserve of %s for "
+                    "today's remaining facts runs (HUB_CALLS_REFRESH_RUN_RESERVE_BYTES; %s of %s of the "
+                    "facts allowance used today); calls refreshes wait until 00:00 IST, the facts runs go on",
+                    gb(keep), gb(self._used[kind]), gb(self._limits[kind]),
+                )  # fmt: skip
+            return PollReserveRefusal(
+                f"{name}: {text} the reserve of {keep} for today's remaining facts runs "
+                f"(HUB_CALLS_REFRESH_RUN_RESERVE_BYTES) of the day's {kind} allowance of "
+                f"{self._limits[kind]}; calls refreshes stop until 00:00 {self._zone_name(nxt)} on "
+                f"{nxt.isoformat()}, the facts runs go on",
+                resets_at=self.resets_at(day),
+            )
         if self._keep_logged[kind] != day:
             self._keep_logged[kind] = day
             log.warning(
@@ -342,7 +363,6 @@ class DayAccount:
                 "until 00:00 IST, detect polls and the sweep go on",
                 gb(keep), kind, gb(self._used[kind]), gb(self._limits[kind]),
             )  # fmt: skip
-        nxt = day + timedelta(days=1)
         return PollReserveRefusal(
             f"{name}: {text} the poll reserve of {keep} (HUB_BQ_POLL_RESERVE_BYTES) of the day's {kind} "
             f"allowance of {self._limits[kind]}; text fetches stop until 00:00 {self._zone_name(nxt)} on "

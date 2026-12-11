@@ -1,4 +1,5 @@
-"""Settings for the transcript poller and the facts sync, read like `hub_worker.config`."""
+"""Settings for the transcript poller, the facts sync and the calls refresh, read like
+`hub_worker.config`."""
 
 from __future__ import annotations
 
@@ -7,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 
-from hub_worker.config import _float, _int
+from hub_worker.config import ConfigError, _float, _get, _int
 from hub_worker.db_size import DbSizeSettings, load_db_size_settings
 
 
@@ -94,4 +95,50 @@ def load_facts_settings(env: Mapping[str, str] | None = None) -> FactsSettings:
         pod_map_guard_ratio=_float(env, "HUB_POD_MAP_GUARD_RATIO", 0.8, 0.0, 1.0),
         pod_map_guard_min=_int(env, "HUB_POD_MAP_GUARD_MIN", 50, 0, 100_000),
         pod_map_max_pods=_int(env, "HUB_POD_MAP_MAX_PODS", 40, 1, 500),
+    )
+
+
+# HUB_CALLS_REFRESH_MIN: 0 (off), or this many minutes and more
+CALLS_REFRESH_MIN_ON = 10
+CALLS_REFRESH_MIN_MAX = 180
+
+
+@dataclass(frozen=True)
+class CallsRefreshSettings:
+    """The calls refresh (sync.calls_refresh): a calls-only read inside the poll tick when a fresh
+    transcript waits for its call row."""
+
+    # minimum minutes between calls reads, the fixed facts runs counted; 0 switches it off (nothing
+    # is read or written)
+    gap_min: int = 0
+    # most refresh reads per IST day
+    day_max_reads: int = 48
+    # the facts allowance kept back per fixed facts run still due today (and one spare run)
+    run_reserve_bytes: int = 4_500_000_000
+    # off: refreshes write the kept calls only and leave the dials to the fixed runs
+    dials: bool = True
+
+    @property
+    def on(self) -> bool:
+        return self.gap_min > 0
+
+
+def load_calls_refresh_settings(env: Mapping[str, str] | None = None) -> CallsRefreshSettings:
+    env = os.environ if env is None else env
+    gap = _int(env, "HUB_CALLS_REFRESH_MIN", 0, 0, CALLS_REFRESH_MIN_MAX)
+    if 0 < gap < CALLS_REFRESH_MIN_ON:
+        raise ConfigError(
+            f"HUB_CALLS_REFRESH_MIN must be 0 (off) or between {CALLS_REFRESH_MIN_ON} and "
+            f"{CALLS_REFRESH_MIN_MAX}, got {gap}"
+        )
+    dials = (_get(env, "HUB_CALLS_REFRESH_DIALS", "on") or "on").lower()
+    if dials not in ("on", "off"):
+        raise ConfigError(f"HUB_CALLS_REFRESH_DIALS must be on or off, got {dials!r}")
+    return CallsRefreshSettings(
+        gap_min=gap,
+        day_max_reads=_int(env, "HUB_CALLS_REFRESH_DAY_MAX_READS", 48, 1, 200),
+        run_reserve_bytes=_int(
+            env, "HUB_CALLS_REFRESH_RUN_RESERVE_BYTES", 4_500_000_000, 1_000_000_000, 50_000_000_000
+        ),
+        dials=dials == "on",
     )

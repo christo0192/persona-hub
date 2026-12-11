@@ -6,6 +6,7 @@ Every name and figure is invented."""
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from hub_worker.sources.bq_day import (
 from hub_worker.sources.bq_runner import (
     BigQueryRunner,
     DayAccountUnavailable,
+    PollReserveRefusal,
     SourceTransientError,
     TotalBytesCapExceeded,
     stats_summary,
@@ -131,6 +133,24 @@ def test_a_spent_kind_refuses_everything_after_without_a_dry_run() -> None:
     assert len(fake.calls) == before
     assert "HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES" in str(e.value)
     assert [s.refused for s in r.take_stats()][-2:] == ["would pass the total cap", "total cap reached"]
+
+
+def test_a_calls_refresh_never_reads_into_the_facts_runs_reserve(caplog) -> None:
+    acct = account(facts=10 * GB)
+    fake = FakeBigQuery(dry_bytes=2 * GB)
+    r = runner(fake, acct, "facts", per_query=5 * GB)
+    r.query("calls_refresh", "SELECT 1", keep=7 * GB)  # 0 + 2 leaves 8 above a reserve of 7
+    assert acct.room("facts", keep=7 * GB) == GB
+    with caplog.at_level(logging.WARNING), pytest.raises(PollReserveRefusal) as e:
+        r.query("calls_refresh", "SELECT 1", keep=7 * GB)  # 2 + 2 would leave 6 of a reserve of 7
+    assert "calls refresh" in str(e.value) and "HUB_CALLS_REFRESH_RUN_RESERVE_BYTES" in str(e.value)
+    assert "facts runs go on" in caplog.text
+    assert acct.snapshot().spent["facts"] is False  # refused, not spent: the fixed runs go on
+    r.query("calls", "SELECT 1")  # a fixed run's read, keep 0
+    assert acct.used("facts") == 4 * GB
+    # calls refreshes stay stopped for the day once refused
+    with pytest.raises(PollReserveRefusal):
+        r.query("calls_refresh", "SELECT 1", keep=GB)
 
 
 def test_billed_bytes_count_and_a_failed_run_counts_nothing() -> None:
