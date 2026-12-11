@@ -178,7 +178,7 @@ The lists and tables under the stat band. Not logged. Shares the `home` limit.
   "persona_mix": [{"code": "P03", "leads": 18}, {"code": null, "leads": 4}],
   "top_objections": [{"theme": "OBJ_C02", "leads": 7}],
   "by_status": [{"bucket": "fu", "status": "Follow up", "leads": 11}],
-  "by_owner": [{"person_id": 7, "name": "...", "pod": "...", "leads": 40, "my_leads": 31,
+  "by_owner": [{"person_id": 7, "name": "...", "pod": "...", "leads": 40, "my_leads": 31, "dcd": 9,
                 "calls_today": 6, "promises_due": 2, "going_quiet": 3, "ready_to_enrol": 1,
                 "enrolled": 2, "enrolled_this_month": 1, "calls": 96}],
   "by_pod": [{"pod": "...", "owners": 9, "leads": 400, "...": "same counts as by_owner"}]
@@ -192,6 +192,10 @@ The lists and tables under the stat band. Not logged. Shares the `home` limit.
   and themselves; `person_id` null is the unmatched-owner row for leadership). Up to 500 rows.
 - `by_pod`: leadership and admin only, else null. Up to 200 rows.
 - `enrolled_this_month` counts enrolled leads with a sale date from `month_start` to today (IST).
+- `dcd` (20261220002700) counts the row's leads in the `dcd` status bucket (Discovery call done),
+  on the same base as `leads` and `my_leads`: in scope and not removed, whatever their stage or
+  enrolment. A row's `dcd` equals the `list_leads` total for the same caller with
+  `buckets: ["dcd"]` and that row's `pa` or `pod`. Older servers leave the key out.
 
 ### `lead_filter_options(p_pod text default null)`
 

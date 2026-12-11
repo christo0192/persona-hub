@@ -41,6 +41,10 @@
 .tw.virt{overflow:auto}
 .tw.virt thead th{position:sticky;top:0;z-index:1;background:var(--s1)}
 .dt tr.vpad>td{padding:0;border:0}
+/* Home's pods and PAs tables: a header of two or more words may take two lines when the card is
+   narrow (1024 wide, or a brief open beside the PAs), so every figure fits without a sideways
+   scroll; with room, the table keeps each header on one line */
+.dt thead th.c-wrap{white-space:normal}
 .tfoot a{font-weight:500}
 .btn[disabled]{opacity:.55;cursor:not-allowed;transform:none}
 .card-b.muted,p.card-b{padding:4px var(--pad) var(--pad)}

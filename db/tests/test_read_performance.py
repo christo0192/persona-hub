@@ -14,7 +14,8 @@ Proof in three parts:
 
 The same before-and-after snapshot also checks 20261218002500_formatted_date_filter on the dev
 seed: with no date filter every read is identical, apart from the two keys it adds to
-lead_filter_options.
+lead_filter_options. And 20261220002700_home_dcd on generated data: every read is identical apart
+from the dcd count it adds to the by_owner and by_pod rows of home_breakdown.
 """
 
 from __future__ import annotations
@@ -311,6 +312,41 @@ def test_formatted_date_changes_no_read_on_the_seed(seeded_formatted):
     assert_same(before, after)
     assert len(before) > 200
     assert rows_walked(before, " list pages ") > 5_000
+
+
+# 20261220002700_home_dcd: every read is the same as before, apart from the dcd count it adds to each
+# by_owner and by_pod row of home_breakdown (generated data: unmatched owners, several pods).
+HOME_DCD = "20261220002700_home_dcd.sql"
+
+
+@pytest.fixture(scope="module")
+def generated_home_dcd(server):
+    return before_after(server, f"hub_test_{os.getpid()}_perf_dcd", fill_generated, HOME_DCD)
+
+
+def test_home_dcd_changes_no_read_but_the_new_count(generated_home_dcd):
+    before, after = generated_home_dcd
+    homes = [k for k in after if k.endswith(" home_breakdown")]
+    assert len(homes) == len(loadbench.ROLES)
+    tables = counted = 0
+    for k in homes:
+        stripped = dict(after[k])
+        for table in ("by_owner", "by_pod"):
+            if after[k][table] is None:
+                assert before[k][table] is None, k
+                continue
+            tables += 1
+            for row_before, row_after in zip(before[k][table], after[k][table], strict=True):
+                assert set(row_after) - set(row_before) == {"dcd"}, k
+                assert 0 <= row_after["dcd"] <= row_after["my_leads"], k
+                counted += row_after["dcd"]
+            stripped[table] = [{f: v for f, v in r.items() if f != "dcd"} for r in after[k][table]]
+            role = k.removesuffix(" home_breakdown")
+            assert sum(r["dcd"] for r in after[k][table]) == after[f"{role} home_counts"]["by_bucket"]["dcd"], k
+        after = {**after, k: stripped}
+    assert tables >= 5 and counted > 0
+    assert_same(before, after)
+    assert len(before) > 200
 
 
 @pytest.mark.parametrize("role", ["leadership", "manager"])

@@ -226,6 +226,32 @@ test.describe("Working leads from Home", () => {
     });
   }
 
+  test('leadership: a pod\'s "DCD" number opens Leads with that pod and Discovery call done, and that many leads', async ({ page }) => {
+    // the pod and its figure come from the API for the same user, never fixed values
+    const b = await rpcAs<{ by_pod: { pod: string | null; dcd?: number }[] | null }>(USERS.leadership, "home_breakdown");
+    const row = (b.by_pod ?? []).find((r): r is { pod: string; dcd: number } => !!r.pod && (r.dcd ?? 0) > 0);
+    expect(row, "the seed gives some pod leads in Discovery call done").toBeTruthy();
+    const pod = row!.pod;
+    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    await open(page, "leadership", "/");
+    const t = page.getByTestId("pods-table");
+    await expect(t.getByRole("columnheader", { name: "Discovery call done" })).toHaveText("DCD");
+    const heads = await t.locator("thead th").allTextContents();
+    expect(heads.indexOf("DCD")).toBe(heads.indexOf("Ready to enrol") - 1);
+    const link = t.getByRole("link", { name: new RegExp(`^[\\d,]+ leads in Discovery call done in ${esc(pod)}$`) });
+    const n = Number((await link.textContent())?.replace(/,/g, ""));
+    expect(n).toBeGreaterThan(0);
+    const req = page.waitForRequest(isList);
+    await link.click();
+    await expect(page).toHaveURL(new RegExp(`/leads\\?${esc(new URLSearchParams({ buckets: "dcd", pod }).toString())}(&|$)`));
+    expect((await req).postDataJSON().p_filters).toEqual({ buckets: ["dcd"], pod });
+    await expect(page.getByRole("button", { name: /^Lead status:/ })).toHaveText("Lead status: Discovery call done");
+    await expect(page.getByTestId("match-line")).toHaveText(new RegExp(`^${fmt(n)} leads? match`), { timeout: 20_000 });
+    await expect(async () => {
+      expect((await listAs("leadership", { buckets: ["dcd"], pod })).total).toBe(n);
+    }).toPass({ timeout: 20_000 });
+  });
+
   test("an old /my-leads link opens Leads with its filters kept, and Back does not bounce", async ({ page }) => {
     await open(page, "pa", "/");
     await expect(page.getByTestId("home-pa")).toBeVisible();

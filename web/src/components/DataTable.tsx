@@ -28,6 +28,8 @@ export interface Column<T> {
   sortKey?: string;
   /** Help text shown on hover over the header. */
   title?: string;
+  /** The header's accessible name when the visible header is short (an abbreviation). */
+  ariaLabel?: string;
 }
 
 export interface TableFooter {
@@ -47,6 +49,7 @@ interface Meta {
   hideHeader?: boolean;
   sortKey?: string;
   title?: string;
+  ariaLabel?: string;
   label: string;
 }
 
@@ -84,7 +87,7 @@ export function DataTable<T>({
         id: c.id,
         header: c.header,
         cell: (ctx) => c.cell(ctx.row.original),
-        meta: { num: c.num, className: c.className, hideHeader: c.hideHeader, sortKey: c.sortKey, title: c.title, label: c.header } satisfies Meta,
+        meta: { num: c.num, className: c.className, hideHeader: c.hideHeader, sortKey: c.sortKey, title: c.title, ariaLabel: c.ariaLabel, label: c.header } satisfies Meta,
       })),
     [columns],
   );
@@ -136,6 +139,7 @@ export function DataTable<T>({
                       scope="col"
                       className={cls(m)}
                       title={m.title}
+                      aria-label={m.ariaLabel}
                       aria-sort={on ? (sort.dir === "asc" ? "ascending" : "descending") : undefined}
                     >
                       {m.sortKey && onSort ? (
