@@ -6,7 +6,7 @@ disagree, the SQL wins and this file is wrong: fix it in the same change.
 
 Migrations covered: `20261202000300` (helpers and hooks), `20261202000400` (lead functions),
 `20261202000500` (first admin functions), `20261203000700` (app support), `20261213002000` (lead chat),
-`20261218002500` (formatted date filter).
+`20261218002500` (formatted date filter), `20261219002600` (export to Excel).
 
 ## How to call
 
@@ -47,7 +47,7 @@ A refused call writes nothing: no rate count, no log row, no change.
 
 | action | limit | functions |
 |---|---|---|
-| `list` | 600 | `list_leads` |
+| `list` | 600 | `list_leads`, `export_leads_page` (each page of an export counts as one list page) |
 | `search` | 300 | `search_leads` |
 | `home` | 600 | `home_counts`, `home_breakdown` |
 | `open` | 300 | `open_lead`, `lead_activity`, `call_card` (shared) |
@@ -61,6 +61,7 @@ A refused call writes nothing: no rate count, no log row, no change.
 | `chat` | 10 | `chat_ask` (a refused ask counts too, and so does a retry of the same ask: the limit is checked before the client key) |
 | `chat_poll` | 1200 | `chat_poll` |
 | `chat_read` | 300 | `chat_open`, `chat_clear` (shared) |
+| `export` | 20 | `export_leads_start`, `export_lead_start` (shared; a start over the cap is an answer, not an error, so it counts) |
 
 ## Scope
 
@@ -1094,9 +1095,120 @@ and `map_state`; it has no view on the pod decisions or on the switch. In pod mo
 the lead table gives any lead written with another manager its owner's team manager. The nightly
 `worker.access_check()` writes the pod rule out again in pod mode.
 
+## Export to Excel (20261219002600)
+
+The browser builds the workbook; the database hands it the data through the functions below, with
+the same scope and filters as every other read. A file never exists on any server.
+
+**Who may export.** The flag `export_roles` (default `["pa", "manager", "leadership", "admin"]`)
+names the roles that may; `[]` switches export off for everyone at once. It is read on every call,
+pages included: a role taken out of it mid-export gets `not_authorised` on its next page. Each
+caller exports only their own scope.
+
+**Cap.** The flag `export_max_rows` (default 100000; a missing or malformed value counts as the
+default) is the most leads one leads export may hold. Above it the export does not start; a run
+keeps the cap it started with and never sends more leads than that.
+
+**Audit.** One access-log row per export, action `export`, written at the start (so a cancelled or
+failed export is still on record): for a leads export `lead_id` null, `rows_returned` the leads
+counted at the start and `filters` `{kind: "leads", export_id, filters, sort, today, total, cap}`
+(`cap` is the most the run can ever send); for a lead export `lead_id` set, `rows_returned` 1 and
+`filters` `{kind: "lead", export_id}`. Pages write no log row, with one exception: when a leads run
+ends having sent a different number of leads than it counted at the start, a closing row records
+the final count. Closing row: action `export`, `lead_id` null, `rows_returned` the leads sent,
+`filters` `{kind: "leads", export_id, stage, sent, planned, cap, more_exist}` with the start row's
+`export_id`. `stage` is `finished` when the page that ends the run writes it, or `expired` for a run
+that stopped early (cancelled, closed tab): such a run is settled once its 30 minutes are over, by
+the next export start of anyone, and always before the run is deleted; until then the run holds the
+count, and nothing more can leave an expired run (a page still running when it was settled is
+refused). Asking for the finished run's last page again writes another `finished` row only when it
+raises the count; the latest closing row of a run holds its count. No closing row when the count
+is unchanged.
+
+What the count guarantees: it is the number of leads the caller's file holds when every answer
+arrived, and never less than that. A page asked for again adds only the leads beyond the lost
+answer's count, so in one rare case the log counts fewer leads than were served: a lead in that
+page's range stopped matching while another started, in the seconds between the lost answer and
+the repeat; both were served and they are counted once. Both are leads of the caller's scope that
+`list_leads` would show the caller. A lead export's row is never merged with any other row (the once-a-day merging of the call
+list's rows applies to `list` rows only); the lead export's data then comes from `open_lead` and
+`lead_activity`, which write their own rows as always. The admin access log shows `export` rows as
+"Exported".
+
+**Runs.** A start opens a run (`private.export_run`, not readable by the app): who, the filters as
+sent (checked again on every page) and the sort, the IST day at start, the leads counted
+(`planned`) and the cap. Each start deletes every run older than 2 days, anyone's. A run is the
+caller's own: another user's run, or an unknown
+id, is `not_found`. It expires 30 minutes after its start (`invalid_state`, detail
+`export_expired`: say "The export took too long and stopped. Export again.").
+
+### `export_leads_start(p_filters jsonb default '{}', p_sort text default 'priority')`
+
+Rate `export`. Filters and sort exactly as `list_leads` (the same keys, including the formatted-date
+keys, and the same `invalid_filter` details and `invalid_sort`); `null` means the default.
+
+- Within the cap: `{ok: true, export_id, total, cap, today, generated_at, page_size: 2000}`.
+  `today` is the IST day the run is pinned to: every page computes the to-do state and the
+  formatted-date months with it, so an export that runs past midnight (or past the 1st of a month)
+  keeps the window and stages it started with. `generated_at` is the server's time of the start
+  (use it as "Exported at", never the browser clock).
+- Over the cap: `{ok: false, reason: "too_many_rows", total, cap, today}`; no run, no log row.
+  Tell the user the count and the cap and to narrow the filters; do not offer a retry.
+
+### `export_leads_page(p_export_id uuid, p_after text default null)`
+
+Rate `list`. The run's next page: at most 2,000 leads, **in lead-id order** (not the chosen sort),
+read with the run's stored filters and day, and the caller's scope and access as they are now
+(checked on every page: a user disabled mid-export gets `not_authorised`; a lead that left the
+caller's scope since the start is simply not sent).
+
+- `p_after` is `null` for the first page, then the previous page's `next_after`. Sending the
+  previous page's `p_after` again (its answer was lost) returns that page's whole lead-id range again
+  (`repeated: true`): every lead in it that matches now, up to and including the page's last lead,
+  so a lead that started to match inside the range is in the repeat and none of the page's leads is
+  skipped. Use the repeat's rows in place of the lost answer. `sent` grows by the leads beyond the
+  lost answer's count and never goes down; its `next_after` continues the run after the same lead
+  (unless the cap cut the range: then the run is done with `more_exist`). The page that finished
+  the run is served again the same way (its whole range, bounded by the cap); the run stays
+  finished and `next_after` stays null. The last page may be asked for again as often as the `list`
+  rate allows. Anything else is `invalid_cursor`: a run moves forward only.
+- Returns `{rows, next_after, sent, planned, cap, more_exist, repeated}`. `next_after` is null when
+  the run is done; after that every page is empty. `sent` is the leads this run has sent so far
+  (the server's own count, the one the audit records; count the file's leads from the rows), `planned` the leads counted at start, `cap` the run's cap. A run goes on
+  until no matching lead is left, so `sent` can end above `planned` (leads that started to match
+  during the export, after the position reached) or below it (leads that left the caller's scope
+  or the filters); state both numbers in the file. A lead that starts to match before the position
+  already reached is not sent (the run moves forward only). `more_exist` is true only when the cap
+  stopped the run while more leads matched (a page with no room left under the cap returns no rows
+  and says so): the file then lacks the last ones by lead id; say so and
+  suggest narrowing the filters.
+- Each row: `lead_id, entry_date, role_domain, experience_band, city, persona_code,
+  persona_suggested, lead_status, status_bucket, enrolled, prior_customer, todo_state,
+  promise_due, followup_on, last_call_at, calls, connected_calls, owner_name, pod, sort_key`.
+  Every field except `sort_key` has the meaning and value it has in a `list_leads` row (computed
+  with the run's day; `promise_due` is set only while `todo_state` is a promise stage). `sort_key`
+  is the key `list_leads` orders by for the run's sort, whose ties `list_leads` breaks by `lead_id`
+  in the database's collation. The pages arrive in exactly that lead-id order, so keep the rows in
+  arrival order and sort them by `sort_key` alone with a stable sort to get the table's order; never
+  compare lead ids in the browser (its string order is not the database's collation). Like `list_leads`, no column is
+  withheld by role; the browser applies the table's column rule (no PA or pod for an advisor, PA
+  for a manager, both for leadership and admin). No quotes, no lead names or contacts.
+
+### `export_lead_start(p_lead_id text)`
+
+Rate `export`. A lead outside the caller's scope (or unknown, or removed) is `not_found`; a
+malformed id `invalid_argument` (`lead_id`). Returns `{export_id, today, generated_at}`. The lead's
+data then comes from `open_lead` and every page of `lead_activity`.
+
+### Deploy and rollback
+
+Database first, then the web (its buttons call these functions). Roll back the web first, then the
+down migration, which drops the functions, the run table, the two flags and the rate action and keeps
+the access-log rows. Export can be switched off at once, without a deploy, by setting `export_roles` to `[]`.
+
 ## Not built yet
 
-Export for users. The nightly job fills `app.persona_stat` and `app.approach_stat` (in the dev
+The nightly job fills `app.persona_stat` and `app.approach_stat` (in the dev
 stack the seed fills them with invented numbers); `approach_stat` stays empty until the analysis
 writes approach codes.
 

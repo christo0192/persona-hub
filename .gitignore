@@ -13,6 +13,7 @@ private/
 # data: no lead data, transcripts or exports in this repo
 data/
 *.csv
+*.xlsx
 *.parquet
 *.duckdb
 *.jsonl

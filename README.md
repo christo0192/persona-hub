@@ -1101,7 +1101,6 @@ Not built yet:
 - The real facts source and the importer for the earlier analysis are built but have not been
   run against the hosted database; the transcript source has not been run against the real
   table. No CRM activity source is configured yet.
-- Export for users (`access_log` accepts the action `export`; there is no export function).
 - The nightly export of the app-owned tables to BigQuery is built and tested against a fake
   client but has **never run**: it needs a key that may write the results dataset, which no
   account of this project has, and destinations in `sources.json`.
