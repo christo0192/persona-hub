@@ -578,29 +578,31 @@ export async function buildLeadExport(a: LeadExportArgs): Promise<{ blob: Blob; 
 }
 
 /**
- * Reads the lead through the page's query: the page's copy when it is under a minute old (an export
- * right after opening reads once), else a fresh api.open_lead, which also refreshes the page. The
- * time of the read is the one the data was fetched at.
+ * The lead for the export, apart from the page's query: the page's copy when it is under a minute
+ * old and not marked out of date (an export right after opening reads once), else its own
+ * api.open_lead, stopped only by the export's Cancel. That read is never written into the page's
+ * cache, so the page does not re-render from it, and nothing the page does (a promise mark
+ * refreshing its query) can stop it. The time is the one the data was read at.
  */
-export async function readLeadThroughCache(qc: QueryClient, leadId: string): Promise<LeadRead> {
+export async function readLeadForExport(qc: QueryClient, leadId: string, signal?: AbortSignal, now: number = Date.now()): Promise<LeadRead> {
   const key = ["open_lead", leadId] as const;
-  const data = await qc.fetchQuery<OpenLead>({
-    queryKey: key,
-    queryFn: ({ signal }) => api.open_lead({ p_lead_id: leadId }, { signal }),
-    staleTime: LEAD_FRESH_MS,
-  });
-  const at = qc.getQueryState(key)?.dataUpdatedAt;
-  return { data, readAt: new Date(at || Date.now()).toISOString() };
+  const cached = qc.getQueryData<OpenLead>(key);
+  const state = qc.getQueryState(key);
+  if (cached && state && !state.isInvalidated && state.dataUpdatedAt > 0 && now - state.dataUpdatedAt < LEAD_FRESH_MS) {
+    return { data: cached, readAt: new Date(state.dataUpdatedAt).toISOString() };
+  }
+  const data = await api.open_lead({ p_lead_id: leadId }, { signal });
+  return { data, readAt: new Date().toISOString() };
 }
 
-/** The button's entry point: names and labels, then exportLead with the lead read through the page's query. */
+/** The button's entry point: names and labels, then exportLead with the lead read for the export. */
 export async function exportLeadFromPage(a: { qc: QueryClient; me: Me; leadId: string } & ExportControl): Promise<ExportOutcome> {
   const { names, labels, freshness } = await lookups(a.qc, { labels: true });
   if (a.signal?.aborted) throw cancelled();
   return exportLead({
     me: a.me,
     leadId: a.leadId,
-    load: () => readLeadThroughCache(a.qc, a.leadId),
+    load: (signal) => readLeadForExport(a.qc, a.leadId, signal),
     names,
     labels,
     freshness,

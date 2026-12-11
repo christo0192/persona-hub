@@ -58,9 +58,28 @@ const COLUMNS: Record<Role, string[]> = {
 const WORKING = { buckets: ["dcd", "fu", "int", "ni"] };
 const WORKING_URL = "/leads?buckets=dcd&buckets=fu&buckets=int&buckets=ni&sort=last_call";
 
-async function download(page: Page, button: ReturnType<Page["getByRole"]>): Promise<Download> {
-  const [d] = await Promise.all([page.waitForEvent("download", { timeout: 60_000 }), button.click()]);
-  return d;
+/** The status words while an export runs, and once it has saved its file. */
+const RUNNING_OR_SAVED = /^(Starting the export|Exporting |Preparing the file|Building the file|Downloaded )/;
+
+/**
+ * Clicks the scope's export button and waits for the file. When the export ends without one, the
+ * status line says why: the test fails at once with those words instead of waiting out the timeout.
+ */
+async function download(page: Page, scope: "leads" | "lead"): Promise<Download> {
+  const status = page.getByTestId(`export-${scope}-status`);
+  const saved = page.waitForEvent("download", { timeout: 60_000 });
+  const failed = status
+    .filter({ hasText: /\S/, hasNotText: RUNNING_OR_SAVED })
+    .waitFor({ timeout: 60_000 })
+    .then(async (): Promise<Download> => {
+      throw new Error(`The ${scope} export ended without a file: "${await status.innerText()}"`);
+    });
+  // whichever of the two loses the race still settles later (a timeout, or the page closing):
+  // mark both as handled so the loser never surfaces as an unhandled rejection in another test
+  saved.catch(() => undefined);
+  failed.catch(() => undefined);
+  await exportButton(page, scope).click();
+  return Promise.race([saved, failed]);
 }
 
 function exportButton(page: Page, scope: "leads" | "lead") {
@@ -78,14 +97,28 @@ async function hold(page: Page, fn: string) {
   return release;
 }
 
-/** The PA's lead with the most on it, served as the full invented lead (as lead-tabs.spec.ts does). */
+/**
+ * The PA's lead served as the full invented lead (as lead-tabs.spec.ts does), except its first
+ * activity page: that stays the server's own, because the export goes on to read the next pages
+ * with its cursor, and the server refuses a cursor it did not issue.
+ */
 async function worstLeadFor(page: Page, edit?: (w: ReturnType<typeof worstLead>) => void) {
   await page.route(/\/rest\/v1\/rpc\/open_lead$/, async (route) => {
     const response = await route.fetch();
-    const real = (await response.json()) as { lead: { lead_id: string; owner_person_id: number | null; manager_person_id: number | null } };
+    const real = (await response.json()) as {
+      lead: { lead_id: string; owner_person_id: number | null; manager_person_id: number | null };
+      activity: ReturnType<typeof worstLead>["activity"];
+    };
     const w = worstLead();
     edit?.(w);
-    await route.fulfill({ response, json: { ...w, lead: { ...w.lead, lead_id: real.lead.lead_id, owner_person_id: real.lead.owner_person_id, manager_person_id: real.lead.manager_person_id } } });
+    await route.fulfill({
+      response,
+      json: {
+        ...w,
+        activity: real.activity,
+        lead: { ...w.lead, lead_id: real.lead.lead_id, owner_person_id: real.lead.owner_person_id, manager_person_id: real.lead.manager_person_id },
+      },
+    });
   });
 }
 
@@ -102,7 +135,7 @@ for (const role of ["pa", "manager", "leadership"] as const) {
     expect(want.total, "the seed gives the person working leads").toBeGreaterThan(0);
     await signIn(page, USERS[role], WORKING_URL);
     await expect(page.getByTestId("leads-table")).toBeVisible();
-    const d = await download(page, exportButton(page, "leads"));
+    const d = await download(page, "leads");
     expect(d.suggestedFilename()).toMatch(/^Persona Hub leads \d{4}-\d{2}-\d{2} \d{2}-\d{2} IST\.xlsx$/);
     await expect(page.getByTestId("export-leads-status")).toContainText("Downloaded");
     const book = readXlsxFile(await d.path());
@@ -138,7 +171,7 @@ test("a lead: every sheet, each objection once with the page's result, formula-l
   await signIn(page, USERS.pa, `/leads/${leadId}?tab=objections`);
   await expect(page.getByTestId("objection-row").first()).toBeVisible();
   const pageResults = await page.locator("[data-testid=objection-row] td:first-child").allInnerTexts();
-  const d = await download(page, exportButton(page, "lead"));
+  const d = await download(page, "lead");
   expect(d.suggestedFilename()).toMatch(new RegExp(`^Persona Hub lead ${leadId.replace(/[^A-Za-z0-9]/g, "\\$&")} \\d{4}-\\d{2}-\\d{2}\\.xlsx$`));
   const book = readXlsxFile(await d.path());
   expect(book.sheets.map((s) => s.name)).toEqual(LEAD_SHEETS);
@@ -180,7 +213,7 @@ test("each export writes one Exported row to the access log", async ({ page }) =
   await expect(page.getByTestId("match-line")).not.toHaveText("");
   // the run this test starts, by the id its start returned (other tests export as the same person in parallel)
   const started = page.waitForResponse((r) => /\/rest\/v1\/rpc\/export_leads_start$/.test(r.url()) && r.request().method() === "POST");
-  await download(page, exportButton(page, "leads"));
+  await download(page, "leads");
   const start = (await (await started).json()) as { ok: boolean; export_id?: string };
   expect(start.ok).toBe(true);
   expect(start.export_id).toBeTruthy();
@@ -249,7 +282,7 @@ for (const scope of ["leads", "lead"] as const) {
     const status = page.getByTestId(`export-${scope}-status`);
 
     // finished: "Downloaded Persona Hub ... .xlsx (N leads)" beside the button
-    await download(page, exportButton(page, scope));
+    await download(page, scope);
     await expect(status).toContainText("Downloaded");
     await noClipping(page, `${scope} downloaded`);
 

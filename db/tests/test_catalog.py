@@ -211,10 +211,12 @@ def test_formatted_date_helpers_are_declared_as_designed(su):
 
 
 # 20261219002600_exports: the export helpers. The filter check and the role switch raise, so they are
-# stable; the row source is plain SQL without settings (so the planner inlines it), stable.
+# stable; the settle step writes (closing rows, prune), volatile; the row source is plain SQL without
+# settings (so the planner inlines it), stable.
 EXPORT_HELPERS = {
     "private.lead_list_filters(jsonb)": ("s", "plpgsql", ['search_path=""']),
     "private.export_allowed(private.access_ctx)": ("s", "plpgsql", ['search_path=""']),
+    "private.export_settle(timestamp with time zone)": ("v", "plpgsql", ['search_path=""']),
     "private.export_lead_rows(private.access_ctx,text[],text[],text[],text,text[],boolean,boolean,bigint,text,"
     "date,date,boolean,date,text,text,text)": ("s", "sql", None),
 }
@@ -225,27 +227,46 @@ def test_export_helpers_are_declared_as_designed(su):
         """select p.oid::regprocedure::text, p.provolatile, l.lanname, p.proconfig, p.prosecdef,
                   pg_get_userbyid(p.proowner)
            from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang
-           where n.nspname = 'private' and p.proname in ('lead_list_filters', 'export_allowed', 'export_lead_rows')"""
+           where n.nspname = 'private' and p.proname in ('lead_list_filters', 'export_allowed', 'export_settle',
+                                                                 'export_lead_rows')"""
     ).fetchall()
     got = {sig.replace(", ", ","): (vol, lang, config) for sig, vol, lang, config, _sd, _o in rows}
     assert got == EXPORT_HELPERS
     assert all(secdef is False and owner == "hub_api" for *_x, secdef, owner in rows)
 
 
-def test_export_filter_check_has_the_same_words_as_list_leads(su):
-    """The export repeats list_leads' filter check: the keys, codes and error details it names
-    (every quoted word of the check) must stay the same in both, so a change to one fails here
-    until the other has it too."""
-    def words(src: str) -> set[str]:
-        return set(re.findall(r"'([^']*)'", src))
+def _plain(src: str) -> str:
+    """SQL text without comments, whitespace and the v_ / p_ prefixes of variables and parameters."""
+    src = re.sub(r"--[^\n]*", "", src)
+    src = re.sub(r"\b[vp]_(?=[a-z])", "", src)
+    return re.sub(r"\s+", "", src)
 
-    listed = su.execute("select prosrc from pg_proc where oid = 'api.list_leads(jsonb,text,text,integer)'::regprocedure"
-                        ).fetchone()[0]
-    check = listed[listed.index("v_filters := coalesce(p_filters"):listed.index("v_sort := coalesce(p_sort")]
-    helper = su.execute("select prosrc from pg_proc where oid = 'private.lead_list_filters(jsonb)'::regprocedure"
-                        ).fetchone()[0]
-    assert words(check) == words(helper)
-    assert {"entry_month", "buckets", "personas", "filters must be an object"} <= words(helper)
+
+def _between(src: str, first: str, last: str) -> str:
+    return src[src.index(first):src.index(last) + len(last)]
+
+
+def test_export_filter_check_and_predicate_match_list_leads(su):
+    """The export repeats list_leads' filter check and its filter predicate. Both must stay the same
+    text in both (apart from variable names, comments and layout), so a change to one, a key, an
+    error detail or a comparison, fails here until the other has it too."""
+    def src(signature: str) -> str:
+        return su.execute("select prosrc from pg_proc where oid = %s::regprocedure", [signature]).fetchone()[0]
+
+    listed = src("api.list_leads(jsonb,text,text,integer)")
+    helper = src("private.lead_list_filters(jsonb)")
+    rows = src("private.export_lead_rows(private.access_ctx,text[],text[],text[],text,text[],boolean,boolean,bigint,"
+               "text,date,date,boolean,date,text,text,text)")
+    end_check = "from private.entry_filter(v_filters) as f;"
+    check = _between(listed, "v_filters := coalesce(p_filters", end_check)
+    check = check.replace("into v_em, v_from, v_to", "into entry_month, entry_from, entry_to")
+    assert _plain(check) == _plain(_between(helper, "v_filters := coalesce(p_filters", end_check))
+
+    where = _between(listed, "where private.in_scope(l, v)", "(v_hi is null or l.entry_date < v_hi)")
+    mine = _between(rows, "where private.in_scope(l, v)", "(p_hi is null or l.entry_date < p_hi)")
+    mine = re.sub(r"and \(p_after is null or l\.lead_id > p_after\)\s*and \(p_upto is null or l\.lead_id <= p_upto\)",
+                  "", mine)
+    assert "p_after" not in mine and _plain(where) == _plain(mine)
 
 
 def test_export_rows_are_inlined_into_the_callers(su):

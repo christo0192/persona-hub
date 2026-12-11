@@ -17,8 +17,10 @@
 --
 -- A run (private.export_run) is operational state, not the audit (the audit is the access log):
 -- one forward pass in lead-id order, each page continuing after the last lead of the page before;
--- the last page may be asked for again (its answer was lost) and is served again without counting,
--- as often as the caller's list rate allows; anything else is invalid_cursor. A run goes on until
+-- the last page may be asked for again (its answer was lost), as often as the caller's list rate
+-- allows: the same id range comes back (every lead in it that matches now, so nothing between two
+-- pages is skipped), and the count of leads sent grows by the leads beyond the lost answer's count
+-- (it never goes down); anything else is invalid_cursor. A run goes on until
 -- no matching lead is left, so leads that start to match during the run are sent too, but it never
 -- sends more leads than the cap it started with: when the cap stops it while more leads match, the
 -- last page says so (more_exist). The leads counted at start (planned) are only reported; the leads
@@ -26,6 +28,16 @@
 -- the filters). A run expires 30 minutes after it started (invalid_state, detail export_expired); it
 -- is the caller's own (another user's run, or an unknown id, is not_found). Each start deletes every
 -- run older than 2 days, anyone's (by export_run_started_idx), so no prune job is needed.
+--
+-- Audit of a leads export: the start row (rows_returned = the leads counted, details with the cap,
+-- the most the run can ever send) and, when the count of leads sent ends different, ONE closing row
+-- for the run (action export, same export_id, stage "finished" or "expired", rows_returned = the
+-- leads sent). "finished" is written by the page that ends the run; a run that stops early
+-- (cancelled, abandoned) is settled once it has expired, by the next export start of anyone
+-- (private.export_settle), before it can be pruned. Until then the run row holds the count, and
+-- nothing more can leave an expired run. Once the closing row is written the count is final: the
+-- finished run's last page asked for again holds at most as many leads as the lost answer did
+-- (and says more_exist when more match in its range now).
 --
 -- "Today" (the IST day) is pinned at start: every page computes the to-do state and the
 -- formatted-date months with the run's day, so an export that runs across midnight (or across the
@@ -63,6 +75,7 @@
 --   private.lead_list_filters(jsonb)  the filters object of api.list_leads, checked exactly as
 --                                     list_leads checks it (same errors and details)
 --   private.export_allowed(access_ctx) export_roles, or not_authorised
+--   private.export_settle(timestamptz) closing rows of expired runs, and the prune of old runs
 --   private.export_lead_rows(...)     the matching leads with the export row's columns; plain SQL
 --                                     without settings so the planner inlines it into the count
 --                                     and the page queries
@@ -79,6 +92,7 @@ set role hub_api;
 create table private.export_run (
   export_id    uuid primary key default gen_random_uuid(),
   user_id      uuid not null,
+  app_role     text not null check (app_role in ('pa', 'manager', 'leadership', 'admin')),
   kind         text not null check (kind in ('leads', 'lead')),
   lead_id      text check (lead_id ~ '^[A-Za-z0-9_-]{1,64}$'),
   filters      jsonb check (filters is null or jsonb_typeof(filters) = 'object'),
@@ -90,8 +104,10 @@ create table private.export_run (
   pages        integer not null default 0 check (pages >= 0),
   page_after   text,
   last_lead_id text,
+  last_page_rows integer not null default 0 check (last_page_rows >= 0),
   done         boolean not null default false,
   more_exist   boolean not null default false,
+  closed       boolean not null default false,
   started_at   timestamptz not null default now(),
   constraint export_run_kind_shape check (
     (kind = 'leads' and lead_id is null and filters is not null and sort is not null)
@@ -325,6 +341,40 @@ revoke all on function private.export_lead_rows(
   date, text, text, text) from public, anon, authenticated, service_role;
 
 -- ---------------------------------------------------------------------------
+-- private.export_settle: the closing audit rows of runs that will send nothing more, and the prune
+-- ---------------------------------------------------------------------------
+-- A leads run that expired without finishing (cancelled, crashed, abandoned) gets its closing
+-- access-log row now, when the leads it sent differ from the start row's count: stage "expired",
+-- the final count. Then every run older than 2 days goes, anyone's. Called by every start; reads
+-- and deletes by export_run_started_idx.
+create function private.export_settle(p_now timestamptz)
+returns void
+language plpgsql
+volatile
+set search_path = ''
+as $$
+begin
+  with stale as (
+    update private.export_run x
+       set closed = true
+     where x.kind = 'leads' and not x.closed and x.started_at < p_now - interval '30 minutes'
+    returning x.export_id, x.user_id, x.app_role, x.rows_sent, x.planned, x.cap, x.more_exist
+  )
+  insert into private.access_log (user_id, app_role, action, lead_id, filters, rows_returned)
+  select s.user_id, s.app_role, 'export', null,
+         jsonb_build_object('kind', 'leads', 'export_id', s.export_id, 'stage', 'expired', 'sent', s.rows_sent,
+                            'planned', s.planned, 'cap', s.cap, 'more_exist', s.more_exist),
+         s.rows_sent
+  from stale s
+  where s.rows_sent <> s.planned;
+
+  delete from private.export_run r where r.started_at < p_now - interval '2 days';
+end
+$$;
+
+revoke all on function private.export_settle(timestamptz) from public, anon, authenticated, service_role;
+
+-- ---------------------------------------------------------------------------
 -- api.export_leads_start
 -- ---------------------------------------------------------------------------
 -- Returns {ok: true, export_id, total, cap, today, generated_at, page_size} or, over the cap,
@@ -383,16 +433,16 @@ begin
                                 f.pa, f.pod, w.lo, w.hi, w.none_only, v_today, v_sort, null, null) as r;
   perform set_config('plan_cache_mode', v_pcm, true);
 
-  -- every run older than 2 days goes, anyone's (by export_run_started_idx)
-  delete from private.export_run r where r.started_at < v_now - interval '2 days';
+  -- closing rows of expired runs, then every run older than 2 days goes, anyone's
+  perform private.export_settle(v_now);
 
   if v_total > v_cap then
     return jsonb_build_object('ok', false, 'reason', 'too_many_rows', 'total', v_total, 'cap', v_cap,
                               'today', v_today);
   end if;
 
-  insert into private.export_run (user_id, kind, filters, sort, today, planned, cap, started_at)
-  values (v.user_id, 'leads', v_filters, v_sort, v_today, v_total, v_cap, v_now)
+  insert into private.export_run (user_id, app_role, kind, filters, sort, today, planned, cap, started_at)
+  values (v.user_id, v.app_role, 'leads', v_filters, v_sort, v_today, v_total, v_cap, v_now)
   returning export_id into v_id;
 
   perform private.log_access(
@@ -410,8 +460,8 @@ $$;
 -- api.export_leads_page
 -- ---------------------------------------------------------------------------
 -- p_after: null for the first page, then the next_after of the page before; or the p_after of the
--- last page served again (its answer was lost): its leads come back (those still matching) and
--- are not counted again. Returns {rows, next_after (null when the run is done), sent (leads sent so
+-- last page served again (its answer was lost): the same id range comes back, every lead in it that
+-- matches now, and the count grows by the leads beyond the lost answer's count. Returns {rows, next_after (null when the run is done), sent (leads sent so
 -- far by this run), planned (counted at start), cap, more_exist (the cap stopped the run while more
 -- leads match), repeated}. Once done, further pages are empty.
 create function api.export_leads_page(
@@ -469,7 +519,14 @@ begin
   end if;
 
   -- At most 2,000 leads a page, and never past the run's cap. A finished run sends nothing more.
-  v_n := case when v_repeat then 2000 else least(2000, r.cap - r.rows_sent) end;
+  -- A repeat serves the lost page's id range again, up to and including its last lead: before
+  -- the run is done, every lead in the range that matches now (bounded only by the cap); once it
+  -- is done, at most as many as the lost answer held, so the finished count stays what it was.
+  v_n := case
+           when not v_repeat then least(2000, r.cap - r.rows_sent)
+           when r.done then r.last_page_rows
+           else r.cap - (r.rows_sent - r.last_page_rows)
+         end;
   if (r.done or v_n <= 0) and not v_repeat then
     return jsonb_build_object('rows', '[]'::jsonb, 'next_after', null, 'sent', r.rows_sent,
                               'planned', r.planned, 'cap', r.cap, 'more_exist', r.more_exist,
@@ -525,11 +582,27 @@ begin
   ) as pg;
   perform set_config('plan_cache_mode', v_pcm, true);
 
-  if v_repeat then
-    -- not counted, and the run goes on from where it stood (a lead of the page may have left)
+  if v_repeat and r.done then
+    -- the finished run's last page again: the count is final; more_exist says when more leads
+    -- match in the range now than the lost answer held
     v_sent := r.rows_sent;
-    v_more := r.more_exist;
-    v_next := case when not r.done then r.last_lead_id end;
+    v_more := r.more_exist or v_more;
+    v_next := null;
+    v_done := false;
+  elsif v_repeat then
+    -- the leads beyond the lost answer's count are added (the count never goes down); the run
+    -- goes on after the same lead, unless the cap cut the range (then it is done, and says more
+    -- leads match)
+    v_sent := r.rows_sent + greatest(0, v_count - r.last_page_rows);
+    v_done := v_more;
+    update private.export_run x
+       set rows_sent = v_sent,
+           last_page_rows = greatest(x.last_page_rows, v_count),
+           last_lead_id = case when v_more then coalesce(v_last, x.last_lead_id) else x.last_lead_id end,
+           done = v_more,
+           more_exist = v_more
+     where x.export_id = r.export_id;
+    v_next := case when not v_more then r.last_lead_id end;
   else
     v_sent := r.rows_sent + v_count;
     -- done when no matching lead is left after this page, or the cap is reached
@@ -537,6 +610,7 @@ begin
     v_more := v_more and v_sent >= r.cap;
     update private.export_run x
        set rows_sent = v_sent,
+           last_page_rows = v_count,
            pages = x.pages + 1,
            page_after = p_after,
            last_lead_id = coalesce(v_last, x.last_lead_id),
@@ -544,6 +618,19 @@ begin
            more_exist = v_more
      where x.export_id = r.export_id;
     v_next := case when not v_done then v_last end;
+  end if;
+
+  -- The run has just finished: one closing access-log row when the leads it sent differ from the
+  -- start row's count, written once (the run is closed with it).
+  if v_done and not r.closed then
+    if v_sent <> r.planned then
+      perform private.log_access(
+        v, 'export', null,
+        jsonb_build_object('kind', 'leads', 'export_id', r.export_id, 'stage', 'finished', 'sent', v_sent,
+                           'planned', r.planned, 'cap', r.cap, 'more_exist', v_more),
+        v_sent);
+    end if;
+    update private.export_run x set closed = true where x.export_id = r.export_id;
   end if;
 
   return jsonb_build_object('rows', v_rows, 'next_after', v_next, 'sent', v_sent, 'planned', r.planned,
@@ -581,10 +668,10 @@ begin
 
   v_now := private.now_ist() at time zone 'Asia/Kolkata';
   v_today := private.today_ist();
-  delete from private.export_run r where r.started_at < v_now - interval '2 days';
+  perform private.export_settle(v_now);
 
-  insert into private.export_run (user_id, kind, lead_id, today, planned, cap, started_at)
-  values (v.user_id, 'lead', v_lead.lead_id, v_today, 1, 1, v_now)
+  insert into private.export_run (user_id, app_role, kind, lead_id, today, planned, cap, started_at)
+  values (v.user_id, v.app_role, 'lead', v_lead.lead_id, v_today, 1, 1, v_now)
   returning export_id into v_id;
 
   perform private.log_access(v, 'export', v_lead.lead_id,

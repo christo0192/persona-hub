@@ -1,13 +1,15 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setApiClient } from "../api/client";
+import { AppError } from "../api/errors";
+import { exportErrorText } from "../components/ExportButton";
 import type { ActivityRow, OpenLead, Paged } from "../api/types";
 import { pairObjections, callNumbers, resultState } from "../pages/lead/tabsLogic";
 import { ME, fakeApi } from "../test/fakes";
 import { BUSY_ID, LABEL_ROWS, busyLead, emptyLead, worstLead } from "../test/leadFixtures";
 import { blobBytes, readXlsx, sheetValues, type ReadBook } from "../test/xlsxRead";
 import { saveFile } from "./download";
-import { buildLeadExport, exportLead, LEAD_SHEETS, readLeadThroughCache, type LeadExportArgs } from "./leadExport";
+import { buildLeadExport, exportLead, LEAD_SHEETS, readLeadForExport, type LeadExportArgs } from "./leadExport";
 
 vi.mock("./download", () => ({ saveFile: vi.fn() }));
 
@@ -69,6 +71,20 @@ describe("the lead workbook", () => {
     expect(calls[1]!.args).toEqual({ p_lead_id: BUSY_ID, p_cursor: "cursor-synthetic-2" });
   });
 
+  it("fails with words for the status, and saves nothing, when an activity page is refused", async () => {
+    serve({
+      activity: () => {
+        throw new AppError("invalid_input", { code: "invalid_cursor" });
+      },
+    });
+    const run = exportLead(args({ load: loaded(busyLead()) }));
+    await expect(run).rejects.toMatchObject({ kind: "invalid_input", code: "invalid_cursor" });
+    expect(saveFile).not.toHaveBeenCalled();
+    const said = exportErrorText(await run.catch((e: unknown) => e));
+    expect(said.text).toMatch(/^This did not load\. \S/);
+    expect(said.retry).toBe(true);
+  });
+
   it("says on the About sheet when the lead's data was read", async () => {
     serve();
     const about = values(await bookOf(args({ load: loaded(busyLead()) })), "About this export");
@@ -76,24 +92,82 @@ describe("the lead workbook", () => {
     expect(row?.[1]).toBeCloseTo(46366 + 14 / 24, 6);
   });
 
-  it("reads the lead through the page's query: once when fresh, again when older than a minute", async () => {
+  it("uses the page's copy when under a minute old, else reads again without touching the page's cache", async () => {
     const { calls } = serve();
     const qc = new QueryClient();
     const key = ["open_lead", BUSY_ID];
     // the page read it just now: no second read
-    qc.setQueryData(key, busyLead(), { updatedAt: Date.now() - 5_000 });
-    const fresh = await readLeadThroughCache(qc, BUSY_ID);
+    const at = Date.now() - 5_000;
+    qc.setQueryData(key, busyLead(), { updatedAt: at });
+    const fresh = await readLeadForExport(qc, BUSY_ID);
     expect(calls.filter((c) => c.fn === "open_lead")).toHaveLength(0);
-    expect(Date.parse(fresh.readAt)).toBeLessThanOrEqual(Date.now() - 5_000 + 10);
+    expect(fresh.readAt).toBe(new Date(at).toISOString());
     // the page has had it open for an hour: read again, and the time is the new read's
-    qc.setQueryData(key, emptyLead(), { updatedAt: Date.now() - 3_600_000 });
+    const old = emptyLead({ lead: { ...emptyLead().lead, lead_id: BUSY_ID } });
+    qc.setQueryData(key, old, { updatedAt: Date.now() - 3_600_000 });
+    const updatedAt = qc.getQueryState(key)!.dataUpdatedAt;
+    const stored = qc.getQueryData(key);
+    const events: string[] = [];
+    const stop = qc.getQueryCache().subscribe((e) => events.push(e.type));
     const before = Date.now();
-    const again = await readLeadThroughCache(qc, BUSY_ID);
+    const again = await readLeadForExport(qc, BUSY_ID);
+    stop();
     expect(calls.filter((c) => c.fn === "open_lead")).toHaveLength(1);
-    expect(again.data.lead.lead_id).toBe(BUSY_ID);
+    expect(again.data.items.length).toBeGreaterThan(0);
     expect(Date.parse(again.readAt)).toBeGreaterThanOrEqual(before - 1);
-    // the page now shows the new read too
-    expect(qc.getQueryData<OpenLead>(key)?.lead.lead_id).toBe(BUSY_ID);
+    // the page's query is untouched: same data, same time, no event a page would re-render on
+    expect(qc.getQueryData(key)).toBe(stored);
+    expect(qc.getQueryState(key)!.dataUpdatedAt).toBe(updatedAt);
+    expect(events).toEqual([]);
+    // a copy marked out of date is read again too
+    qc.setQueryData(key, busyLead(), { updatedAt: Date.now() });
+    await qc.invalidateQueries({ queryKey: key, refetchType: "none" });
+    await readLeadForExport(qc, BUSY_ID);
+    expect(calls.filter((c) => c.fn === "open_lead")).toHaveLength(2);
+  });
+
+  it("is not stopped by the page refreshing its query (a promise marked meanwhile), only by Cancel", async () => {
+    let release: (v: OpenLead) => void = () => undefined;
+    const signals: (AbortSignal | undefined)[] = [];
+    setApiClient({
+      async rpc<T>(fn: string, _args: object = {}, opts: { signal?: AbortSignal } = {}) {
+        if (fn === "export_lead_start") return START as T;
+        if (fn === "lead_activity") return { rows: [], next_cursor: null } as T;
+        if (fn === "open_lead") {
+          signals.push(opts.signal);
+          return new Promise<T>((resolve, reject) => {
+            release = (v) => resolve(v as T);
+            opts.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+          });
+        }
+        throw new Error(fn);
+      },
+      async select<T>() {
+        return [] as T[];
+      },
+    });
+    const qc = new QueryClient();
+    const key = ["open_lead", BUSY_ID];
+    qc.setQueryData(key, busyLead(), { updatedAt: Date.now() - 3_600_000 });
+    // a promise mark: the page's mutation cancels and refreshes the lead's query while the export reads
+    const own = new AbortController();
+    const run = buildLeadExport(args({ signal: own.signal, load: (s) => readLeadForExport(qc, BUSY_ID, s) }));
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    await qc.cancelQueries({ queryKey: key });
+    qc.setQueryData(key, emptyLead(), { updatedAt: Date.now() });
+    await qc.invalidateQueries({ queryKey: key, refetchType: "none" });
+    expect(signals[0]!.aborted).toBe(false);
+    release(busyLead());
+    const book = await readXlsx(await blobBytes((await run).blob));
+    expect(values(book, "Objections").slice(1)).toHaveLength(14);
+    // the export's Cancel does stop its read
+    const c = new AbortController();
+    qc.setQueryData(key, busyLead(), { updatedAt: Date.now() - 3_600_000 });
+    const cancelled = buildLeadExport(args({ signal: c.signal, load: (s) => readLeadForExport(qc, BUSY_ID, s) }));
+    await vi.waitFor(() => expect(signals).toHaveLength(2));
+    c.abort();
+    expect(signals[1]!.aborted).toBe(true);
+    await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
   });
 
   it("reads the lead fresh when no reader is given", async () => {

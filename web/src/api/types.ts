@@ -656,7 +656,12 @@ export interface ExportLeadsPage {
   rows: ExportLeadRow[];
   next_after: string | null;
   sent: number;
+  /** the leads counted at the start (only reported: a run may send more, up to cap) */
   planned: number;
+  /** the most leads this run sends */
+  cap: number;
+  /** the run reached its cap while more leads matched: those are not sent */
+  more_exist: boolean;
   repeated: boolean;
 }
 

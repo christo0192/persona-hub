@@ -6,7 +6,7 @@ import { exportErrorText } from "../components/ExportButton";
 import { ME, fakeApi } from "../test/fakes";
 import { blobBytes, readXlsx, sheetValues } from "../test/xlsxRead";
 import { saveFile } from "./download";
-import { buildLeadsExport, capMessage, countNotes, entryWords, exportLeads, filterLines, leadsColumns, leadsRow, leftOut, sortExportRows } from "./leadsExport";
+import { buildLeadsExport, capMessage, countNotes, entryWords, exportLeads, filterLines, leadsColumns, leadsRow, sortExportRows } from "./leadsExport";
 
 vi.mock("./download", () => ({ saveFile: vi.fn() }));
 
@@ -72,7 +72,7 @@ function serve(
       const chunk = ordered.slice(from, from + size);
       const last = chunk[chunk.length - 1];
       const done = from + size >= ordered.length;
-      const page: ExportLeadsPage = { rows: chunk, next_after: done ? null : (last?.lead_id ?? null), sent: from + chunk.length, planned: opts.planned ?? rows.length, repeated: false };
+      const page: ExportLeadsPage = { rows: chunk, next_after: done ? null : (last?.lead_id ?? null), sent: from + chunk.length, planned: opts.planned ?? rows.length, cap: 100000, more_exist: false, repeated: false };
       return done ? { ...page, ...opts.lastExtra } : page;
     },
   });
@@ -364,13 +364,18 @@ describe("the run", () => {
     const r1 = await buildLeadsExport({ me: meAs("pa"), filters: {}, sort: "priority", names: NAMES });
     if (r1.kind !== "file") throw new Error("no file");
     const notes1 = sheetValues((await bookOf(r1.blob)).sheets[0]!, 2).map((l) => String(l[1]));
-    expect(notes1).toContain("More leads matched after the export started and are not in this file. Export again for a complete file.");
+    const capped =
+      "More leads matched after the export started than an export holds (at most 2): the last ones by lead ID are not in this file. Narrow the filters and export again for a complete file.";
+    expect(notes1).toContain(capped);
     expect(notes1.some((t) => t.startsWith("Fewer leads"))).toBe(false);
-    expect(countNotes(2, 2, { count: 3 })).toEqual(["3 more leads matched after the export started and are not in this file. Export again for a complete file."]);
-    expect(countNotes(2, 2, leftOut({ rows: [], next_after: null, sent: 2, planned: 2, repeated: false, matched: 3 } as never, 2))).toEqual([
-      "1 more lead matched after the export started and is not in this file. Export again for a complete file.",
-    ]);
-    expect(countNotes(2, 2, null)).toEqual([]);
+    expect(countNotes(2, 2, true, 2)).toEqual([capped]);
+    expect(countNotes(2, 2, false, 2)).toEqual([]);
+    expect(countNotes(1, 2, false, 100)).toEqual(["Fewer leads than counted at the start: some leads left your scope or the filters while the export ran."]);
+    // only the last page's flag counts
+    serve([row("L1"), row("L2"), row("L3")], { size: 1 });
+    const r2 = await buildLeadsExport({ me: meAs("pa"), filters: {}, sort: "priority", names: NAMES });
+    if (r2.kind !== "file") throw new Error("no file");
+    expect(sheetValues((await bookOf(r2.blob)).sheets[0]!, 2).some((l) => String(l[1]).startsWith("More leads"))).toBe(false);
   });
 
   it("holds more leads than counted at the start, says so, and keeps the bar within its maximum", async () => {

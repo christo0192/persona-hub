@@ -201,25 +201,6 @@ export type LeadsExportResult =
   | { kind: "file"; blob: Blob; fileName: string; written: number; planned: number }
   | { kind: "too_many"; total: number; cap: number; message: string };
 
-/**
- * What the last page says about leads that matched after the start and are not in the file. Read
- * defensively, as a count or a flag under any of the names a server may use: null when it says
- * nothing, else the count when it gives one (0 when only a flag).
- */
-export function leftOut(page: ExportLeadsPage, inFile: number): { count: number | null } | null {
-  const p = page as unknown as Record<string, unknown>;
-  for (const k of ["more_matched", "left_out", "not_in_file", "more"]) {
-    const v = p[k];
-    if (typeof v === "number" && Number.isFinite(v) && v > 0) return { count: v };
-  }
-  for (const k of ["matched", "matched_now", "total_now"]) {
-    const v = p[k];
-    if (typeof v === "number" && Number.isFinite(v) && v > inFile) return { count: v - inFile };
-  }
-  for (const k of ["more_exist", "more_than_planned", "more_matched", "more"]) if (p[k] === true) return { count: null };
-  return null;
-}
-
 /** One page; a lost answer is asked for once more (the server serves the same page again). */
 async function readPage(exportId: string, after: string | null, c: ExportControl): Promise<ExportLeadsPage> {
   const once = () => api.export_leads_page({ p_export_id: exportId, p_after: after }, { signal: c.signal });
@@ -246,34 +227,39 @@ async function fetchRows(
   start: { total: number; cap: number },
   pageSize: number,
   c: ExportControl,
-): Promise<{ rows: ExportLeadRow[]; planned: number; leftOut: { count: number | null } | null }> {
+): Promise<{ rows: ExportLeadRow[]; planned: number; cap: number; moreExist: boolean }> {
   const byId = new Map<string, ExportLeadRow>();
   let after: string | null = null;
   let planned = start.total;
-  let last: ExportLeadsPage | null = null;
+  let cap = start.cap;
+  let moreExist = false;
   // a run may hold more than counted at the start (up to the cap); never loop for ever
   const maxPages = Math.ceil(Math.max(start.total, start.cap || 0, 1) / Math.max(pageSize, 1)) + 3;
   for (let page = 0; page < maxPages; page++) {
     if (c.signal?.aborted) throw cancelled();
     const res = await readPage(exportId, after, c);
-    last = res;
     for (const r of res.rows ?? []) if (!byId.has(r.lead_id)) byId.set(r.lead_id, r);
     if (typeof res.planned === "number") planned = res.planned;
+    if (typeof res.cap === "number") cap = res.cap;
+    moreExist = res.more_exist === true;
     c.onProgress?.({ phase: "loading", sent: byId.size, total: Math.max(planned, byId.size) });
     if (!res.next_after || !res.rows?.length) break;
     after = res.next_after;
   }
-  return { rows: [...byId.values()], planned, leftOut: last ? leftOut(last, byId.size) : null };
+  return { rows: [...byId.values()], planned, cap, moreExist };
 }
 
-/** What the About sheet says when the file holds a different number of leads than counted at the start. */
-export function countNotes(inFile: number, planned: number, out: { count: number | null } | null): string[] {
+/**
+ * What the About sheet says when the file holds a different number of leads than counted at the
+ * start. `moreExist`: the last page said the run reached its cap while more leads matched.
+ */
+export function countNotes(inFile: number, planned: number, moreExist: boolean, cap: number): string[] {
   const notes: string[] = [];
   if (inFile > planned) notes.push(`More leads matched while the export ran: this file holds ${fmt(inFile)}, ${fmt(planned)} were counted at the start.`);
-  if (out?.count) {
-    notes.push(`${fmt(out.count)} more ${out.count === 1 ? "lead" : "leads"} matched after the export started and ${out.count === 1 ? "is" : "are"} not in this file. Export again for a complete file.`);
-  } else if (out) {
-    notes.push("More leads matched after the export started and are not in this file. Export again for a complete file.");
+  if (moreExist) {
+    notes.push(
+      `More leads matched after the export started than an export holds (at most ${fmt(cap)}): the last ones by lead ID are not in this file. Narrow the filters and export again for a complete file.`,
+    );
   } else if (inFile < planned) {
     notes.push("Fewer leads than counted at the start: some leads left your scope or the filters while the export ran.");
   }
@@ -306,7 +292,7 @@ export async function buildLeadsExport(a: LeadsExportArgs): Promise<LeadsExportR
     ["Leads counted at the start", got.planned],
     ["Leads in this file", rows.length],
   ];
-  about.push(...countNotes(rows.length, got.planned, got.leftOut).map((t): Cell[] => ["Note", t]));
+  about.push(...countNotes(rows.length, got.planned, got.moreExist, got.cap).map((t): Cell[] => ["Note", t]));
   about.push(["Note", IST_NOTE], ["Note", "Text is exactly as stored."], ...cutNotes(cutCells([leads])), ["Note", INTERNAL_NOTE]);
 
   const blob = await writeWorkbook([aboutSheet(about), leads], { activeSheet: 1, signal: a.signal });

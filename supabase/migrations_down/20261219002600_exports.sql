@@ -14,6 +14,7 @@ drop function private.export_lead_rows(
   private.access_ctx, text[], text[], text[], text, text[], boolean, boolean, bigint, text, date, date, boolean,
   date, text, text, text);
 drop function private.export_allowed(private.access_ctx);
+drop function private.export_settle(timestamptz);
 drop function private.lead_list_filters(jsonb);
 
 drop table private.export_run;

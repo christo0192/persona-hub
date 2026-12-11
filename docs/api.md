@@ -1109,11 +1109,20 @@ caller exports only their own scope.
 default) is the most leads one leads export may hold. Above it the export does not start; a run
 keeps the cap it started with and never sends more leads than that.
 
-**Audit.** ONE access-log row per export, action `export`, written at the start (so a cancelled or
-failed export is still on record): for a leads export `lead_id` null, `rows_returned` the leads it
-will hold and `filters` `{kind: "leads", export_id, filters, sort, today, total, cap}`; for a lead
-export `lead_id` set, `rows_returned` 1 and `filters` `{kind: "lead", export_id}`. Pages write no
-log row. A lead export's row is never merged with any other row (the once-a-day merging of the call
+**Audit.** One access-log row per export, action `export`, written at the start (so a cancelled or
+failed export is still on record): for a leads export `lead_id` null, `rows_returned` the leads
+counted at the start and `filters` `{kind: "leads", export_id, filters, sort, today, total, cap}`
+(`cap` is the most the run can ever send); for a lead export `lead_id` set, `rows_returned` 1 and
+`filters` `{kind: "lead", export_id}`. Pages write no log row, with one exception: when a leads run
+ends having sent a different number of leads than it counted at the start, ONE closing row records
+the final count, so the log never shows fewer leads than left the database. Closing row: action
+`export`, `lead_id` null, `rows_returned` the leads sent, `filters` `{kind: "leads", export_id,
+stage, sent, planned, cap, more_exist}` with the start row's `export_id`. `stage` is `finished` when
+the page that ends the run writes it, or `expired` for a run that stopped early (cancelled, closed
+tab): such a run is settled once its 30 minutes are over, by the next export start of anyone, and
+always before the run is deleted; until then the run holds the count, and nothing more can leave an
+expired run. A run writes at most one closing row: asking for the finished run's last page again
+writes none and does not change the count. No closing row when the count is unchanged. A lead export's row is never merged with any other row (the once-a-day merging of the call
 list's rows applies to `list` rows only); the lead export's data then comes from `open_lead` and
 `lead_activity`, which write their own rows as always. The admin access log shows `export` rows as
 "Exported".
@@ -1146,13 +1155,19 @@ read with the run's stored filters and day, and the caller's scope and access as
 caller's scope since the start is simply not sent).
 
 - `p_after` is `null` for the first page, then the previous page's `next_after`. Sending the
-  previous page's `p_after` again (its answer was lost) returns that page's leads again, those that
-  still match, and does not count them (`repeated: true`); its `next_after` continues the run where
-  it stood. The last page may be asked for again as often as the `list` rate allows. Anything else
-  is `invalid_cursor`: a run moves forward only.
+  previous page's `p_after` again (its answer was lost) returns that page's whole lead-id range again
+  (`repeated: true`): every lead in it that matches now, up to and including the page's last lead,
+  so a lead that started to match inside the range is in the repeat and none of the page's leads is
+  skipped. Use the repeat's rows in place of the lost answer. `sent` grows by the leads beyond the
+  lost answer's count and never goes down; its `next_after` continues the run after the same lead
+  (unless the cap cut the range: then the run is done with `more_exist`). Once the run is done, its
+  last page asked for again holds at most as many leads as the lost answer did, the count stays as
+  it was, and `more_exist` is true when more leads match in that range now. The last page may be
+  asked for again as often as the `list` rate allows. Anything else is `invalid_cursor`: a run
+  moves forward only.
 - Returns `{rows, next_after, sent, planned, cap, more_exist, repeated}`. `next_after` is null when
   the run is done; after that every page is empty. `sent` is the leads this run has sent so far
-  (the server's own count), `planned` the leads counted at start, `cap` the run's cap. A run goes on
+  (the server's own count, the one the audit records; count the file's leads from the rows), `planned` the leads counted at start, `cap` the run's cap. A run goes on
   until no matching lead is left, so `sent` can end above `planned` (leads that started to match
   during the export, after the position reached) or below it (leads that left the caller's scope
   or the filters); state both numbers in the file. A lead that starts to match before the position
