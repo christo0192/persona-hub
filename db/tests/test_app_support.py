@@ -392,7 +392,8 @@ def test_the_story_is_not_searchable(as_user, su):
     assert [r["lead_id"] for r in rows] == ["T-A1-003"]
     with su.transaction(force_rollback=True):
         su.execute(*set_card(story_card(STORY)))
-        tsv = su.execute("select search_tsv::text from private.lead_insight where lead_id = 'T-A1-003'").fetchone()[0]
+        tsv = su.execute("select jsonb_to_tsvector('simple'::regconfig, card - 'story', '[\"string\"]'::jsonb)::text"
+                         " from private.lead_insight where lead_id = 'T-A1-003'").fetchone()[0]
     assert "zebrastory" not in tsv and "weekend" not in tsv and "situation" in tsv
 
 

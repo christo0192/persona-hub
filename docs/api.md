@@ -439,8 +439,12 @@ When there is no `story`, show `situation` instead (a paragraph from the earlier
 reading; for the leads of the 3-month run it is labelled "as of 6 Oct 2026"), and when there is
 neither, the per-call one-line timeline from `call_summaries`. `situation` is a string or null.
 
-The story is display only: it is not searched (`search_leads` and the `search_tsv` column
-leave it out), not counted, and never feeds personas, to-do states or statistics.
+The story is display only: it is not searched (`search_leads` and its GIN index
+`lead_insight_search_idx`, built on the card without `story` since migration
+`20261221002800_search_text_index`, leave it out), not counted, and never feeds personas, to-do
+states or statistics. That migration holds ACCESS EXCLUSIVE on `private.lead_insight` while it
+builds the index: apply it at night with the worker stopped; reads of `lead_insight` wait until it
+commits.
 
 #### Skill gaps (`skill_gaps`)
 

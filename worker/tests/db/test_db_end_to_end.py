@@ -221,10 +221,11 @@ def test_the_lead_story_reaches_the_card_and_stays_out_of_search(su, world, monk
         "select card -> 'story' from private.lead_insight_history where lead_id = %s", [LEAD_ONE]
     ).fetchall()
     assert old[0]["calls_covered"] == 1 and old[0]["what_changed"] is None
-    # display only: the search column leaves the story out, the quotes stay searchable
+    # display only: the searched text leaves the story out, the quotes stay searchable
+    tsv = "jsonb_to_tsvector('simple'::regconfig, card - 'story', '[\"string\"]'::jsonb)"
     found = su.execute(
-        "select search_tsv @@ to_tsquery('simple', 'quokkaword'),"
-        " search_tsv @@ to_tsquery('simple', 'salary') from private.lead_insight where lead_id = %s",
+        f"select {tsv} @@ to_tsquery('simple', 'quokkaword'),"
+        f" {tsv} @@ to_tsquery('simple', 'salary') from private.lead_insight where lead_id = %s",
         [LEAD_ONE],
     ).fetchone()
     assert found == (False, True)
