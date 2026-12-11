@@ -179,11 +179,11 @@ export function DataTable<T>({
                     const m = cell.column.columnDef.meta as Meta;
                     const content = <div className="cv">{flexRender(cell.column.columnDef.cell, cell.getContext())}</div>;
                     return ci === 0 ? (
-                      <th key={cell.id} scope="row" className={cls(m)} data-l={m.label}>
+                      <th key={cell.id} scope="row" className={cls(m)} data-l={m.ariaLabel ?? m.label}>
                         {content}
                       </th>
                     ) : (
-                      <td key={cell.id} className={cls(m)} data-l={m.hideHeader ? "" : m.label}>
+                      <td key={cell.id} className={cls(m)} data-l={m.hideHeader ? "" : (m.ariaLabel ?? m.label)}>
                         {content}
                       </td>
                     );

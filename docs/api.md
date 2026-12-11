@@ -194,8 +194,9 @@ The lists and tables under the stat band. Not logged. Shares the `home` limit.
 - `enrolled_this_month` counts enrolled leads with a sale date from `month_start` to today (IST).
 - `dcd` (20261220002700) counts the row's leads in the `dcd` status bucket (Discovery call done),
   on the same base as `leads` and `my_leads`: in scope and not removed, whatever their stage or
-  enrolment. A row's `dcd` equals the `list_leads` total for the same caller with
-  `buckets: ["dcd"]` and that row's `pa` or `pod`. Older servers leave the key out.
+  enrolment. For a row with a pod or a matched owner, `dcd` equals the `list_leads` total for
+  the same caller with `buckets: ["dcd"]` and that row's `pa` or `pod` (the no-pod and
+  unmatched-owner rows have no such filter). Older servers leave the key out.
 
 ### `lead_filter_options(p_pod text default null)`
 

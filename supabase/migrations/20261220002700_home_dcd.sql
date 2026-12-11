@@ -4,8 +4,9 @@
 -- The count has exactly the base of the neighbouring counts (leads, my_leads, ...): the caller's
 -- leads in scope (private.in_scope: not removed, and for an advisor or a manager the leads they own
 -- or manage), grouped by the lead's pod (by_pod) or owner (by_owner), whatever the lead's stage,
--- enrolment or persona. So a row's dcd equals the total of api.list_leads for the same caller with
--- buckets ["dcd"] and that row's pod or pa. It is one more filtered count in the same single pass
+-- enrolment or persona. So for a row with a pod or a matched owner, dcd equals the total of
+-- api.list_leads for the same caller with buckets ["dcd"] and that row's pod or pa (the no-pod and
+-- unmatched-owner rows have no such filter). It is one more filtered count in the same single pass
 -- over the leads (no further scan). Every other key and its value are as before.
 --
 -- Changed API: api.home_breakdown (text of 20261215002200_pod_teams.sql plus the dcd count).
