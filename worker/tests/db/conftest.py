@@ -34,7 +34,7 @@ WORKER_TEST_PASSWORD = "hub-worker-test-only"
 _RESET = (
     "truncate private.analysis_job, private.transcript_seen, private.india_lead_id, private.sync_run,"
     " private.sync_state, private.erasure_suppression, private.activity_event, private.owner_alias,"
-    " private.lead, private.person restart identity cascade"
+    " private.lead, private.lead_retired, private.person restart identity cascade"
 )
 
 

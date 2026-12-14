@@ -141,8 +141,9 @@ def test_housekeeping_sweeps_prunes_and_records_its_run(su, worker_url, example_
     # every step's counts are on the night's run row
     assert set(rows["steps"]) == {
         "late_transcript_sweep", "reconciliation", "approach_stat", "persona_stat", "access_check",
-        "quality_audit", "prune_history", "export_app_tables",
+        "quality_audit", "prune_history", "retire_leads", "export_app_tables",
     }  # fmt: skip
+    assert rows["steps"]["retire_leads"] == {"mode": "off"}  # retention is off by default
     assert rows["steps"]["prune_history"]["rate_counter"] == 1
     assert rows["steps"]["approach_stat"] == {"skipped": "no approach codes yet"}
     assert rows["steps"]["export_app_tables"] == {"skipped": "not configured"}

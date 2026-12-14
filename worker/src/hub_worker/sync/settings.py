@@ -10,6 +10,7 @@ from datetime import timedelta
 
 from hub_worker.config import ConfigError, _float, _get, _int
 from hub_worker.db_size import DbSizeSettings, load_db_size_settings
+from hub_worker.retention.settings import RetentionSettings, load_retention_settings
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,10 @@ class FactsSettings:
     pod_map_guard_ratio: float = 0.8
     pod_map_guard_min: int = 50
     pod_map_max_pods: int = 40
+    # keep only working leads (hub_worker.retention): with the mode on the run stops inserting
+    # leads that are not working, looks up the whole call history of a lead coming back before it
+    # stores it, writes India ids only for stored leads and pulls leads only for recent transcripts
+    retention: RetentionSettings = field(default_factory=RetentionSettings)
 
 
 def load_poller_settings(env: Mapping[str, str] | None = None) -> PollerSettings:
@@ -95,6 +100,7 @@ def load_facts_settings(env: Mapping[str, str] | None = None) -> FactsSettings:
         pod_map_guard_ratio=_float(env, "HUB_POD_MAP_GUARD_RATIO", 0.8, 0.0, 1.0),
         pod_map_guard_min=_int(env, "HUB_POD_MAP_GUARD_MIN", 50, 0, 100_000),
         pod_map_max_pods=_int(env, "HUB_POD_MAP_MAX_PODS", 40, 1, 500),
+        retention=load_retention_settings(env),
     )
 
 

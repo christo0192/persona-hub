@@ -311,7 +311,7 @@ def _pull(
         return 2
     try:
         with connect_from(db) as conn:
-            todo = pull.plan(conn, input_ids)
+            todo = pull.plan(conn, input_ids, india_list_complete=not facts_settings.retention.on)
     except psycopg.OperationalError as e:
         out(f"pull-leads: the database cannot be reached ({type(e).__name__})")
         return 3

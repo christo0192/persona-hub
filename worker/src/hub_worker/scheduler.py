@@ -48,7 +48,9 @@ LEASE_RECLAIMER_EVERY_S = 60.0  # 7.12: every minute
 MONITOR_EVERY_S = 60.0  # reads what /healthz reports as warnings (design 4.7 alerts)
 # design 7 "scheduled work, no model": the nightly housekeeping list, in order; plus the nightly
 # production access check of design 10.2 and the weekly quality audit of design 7.8 (the one step
-# that may call the model; off unless HUB_QUALITY_AUDIT is on)
+# that may call the model; off unless HUB_QUALITY_AUDIT is on). retire_leads
+# (hub_worker.retention.step) runs last: the night's statistics, prunes and the export of the
+# app-owned tables are all done before any lead is removed.
 HOUSEKEEPING_STEPS = (
     "late_transcript_sweep",
     "reconciliation",
@@ -58,6 +60,7 @@ HOUSEKEEPING_STEPS = (
     "quality_audit",
     "prune_history",
     "export_app_tables",
+    "retire_leads",
 )
 
 

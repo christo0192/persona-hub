@@ -316,6 +316,14 @@ WORKER_FUNCTIONS = {
     # 20261215002200: the teams lock (the facts run's first statement) and the people's teams
     "worker.lock_teams()": 0,
     "worker.apply_person_teams()": 0,
+    # 20261222002900: keeping only working leads (candidates, dry-run counts, batch delete, India ids,
+    # the removal records the facts sync reads and clears)
+    "worker.retention_candidates(boolean,integer,jsonb)": 3,
+    "worker.retention_preview(text[],jsonb)": 2,
+    "worker.retire_leads(text[],jsonb)": 2,
+    "worker.prune_india_ids()": 0,
+    "worker.retired_among(text[])": 1,
+    "worker.clear_retired(text[])": 1,
 }
 
 

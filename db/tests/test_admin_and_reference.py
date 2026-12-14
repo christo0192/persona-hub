@@ -161,6 +161,8 @@ PRIVATE_TABLES = [
     "pod_member", "pod_leader",
     # 20261219002600_exports: the export runs
     "export_run",
+    # 20261222002900_lead_retention: the leads the nightly retention step removed (ids only)
+    "lead_retired",
 ]
 
 

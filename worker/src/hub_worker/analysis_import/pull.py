@@ -11,7 +11,9 @@ The run is a full facts run, not a lookup alone, because a `sync_run` row of lan
 says `ok` is what the app and the worker read as "the facts are fresh".
 
 Which ids: the input's lead ids that are not in `worker.lead` but are in `worker.india_lead_id`
-(not erased). Ids in neither have left the source and cannot be pulled; they are counted.
+(not erased). Ids in neither have left the source and cannot be pulled; they are counted. With
+HUB_RETENTION_MODE=on the stored India list holds only stored leads, so every id not stored and
+not erased is named and the run checks its own fresh India list.
 
 Afterwards the pulled leads are leads outside the working set like any other: the next facts run
 finds them in the India id list and never marks them missing. Running `analysis_import leads`
@@ -49,8 +51,16 @@ class PullPlan:
     erased: int  # not stored and under erasure suppression: never loaded
     left_source: int  # not stored and not in the India id list: cannot be pulled
     to_look_up: list[str] = field(default_factory=list)  # not stored, in the India id list
+    # retention on: the stored India list holds only stored leads; the run checks its own list
+    run_checks_india: bool = False
 
     def lines(self, prefix: str) -> list[str]:
+        if self.run_checks_india:
+            return [
+                f"{prefix}: {self.input_ids} leads in the input; {self.stored} already in the lead table;"
+                f" {len(self.to_look_up)} not loaded (named to the facts run, which looks up those still"
+                f" in its India lead-id list); {self.erased} erased (never loaded)"
+            ]
         return [
             f"{prefix}: {self.input_ids} leads in the input; {self.stored} already in the lead table;"
             f" {len(self.to_look_up)} not loaded and still in the India lead-id list (to look up);"
@@ -59,20 +69,28 @@ class PullPlan:
         ]
 
 
-def plan(conn: psycopg.Connection, input_ids: Iterable[str]) -> PullPlan:
-    """Read-only: which of the input's leads to look up."""
+def plan(conn: psycopg.Connection, input_ids: Iterable[str], *, india_list_complete: bool = True) -> PullPlan:
+    """Read-only: which of the input's leads to look up.
+
+    `india_list_complete` False (retention on: the facts sync stores India ids only for stored
+    leads): the stored India list cannot tell which ids left the source, so every id not stored
+    and not erased is named; the run itself keeps only those in its fresh India list, exactly as
+    for a pending transcript, so an id that left the source costs no lookup."""
     ids = sorted({i for i in input_ids if i})
     with transaction(conn):
         stored = {r[0] for r in conn.execute(_STORED, [ids]).fetchall()}
         india = {r[0] for r in conn.execute(_INDIA, [ids]).fetchall()}
         erased = {r[0] for r in conn.execute(_ERASED, [ids]).fetchall()}
     missing = [i for i in ids if i not in stored]
+    if not india_list_complete:
+        india = set(missing)
     return PullPlan(
         input_ids=len(ids),
         stored=len(stored),
         erased=sum(1 for i in missing if i in erased),
         left_source=sum(1 for i in missing if i not in india and i not in erased),
         to_look_up=[i for i in missing if i in india and i not in erased],
+        run_checks_india=not india_list_complete,
     )
 
 

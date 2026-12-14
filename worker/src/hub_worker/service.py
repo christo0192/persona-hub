@@ -40,9 +40,11 @@ and `persona_stat` (stats), the access check (access_check), the weekly quality 
 effort and stores codes and counts only), the retention prune (worker.prune_retention, access-log
 rows kept HUB_ACCESS_LOG_KEEP_DAYS; then worker.prune_seen, the seen-transcript rows that can never
 matter again, final rows kept HUB_SWEEP_DAYS + 15 days, at least 30; then worker.prune_dials, the
-packed dials kept HUB_FACTS_DIALS_KEEP_DAYS, only while the dials are on), and the
+packed dials kept HUB_FACTS_DIALS_KEEP_DAYS, only while the dials are on), the
 export of the app-owned tables (app_export; off unless `sources.json` names the destinations, and
-never run yet). The night's `sync_run` row carries each step's counts. Whatever the chat switches say,
+never run yet), and last the removal of quiet leads that were never analysed and of the India ids
+with no lead (retention.step; off unless HUB_RETENTION_MODE is dry_run or on). The night's
+`sync_run` row carries each step's counts. Whatever the chat switches say,
 the chat steps of the prune end with the transcript store's retention (worker.prune_chat_tx), and
 then the call list's "Called" ticks are pruned (worker.prune_call_list), guarded the same way.
 
@@ -101,6 +103,7 @@ from hub_worker.model_limit import (
 from hub_worker.model_runner import CodexRunner
 from hub_worker.quality.audit import run_weekly_audit
 from hub_worker.quality.settings import load_audit_settings
+from hub_worker.retention.step import run_retention
 from hub_worker.scheduler import (
     Loop,
     LoopContext,
@@ -987,9 +990,16 @@ class Service:
                 "access_check": self.access_check,
                 "quality_audit": self.quality_audit,
                 "prune_history": self.prune,
+                "retire_leads": self.retire_leads,
                 "export_app_tables": self.export_app_tables,
             }
         )
+
+    def retire_leads(self) -> dict[str, Any]:
+        """Keep only working leads (hub_worker.retention.step): with HUB_RETENTION_MODE on, quiet
+        leads that were never analysed are deleted in capped batches, then the India ids with no
+        lead; dry_run only counts; off does nothing."""
+        return run_retention(self.connect, self.facts_settings.retention)
 
     def record_housekeeping(
         self, steps: list[tuple[str, Callable[[], object]]]

@@ -242,6 +242,7 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
         ("worker", "chat_tx_plan"),
         ("worker", "chat_tx_put"),
         ("worker", "chat_tx_stats"),
+        ("worker", "clear_retired"),
         ("worker", "export_access_log"),
         ("worker", "export_rows"),
         ("worker", "lead_open_burst"),
@@ -250,8 +251,13 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
         ("worker", "prune_chat"),
         ("worker", "prune_chat_tx"),
         ("worker", "prune_dials"),
+        ("worker", "prune_india_ids"),
         ("worker", "prune_retention"),
         ("worker", "prune_seen"),
+        ("worker", "retention_candidates"),
+        ("worker", "retention_preview"),
+        ("worker", "retire_leads"),
+        ("worker", "retired_among"),
     ]
 
 
