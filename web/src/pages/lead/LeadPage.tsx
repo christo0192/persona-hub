@@ -88,7 +88,7 @@ function LeadNotFound() {
         page
         icon="search"
         title="Lead not found"
-        body="There is no lead with this ID that you can open. Check the ID, or find the lead in the leads list."
+        body="There is no lead with this ID that you can open. Check the ID, or find the lead in the leads list. An older lead that has gone quiet is not kept in the dashboard; it comes back by itself when it is called again."
         actions={
           <Link className="btn btn-p" to="/leads">
             Go to leads

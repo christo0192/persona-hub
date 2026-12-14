@@ -218,11 +218,11 @@ function OrgHome({ me }: { me: Me }) {
         {(c) => (
           <StatBand label="All pods in figures">
             <Stat label="Leads" value={c.in_scope} sub={`${fmt(c.my_leads)} in working statuses`} to={leadsHref()} testId="stat-leads" />
-            <Stat label="Enrolled" value={c.enrolled} sub={`${pct(c.enrolled, c.in_scope)} of leads`} to={leadsHref({ enrolled: true })} testId="stat-enrolled" />
+            <Stat label="Enrolled" value={c.enrolled} sub={`${pct(c.enrolled, c.in_scope)} of leads in the dashboard`} to={leadsHref({ enrolled: true })} testId="stat-enrolled" />
             <Stat
               label="Placed in a persona"
               value={breakdown.data ? placed : " "}
-              sub={breakdown.data ? `${pct(placed, c.in_scope)} of leads, on evidence` : "On evidence"}
+              sub={breakdown.data ? `${pct(placed, c.in_scope)} of leads in the dashboard, on evidence` : "On evidence"}
               to="/personas"
               testId="stat-placed"
             />
