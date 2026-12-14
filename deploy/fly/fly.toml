@@ -107,6 +107,10 @@ kill_timeout = 90
 #   HUB_BQ_TRANSCRIPT_TABLE    project.dataset.table of the transcripts
 #   HUB_BQ_KEY_JSON_B64        the read-only service-account key file, base64 (the entrypoint
 #                              writes it to /run/hub/bq-key.json, readable by the worker only)
+#   HUB_BQ_ARCHIVE_KEY_JSON_B64  optional: a separate writer key of the warehouse archive, base64
+#                              (written to /run/hub/bq-archive-key.json, HUB_BQ_ARCHIVE_CREDENTIALS
+#                              points at it); with the read key instead, set HUB_BQ_ARCHIVE_CREDENTIALS
+#                              to /run/hub/bq-key.json. Off until HUB_ARCHIVE_MODE is set.
 
 # The volume: /data/codex (the model CLI's login, user codexrun only) and /data/private (the
 # private prompt, taxonomy, rules and word lists, user hub only). Created once with

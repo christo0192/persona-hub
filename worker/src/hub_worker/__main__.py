@@ -18,6 +18,10 @@ Modes:
                    --months (default 6) through the facts sync, in batches of --batch-days
                    (default 31), resuming an unfinished backfill; --restart starts it again;
                    --dry-run prints the bytes the queries would scan and runs nothing
+  --archive-init   create the warehouse archive's snapshot table, erased-ids table and latest view
+                   from the code's schema when they do not exist and HUB_BQ_ARCHIVE_CREDENTIALS may
+                   create them (a no-op when they exist; a message, exit 1, when the key may not);
+                   needs the `archive` object of the private sources file; never prints a name
   --load-dials     (HUB_FACTS_DIALS=on only) take the lock and load every lead's dials without
                    a call row from the retention cutoff (HUB_FACTS_DIALS_KEEP_DAYS) into
                    lead_dial, one source query and one transaction per --chunk-leads leads
@@ -220,7 +224,74 @@ def default_sources(settings: Settings, env: Mapping[str, str] | None) -> Source
         exports=build_export(settings.private_dir, env),
         bq_day=account,
         chat_transcripts=build_chat_transcript_source(env, account, settings.chat) if tx else None,
+        archive=build_archive(settings, env),
     )
+
+
+def build_archive(settings: Settings, env: Mapping[str, str] | None, writer: Any | None = None) -> Any | None:
+    """The warehouse archive's tables and writer (hub_worker.archive) when the private sources file
+    has the `archive` object and HUB_BQ_ARCHIVE_CREDENTIALS is set; else None (the mirror is then
+    "not configured"). The writer runs load jobs in HUB_BQ_PROJECT and HUB_BQ_LOCATION with that key;
+    nothing connects until the first load. A wrong `archive` object or setting raises."""
+    from hub_worker.archive.config import load_archive_config
+    from hub_worker.archive.writer import ArchiveTables, GoogleArchiveWriter
+    from hub_worker.retention.settings import load_archive_settings
+    from hub_worker.sources.settings import load_bq_connection
+
+    archive = load_archive_settings(env)
+    config = load_archive_config(settings.private_dir)
+    if config is None or archive.credentials_path is None:
+        return None
+    if writer is None:
+        conn = load_bq_connection(env)
+        writer = GoogleArchiveWriter(conn.project, archive.credentials_path, conn.location)
+    return ArchiveTables(config, writer)
+
+
+def describe_archive(settings: Settings, env: Mapping[str, str] | None) -> str:
+    """`--check`: whether the archive is configured, its mode and limits (no table name). Read only."""
+    from hub_worker.archive.config import load_archive_config
+    from hub_worker.retention.settings import archive_check_line, load_archive_settings
+
+    try:
+        has_object = load_archive_config(settings.private_dir) is not None
+        return archive_check_line(load_archive_settings(env), has_object)
+    except (ConfigError, PrivateContentError) as e:
+        return f"archive: settings invalid ({e})"
+
+
+def archive_init(
+    settings: Settings,
+    env: Mapping[str, str] | None,
+    *,
+    writer: Any | None = None,
+    out: Callable[[str], None] = print,
+) -> int:
+    """`--archive-init`: create the archive's tables and view when missing (hub_worker.archive.writer).
+    Exit 2 when the archive is not configured, 1 when the key may not create them or a call fails."""
+    from hub_worker.archive.config import load_archive_config
+    from hub_worker.archive.writer import GoogleArchiveWriter, init_archive
+    from hub_worker.retention.settings import load_archive_settings
+    from hub_worker.sources.settings import load_bq_connection
+
+    try:
+        archive = load_archive_settings(env)
+        config = load_archive_config(settings.private_dir)
+        if config is None or archive.credentials_path is None:
+            out("archive init: not configured (needs HUB_BQ_ARCHIVE_CREDENTIALS and the archive object of "
+                "sources.json)")
+            return EXIT_CONFIG
+        if writer is None:
+            conn = load_bq_connection(env)
+            writer = GoogleArchiveWriter(conn.project, archive.credentials_path, conn.location)
+    except (ConfigError, PrivateContentError) as e:
+        out(f"archive init: settings invalid ({e})")
+        return EXIT_CONFIG
+    try:
+        return init_archive(config, writer, out)
+    except Exception as e:  # a message, never a traceback (the library's text may name a table)
+        out(f"archive init FAILED ({type(e).__name__}); nothing else was changed")
+        return 1
 
 
 def describe_sources(sources: Sources) -> str:
@@ -292,6 +363,11 @@ def _parser() -> argparse.ArgumentParser:
         "--load-dials",
         action="store_true",
         help="load every lead's dials without a call row once (HUB_FACTS_DIALS=on), in chunks of leads",
+    )
+    mode.add_argument(
+        "--archive-init",
+        action="store_true",
+        help="create the warehouse archive's tables and view when missing (needs the archive key and object)",
     )
     mode.add_argument(
         "--poll-dry-run",
@@ -718,6 +794,9 @@ def main(
         return _refuse(str(e), EXIT_CONFIG)
     configure_logging(settings.log_level, settings.log_salt)
 
+    if args.archive_init:
+        return archive_init(settings, env)
+
     if args.check:
         try:
             check_database(db)
@@ -732,6 +811,7 @@ def main(
             print(describe_dials(env, db))
             print(describe_pod_mapping(sources, db))
         print(describe_retention(env))
+        print(describe_archive(settings, env))
         line, readable = describe_bq_day(sources)
         print(line)
         print(describe_model_limit(settings, db))

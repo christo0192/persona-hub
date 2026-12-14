@@ -14,10 +14,14 @@ if [ $# -eq 0 ]; then
   echo "usage: hub-run <command> [arguments...]" >&2
   exit 2
 fi
-unset HUB_BQ_KEY_JSON_B64
+unset HUB_BQ_KEY_JSON_B64 HUB_BQ_ARCHIVE_KEY_JSON_B64
 if [ -f /run/hub/bq-key.json ]; then
   HUB_BQ_CREDENTIALS=/run/hub/bq-key.json
   export HUB_BQ_CREDENTIALS
+fi
+if [ -f /run/hub/bq-archive-key.json ]; then
+  HUB_BQ_ARCHIVE_CREDENTIALS=/run/hub/bq-archive-key.json
+  export HUB_BQ_ARCHIVE_CREDENTIALS
 fi
 cd /tmp/hub
 exec setpriv --reuid=hub --regid=hub --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- \

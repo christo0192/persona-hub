@@ -1,0 +1,121 @@
+-- The archive's tables and view, rendered from hub_worker.archive.schema (do not edit by hand;
+-- a test keeps this file equal to the definition). Replace the three placeholders with the full
+-- names project.dataset.table of the private sources file's `archive` object, all in one dataset
+-- in the sources' location, then run the statements once. `python -m hub_worker --archive-init`
+-- creates the same objects when its key may create tables.
+
+CREATE TABLE `{archive_table}` (
+  snapshot_id STRING NOT NULL,
+  lead_id STRING NOT NULL,
+  archived_at TIMESTAMP NOT NULL,
+  reason STRING NOT NULL,
+  schema_version INT64 NOT NULL,
+  content_digest STRING NOT NULL,
+  doc_json STRING NOT NULL,
+  analysed_at TIMESTAMP,
+  analysed_through TIMESTAMP,
+  model STRING,
+  prompt_version STRING,
+  taxonomy_version STRING,
+  rules_version STRING,
+  source_calls ARRAY<STRING>,
+  card_json STRING,
+  placement_json STRING,
+  not_enrolled_json STRING,
+  persona STRUCT<
+    code STRING,
+    suggested STRING,
+    placement_json STRING,
+    qualified_at TIMESTAMP,
+    method STRING,
+    rules_version STRING,
+    changed_at TIMESTAMP
+  >,
+  calls ARRAY<STRUCT<
+    call_id STRING,
+    transcript_id STRING,
+    started_at TIMESTAMP,
+    version INT64,
+    card_json STRING,
+    persona_before STRING,
+    persona_after STRING,
+    model STRING,
+    prompt_version STRING,
+    rules_version STRING,
+    transcript_source STRING,
+    timings_json STRING,
+    checks_json STRING,
+    created_at TIMESTAMP
+  >>,
+  items ARRAY<STRUCT<
+    item_id STRING,
+    call_id STRING,
+    call_started_at TIMESTAMP,
+    kind STRING,
+    category STRING,
+    quote STRING,
+    minute NUMERIC,
+    is_primary BOOL,
+    method STRING,
+    provisional BOOL,
+    what STRING,
+    source STRING,
+    detail_json STRING
+  >>,
+  exchanges ARRAY<STRUCT<
+    exchange_id STRING,
+    call_id STRING,
+    persona_code STRING,
+    objection_theme STRING,
+    lead_quote STRING,
+    advisor_reply_summary STRING,
+    advisor_turn STRING,
+    outcome STRING,
+    approach_code STRING,
+    before_sale BOOL,
+    lead_enrolled BOOL
+  >>,
+  factors ARRAY<STRUCT<
+    factor_id STRING,
+    call_id STRING,
+    call_started_at TIMESTAMP,
+    category STRING,
+    what STRING,
+    quote STRING,
+    quote_speaker STRING,
+    minute NUMERIC,
+    is_primary BOOL
+  >>,
+  promises ARRAY<STRUCT<
+    promise_key STRING,
+    made_by STRING,
+    what STRING,
+    quote STRING,
+    call_id STRING,
+    call_no INT64,
+    minute NUMERIC,
+    made_on DATE,
+    due_on DATE,
+    due_source STRING,
+    resolved_by_call_id STRING,
+    state STRING,
+    mark STRUCT<
+      mark STRING,
+      marked_at TIMESTAMP,
+      marked_by STRING
+    >
+  >>
+)
+PARTITION BY DATE(archived_at)
+CLUSTER BY lead_id
+OPTIONS (description = 'Lead analysis snapshots, schema v1; see docs/archive-schema.md');
+
+CREATE TABLE `{erased_table}` (
+  lead_id STRING NOT NULL,
+  erased_at TIMESTAMP NOT NULL
+);
+
+CREATE VIEW `{latest_view}` AS
+SELECT s.* FROM `{archive_table}` s
+WHERE s.lead_id NOT IN (SELECT e.lead_id FROM `{erased_table}` e)
+QUALIFY ROW_NUMBER() OVER (PARTITION BY s.lead_id ORDER BY s.archived_at DESC, s.snapshot_id) = 1;

@@ -73,6 +73,8 @@ from psycopg import errors as pg_errors
 from hub_worker.access_check import run_access_check
 from hub_worker.analysis.pipeline import Deps
 from hub_worker.app_export import AppTableExport
+from hub_worker.archive.mirror import run_archive_mirror
+from hub_worker.archive.writer import ArchiveTables
 from hub_worker.chat.handoff import TxHandoff
 from hub_worker.chat.prompt import ChatPrompt
 from hub_worker.chat.runner import ChatRunner
@@ -103,6 +105,7 @@ from hub_worker.model_limit import (
 from hub_worker.model_runner import CodexRunner
 from hub_worker.quality.audit import run_weekly_audit
 from hub_worker.quality.settings import load_audit_settings
+from hub_worker.retention.settings import load_archive_settings
 from hub_worker.retention.step import run_retention
 from hub_worker.scheduler import (
     Loop,
@@ -200,6 +203,9 @@ class Sources:
     # the lead chat's transcript fills: a transcript source on the day account's `chat`
     # allowance (built only with HUB_CHAT and HUB_CHAT_TX on); None: no fill from BigQuery
     chat_transcripts: Any | None = None
+    # the warehouse archive's tables and writer (hub_worker.archive), built only with the archive key
+    # and the `archive` object of the private sources file; None: the mirror is not configured
+    archive: ArchiveTables | None = None
 
 
 class MaskerCache:
@@ -260,6 +266,7 @@ class Service:
         self.sources = sources
         self.poller_settings = load_poller_settings(env)
         self.facts_settings = load_facts_settings(env)
+        self.archive_settings = load_archive_settings(env)
         # the calls refresh (sync.calls_refresh), off unless HUB_CALLS_REFRESH_MIN is set; one lock
         # keeps it and the fixed facts runs from overlapping
         self.refresh_settings = load_calls_refresh_settings(env)
@@ -990,10 +997,18 @@ class Service:
                 "access_check": self.access_check,
                 "quality_audit": self.quality_audit,
                 "prune_history": self.prune,
+                "archive_mirror": self.archive_mirror,
                 "retire_leads": self.retire_leads,
                 "export_app_tables": self.export_app_tables,
             }
         )
+
+    def archive_mirror(self) -> dict[str, Any]:
+        """The nightly mirror of finished analysis to the warehouse archive (hub_worker.archive.mirror):
+        off does nothing; dry_run builds and counts the documents and sends nothing; on sends the changed
+        leads in load jobs and marks them, or says "not configured" without the key or the archive
+        object of the private sources file."""
+        return run_archive_mirror(self.connect, self.archive_settings, self.sources.archive)
 
     def retire_leads(self) -> dict[str, Any]:
         """Keep only working leads (hub_worker.retention.step): with HUB_RETENTION_MODE on, quiet

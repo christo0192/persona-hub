@@ -59,6 +59,12 @@
       "access_log": "example-project.hub_results.access_log"
     }
   },
+  "archive": {
+    "_note": "The nightly mirror of finished analysis (HUB_ARCHIVE_MODE): the snapshot table, the erased-ids table and the latest view, all in one dataset of their own. Without this object (or without HUB_BQ_ARCHIVE_CREDENTIALS) the archive is not configured.",
+    "table": "example-project.hub_archive.lead_analysis_v1",
+    "erased": "example-project.hub_archive.lead_analysis_erased",
+    "latest": "example-project.hub_archive.lead_analysis_latest"
+  },
   "checks": {
     "inventory": {
       "projects": ["example-project"],
