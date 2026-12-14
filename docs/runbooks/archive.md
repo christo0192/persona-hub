@@ -1,0 +1,126 @@
+# Runbook: the analysis archive
+
+The nightly housekeeping step `archive_mirror` appends every changed lead analysis to a warehouse
+table with load jobs (no query text). It is off until `HUB_ARCHIVE_MODE` is set, and with `on` it
+does nothing ("not configured") until it has a key and the `archive` object of the private
+`sources.json`. The table's columns are documented in [../archive-schema.md](../archive-schema.md).
+Names below are placeholders: `{project}` (the job project, `HUB_BQ_PROJECT`), `{archive_dataset}`,
+`{archive_table}`, `{erased_table}`, `{latest_view}`, `{read_sa}` and `{writer_sa}` (service
+account emails). Real names go only into the private files and secrets.
+
+## 1. What the owner provides, in order
+
+1. **A dataset of its own** for the archive, in the same location as the sources (US): not the
+   results dataset, so it can be shared read-only with analysts without the app export's emails
+   and access log.
+2. **Write access for one key**, either of:
+   - *Recommended (two keys):* a writer service account `{writer_sa}` with a custom role holding
+     `bigquery.tables.get` and `bigquery.tables.updateData` on `{archive_dataset}` only, and
+     BigQuery Job User (`bigquery.jobs.create`) on `{project}`. It can append to the archive and
+     run jobs, nothing else: it cannot create, delete or overwrite tables, so the owner creates
+     them from the template (step 6), and the read key stays read-only.
+   - *Simpler (one key):* BigQuery Data Editor on `{archive_dataset}` only, for the existing read
+     service account `{read_sa}`. Be plain about what that means: the read key could then also
+     delete or overwrite the archive's tables, not only append to them (the worker's code never
+     does, but the key would allow it if it leaked). That key can create the tables itself
+     (step 6); afterwards the grant can be narrowed again to the two append permissions above,
+     because the nightly step needs no creation rights.
+3. **Read access for the read key**, only if its data access is granted per dataset: BigQuery
+   Data Viewer on `{archive_dataset}` for `{read_sa}` (the read-back queries run as it; nothing
+   reads the archive back yet).
+4. **The key setting**, one of:
+   - the read key: `HUB_BQ_ARCHIVE_CREDENTIALS=/run/hub/bq-key.json` (a plain setting, the file is
+     already written by the entrypoint);
+   - a separate writer key: the Fly secret `HUB_BQ_ARCHIVE_KEY_JSON_B64` (the key file, base64);
+     the entrypoint writes it to `/run/hub/bq-archive-key.json`, readable by the worker only, and
+     points `HUB_BQ_ARCHIVE_CREDENTIALS` at it.
+5. **The `archive` object** in the private `sources.json` on the volume:
+
+   ```json
+   "archive": {
+     "table": "{project}.{archive_dataset}.{archive_table}",
+     "erased": "{project}.{archive_dataset}.{erased_table}",
+     "latest": "{project}.{archive_dataset}.{latest_view}"
+   }
+   ```
+
+   All three in one dataset, all different; `latest` may be left out (it then defaults to the
+   table's name followed by `_latest`). `worker/private.example/sources.json` shows the shape with
+   invented names.
+6. **The tables and the view**, either:
+   - `hub-run python -m hub_worker --archive-init` (from `fly ssh console`): creates whatever is
+     missing from the worker's schema, does nothing when all exist, and when the key may not
+     create tables says so (exit 1) without changing anything (creation rights given only for this
+     can be taken away again afterwards); or
+   - the owner runs [../archive/lead_analysis_v1.sql.template](../archive/lead_analysis_v1.sql.template)
+     once, with the three placeholders replaced by the names of step 5.
+7. **The database migration** `20261223003000_analysis_archive` (the marks table and four worker
+   functions), applied before the worker version that has this step.
+
+## 2. Switching it on
+
+1. `hub-run python -m hub_worker --check` prints `archive: configured (mode ...)` or
+   `archive: not configured (...)` with what is missing; never a table name.
+2. Set `HUB_ARCHIVE_MODE=dry_run` for one night. The night's run row (`sync_run`, lane
+   `housekeeping`, step `archive_mirror`) shows `would_send`, `backfill`, `unchanged`, `bytes` and
+   `erased_pending`; nothing is sent or written to the database.
+3. Set `HUB_ARCHIVE_MODE=on`. The first nights send every analysed lead as `backfill`, at most
+   `HUB_ARCHIVE_NIGHT_MAX` (5000) a night in load jobs of `HUB_ARCHIVE_BATCH` (200), within
+   `HUB_ARCHIVE_MINUTES` (20); then only changed leads, normally a few hundred a night. Every night
+   the full check also compares one slice of all analysed leads with the archive (each lead once
+   every `HUB_ARCHIVE_SWEEP_DAYS`, 7, nights) and sends what differs as `sweep`. The database does
+   the comparing itself, so only leads that differ are downloaded (`docs_read`); the check runs
+   first, with at most half the time budget, and a slice cut short resumes where it stopped. The
+   step's counts are in the night's run row (`sent`, `backfill`, `mirror`, `sweep`, `unchanged`,
+   `docs_read`, `invalid`, `invalid_codes`, `sweep_checked`, `sweep_stale`, `sweep_finished`,
+   `sweep_overdue`, `out_of_time`, `load_jobs`, `erased_sent`, `finished`) and in `sync_state` `housekeeping` / `archive_mirror` (`night`, with the kept
+   position).
+4. Keep one night's partition below the read side's per-query cap
+   (`HUB_BQ_ARCHIVE_QUERY_MAX_BYTES`, 2 GB): a read-back query reads whole day partitions, so the
+   night's load (`bytes` in the run row) times the nights a query spans must stay under it. Lower
+   `HUB_ARCHIVE_NIGHT_MAX` during the backfill if a night comes near it.
+
+To stop it, set `HUB_ARCHIVE_MODE=off`: nothing is read or sent from the next night. Nothing in the
+database depends on the archive yet.
+
+## 3. When the step fails
+
+| What the run row or log says | Cause and fix |
+|---|---|
+| `skipped: not configured` | `on` without `HUB_BQ_ARCHIVE_CREDENTIALS` or without the `archive` object; see section 1 |
+| `failed: ArchiveNotReady` | a table is missing or lacks a column this code writes; run `--archive-init`, or compare the table with the template. Nothing was sent |
+| `failed: ArchiveLoadFailed` (with `failed_job` and `failed_reasons`) | a load job failed, timed out or reported row errors (permissions, a changed table); look the job up by its id in the warehouse's job history. Nothing of that page was marked; the next night sends it again (a job that finished after the worker stopped waiting leaves duplicate rows, which the view hides). Pages sent before it stay sent and marked |
+| `failed: ArchiveForbidden` / `ArchiveMissing` / `ArchiveCallFailed` | the key lost its grant, the dataset or table is gone, or a call failed or timed out (only the error's class name is logged) |
+| `failed: MirrorFailed`, `invalid` above 0 | a lead's document could not be built or turned into a row (bad data, or a code and schema mismatch); the rest of its page was sent and the position moved on. The full check tries the lead again within `HUB_ARCHIVE_SWEEP_DAYS` nights, so once the data or the code is fixed it goes without anyone naming it |
+| `sweep_overdue` above 0 (a warning line) | some slices of the full check were not completed within twice `HUB_ARCHIVE_SWEEP_DAYS` days: the budget or the night's limit is too tight for the backlog; raise `HUB_ARCHIVE_MINUTES` or `HUB_ARCHIVE_NIGHT_MAX` for a while. The step does not fail for it |
+| `out_of_time: true` | the time budget ran out; the step stopped after the page it was on, and the next night carries on |
+| a database error | the migration is missing, or the database was busy; the next night retries from the kept position |
+
+Duplicates from a crash between a load and its marks are expected and harmless: they carry the
+same `snapshot_id`, and the latest view picks one.
+
+## 4. Rotating the writer key
+
+1. Create a new key for the service account that writes (the read SA or `{writer_sa}`).
+2. Put it in place: for the read key, the usual read-key rotation
+   ([rotate-secrets.md](rotate-secrets.md)); for a separate key, `fly secrets set
+   HUB_BQ_ARCHIVE_KEY_JSON_B64=...` (from a local file, never pasted into a shell history).
+3. Run `--check`, then let one night run (or `hub-run python -m hub_worker --housekeeping` at
+   night) and confirm `archive_mirror` sent or skipped without `failed`.
+4. Delete the old key in the cloud console.
+
+## 5. Purging erased leads and old snapshots (owner, later)
+
+The worker never deletes from the archive (with the recommended writer key it cannot; with the
+single-key option it could but never does). Erased leads are hidden by the view at once; their rows, and superseded snapshots older than 180 days, are removed by an
+owner-owned scheduled query, monthly, in the archive's location:
+
+```sql
+DELETE FROM `{project}.{archive_dataset}.{archive_table}` s
+WHERE s.lead_id IN (SELECT lead_id FROM `{project}.{archive_dataset}.{erased_table}`)
+   OR (s.archived_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 180 DAY)
+       AND EXISTS (SELECT 1 FROM `{project}.{archive_dataset}.{archive_table}` n
+                   WHERE n.lead_id = s.lead_id AND n.archived_at > s.archived_at))
+```
+
+It is not needed to start. The erased-ids table itself is kept: it is what keeps an id hidden.

@@ -11,7 +11,8 @@ dependencies = ["psycopg[binary]>=3.2,<4"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
-# The real BigQuery transcript source. Imported lazily, so tests and CI never need it.
+# The real BigQuery sources and the archive writer. Imported lazily, so the worker's tests run without
+# it (they skip the adapter tests); CI installs it so those adapter tests run there too.
 bigquery = ["google-cloud-bigquery>=3.20"]
 # Name detection in masking. Optional: the regex layer works without it, and the
 # worker refuses to send text to the model without it unless told otherwise.

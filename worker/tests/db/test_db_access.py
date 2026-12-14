@@ -228,6 +228,9 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
     assert rows == [
         ("worker", "access_check"),
         ("worker", "apply_person_teams"),
+        ("worker", "archive_changed"),
+        ("worker", "archive_docs"),
+        ("worker", "archive_sweep"),
         ("worker", "chat_claim"),
         ("worker", "chat_context"),
         ("worker", "chat_finish"),
@@ -247,6 +250,7 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
         ("worker", "export_rows"),
         ("worker", "lead_open_burst"),
         ("worker", "lock_teams"),
+        ("worker", "mark_archived"),
         ("worker", "prune_call_list"),
         ("worker", "prune_chat"),
         ("worker", "prune_chat_tx"),

@@ -16,6 +16,7 @@ or a commit: secrets go from a local file straight into the place that keeps the
 | [rotate-secrets.md](rotate-secrets.md) | A secret is due for rotation (every 90 days) or may have leaked |
 | [database-restore.md](database-restore.md) | Data in the hosted database was lost or damaged |
 | [quality-gate.md](quality-gate.md) | Before launch: measure what the production reading changes (the quality gate), over several nights |
+| [archive.md](archive.md) | The nightly mirror of finished analysis to the warehouse archive is to be provisioned, switched on, or has failed; the writer key is due for rotation |
 
 ## What runs where
 
@@ -37,6 +38,7 @@ wait for an approval on their GitHub environment.
 | Database password of the migration role | GitHub environment `production-db` (inside `SUPABASE_DB_URL`); your local `.env.deploy` | deploy-db, the tools |
 | Worker role password, worker connection strings, log salt | Fly secrets; your local `.env.deploy` and `.env.worker` | the worker |
 | BigQuery service-account key | Fly secret `HUB_BQ_KEY_JSON_B64` | the worker (as a file only it can read) |
+| Archive writer key (optional, when not the read key) | Fly secret `HUB_BQ_ARCHIVE_KEY_JSON_B64` | the worker's nightly archive step (as a file only it can read) |
 | Model CLI login | The Fly volume, `/data/codex`, readable by the CLI's own user only | the model CLI |
 | Private prompt, taxonomy, rules, word lists | The Fly volume, `/data/private`, readable by the worker only; your own safe copy | the worker |
 | Fly token for deploys | GitHub environment `production-worker` | deploy-worker |
