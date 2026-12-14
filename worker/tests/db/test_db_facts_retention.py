@@ -1,6 +1,7 @@
 """The facts sync with HUB_RETENTION_MODE: which leads it stores, the whole call history of a lead
-coming back, the cap on those, India ids for stored leads only, the recency of the transcripts that
-pull a lead in, and dry_run writing exactly what off writes. Real Postgres, role hub_worker, the
+coming back (removed before, or active before this run's calls read), the cap on those, India ids
+for stored leads only, the recency of the transcripts that pull a lead in, and dry_run writing
+exactly what off writes. Real Postgres, role hub_worker, the
 in-memory facts source; every id and value is invented."""
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ def status_map(example_dir) -> StatusMap:
 def leads() -> list[LeadRow]:
     return [
         LeadRow("300001", owner_name="Advisor One", lead_status="chasing", entry_date=date(2026, 10, 20)),
-        # entered long ago, never dialled since: not working
+        # entered long ago, no dial and no call for a hundred days: not working
         LeadRow("300002", owner_name="Advisor One", lead_status="chasing", entry_date=OLD),
         # entered long ago, dialled ten days ago: working
         LeadRow(
@@ -48,7 +49,7 @@ def leads() -> list[LeadRow]:
 def calls() -> list[CallRow]:
     return [
         CallRow("C-300001-1", "300001", NOW - DAY, 300_000, True, True),
-        CallRow("C-300002-1", "300002", NOW - DAY, 300_000, True, True),
+        CallRow("C-300002-1", "300002", NOW - 100 * DAY, 300_000, True, True),
         CallRow("C-300003-1", "300003", NOW - 10 * DAY, 300_000, True, True),
     ]
 
@@ -225,3 +226,89 @@ def test_pull_leads_names_every_lead_not_stored_while_retention_is_on(su, wconn)
     assert (complete.to_look_up, complete.left_source, complete.erased) == (["300002"], 1, 1)
     partial = pull.plan(wconn, ids, india_list_complete=False)
     assert (partial.to_look_up, partial.erased, partial.run_checks_india) == (["300002", "300003"], 1, True)
+
+
+def retire_record(su, *ids: str) -> None:
+    """The removal record the nightly step leaves (worker.retire_leads)."""
+    for lead_id in ids:
+        su.execute("insert into private.lead_retired (lead_id) values (%s)", [lead_id])
+
+
+def records(su) -> list[str]:
+    return stored(su, "lead_retired")
+
+
+def pending_transcript(su, lead_id: str) -> None:
+    su.execute(
+        "insert into private.transcript_seen (call_id, transcript_id, hubspot_id, state, source_call_at)"
+        " values (%s, %s, %s, 'pending_lead', now() - interval '1 day')",
+        [f"C-{lead_id}-9", f"t-{lead_id}-9", lead_id],
+    )
+
+
+def removed_lead(lead_id: str, entry_date: date = OLD) -> LeadRow:
+    return LeadRow(lead_id, owner_name="Advisor One", lead_status="chasing", entry_date=entry_date)
+
+
+def old_call(lead_id: str) -> CallRow:
+    return CallRow(f"C-{lead_id}-1", lead_id, NOW - 200 * DAY, 500_000, True, True)
+
+
+def test_a_removed_lead_named_by_a_transcript_comes_back_with_its_old_calls(su, wconn, status_map):
+    run_facts_sync(wconn, source(), status_map, settings(), now=NOW)  # sets the calls watermark
+    retire_record(su, "300006")
+    pending_transcript(su, "300006")
+    src = source([*leads(), removed_lead("300006")], [*calls(), old_call("300006")])
+    report = run_facts_sync(wconn, src, status_map, settings(), now=NOW + DAY)
+    assert report.ok and "300006" in stored(su)
+    assert "C-300006-1" in stored(su, "call", "call_id")  # 200 days old: only the direct lookup has it
+    assert records(su) == [] and report.counts["retired_cleared"] == 1
+    assert report.counts["leads_returning_retired"] == 1 and report.counts["history_lookups"] == 1
+
+
+def test_a_removed_lead_back_with_a_new_cycle_comes_back_with_its_old_calls(su, wconn, status_map):
+    run_facts_sync(wconn, source(), status_map, settings(), now=NOW)
+    retire_record(su, "300007")
+    # a new cycle entered today: the entry date alone would not ask for the history
+    src = source([*leads(), removed_lead("300007", date(2026, 11, 5))], [*calls(), old_call("300007")])
+    report = run_facts_sync(wconn, src, status_map, settings(), now=NOW + DAY)
+    assert report.ok and "300007" in stored(su)
+    assert "C-300007-1" in stored(su, "call", "call_id")
+    assert records(su) == []
+
+
+def test_a_failed_lookup_defers_a_named_removed_lead_and_its_transcript_stays_pending(su, wconn, status_map):
+    run_facts_sync(wconn, source(), status_map, settings(), now=NOW)
+    retire_record(su, "300006")
+    pending_transcript(su, "300006")
+    src = source([*leads(), removed_lead("300006")], [*calls(), old_call("300006")], fail_on="lookup_calls")
+    report = run_facts_sync(wconn, src, status_map, settings(), now=NOW + DAY)
+    assert report.ok and report.counts["leads_return_deferred"] == 1
+    assert "300006" not in stored(su) and records(su) == ["300006"]
+    state = su.execute("select state from private.transcript_seen where hubspot_id = '300006'").fetchone()[0]
+    assert state == "pending_lead"
+
+
+def test_the_cap_takes_named_leads_first(su, wconn, status_map):
+    run_facts_sync(wconn, source(), status_map, settings(), now=NOW)
+    retire_record(su, "300006")
+    pending_transcript(su, "300006")
+    # 300004 was dialled more recently, but 300006 is named by a transcript
+    src = source([*leads(), returning(), removed_lead("300006")], [*returning_calls(), old_call("300006")])
+    report = run_facts_sync(wconn, src, status_map, settings(return_run_max=1), now=NOW + DAY)
+    assert report.ok and report.counts["leads_return_deferred"] == 1
+    assert "300006" in stored(su) and "300004" not in stored(su)
+
+
+def test_the_filter_counts_enrolment_and_this_runs_calls_like_the_night(su, wconn, status_map):
+    sold = LeadRow("300008", owner_name="Advisor One", lead_status="chasing", entry_date=OLD,
+                   sale_date=date(2026, 3, 10))  # fmt: skip
+    rows = [*leads(), sold]
+    # a call in this run's read is activity, as a stored call is for the nightly rule
+    called = [c for c in calls() if c.lead_id != "300002"] + [
+        CallRow("C-300002-2", "300002", NOW - 2 * DAY, 300_000, True, True)
+    ]
+    report = run_facts_sync(wconn, source(rows, called), status_map, settings(keep_enrolled=False), now=NOW)
+    assert stored(su) == ["300001", "300002", "300003"] and report.counts["leads_skipped_not_working"] == 1
+    report = run_facts_sync(wconn, source(rows, called), status_map, settings(), now=NOW + DAY)
+    assert "300008" in stored(su)  # keep_enrolled on: written enrolled, so kept

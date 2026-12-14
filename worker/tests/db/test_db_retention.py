@@ -62,6 +62,21 @@ def add_call(su, call_id: str, lead_id: str, days_ago: int) -> None:
     )
 
 
+def ask(su, lead_id: str) -> None:
+    su.execute(
+        "insert into private.chat_request (user_id, lead_id, client_key, question)"
+        " values (%s, %s, gen_random_uuid(), 'What did the lead ask about?')",
+        [USER, lead_id],
+    )
+
+
+def tick(su, lead_id: str) -> None:
+    su.execute(
+        "insert into private.call_list_done (user_id, lead_id, day) values (%s, %s, private.today_ist() - 3)",
+        [USER, lead_id],
+    )
+
+
 def candidates(wconn, analysed: bool = False, limit: int = 1000, opts=None) -> list[str]:
     with transaction(wconn):
         return [
@@ -122,6 +137,10 @@ def test_candidates_leave_out_every_lead_with_a_reason_to_stay(su, wconn):
     su.execute("insert into private.lead_insight (lead_id, card) values ('X1', %s)", [Jsonb({"s": "card"})])
     add_lead(su, "C1")
     add_call(su, "cc1", "C1", 20)  # a recent stored call is activity too
+    add_lead(su, "U1")  # a lead chat question
+    ask(su, "U1")
+    add_lead(su, "U2")  # an old "Called" tick
+    tick(su, "U2")
 
     assert candidates(wconn) == ["R1"]
     assert candidates(wconn, analysed=True) == ["X1"]
@@ -133,10 +152,11 @@ def test_candidates_leave_out_every_lead_with_a_reason_to_stay(su, wconn):
             0
         ]
     assert preview["kept"] == {
-        "audit": 1, "enrolled": 1, "grace": 1, "job": 2, "null_entry": 1, "open_transcript": 1, "working": 3,
+        "audit": 1, "enrolled": 1, "grace": 1, "job": 2, "null_entry": 1, "open_transcript": 1, "user": 2,
+        "working": 3,
     }  # fmt: skip
     assert preview["candidates"] == {"unanalysed": 1, "analysed": 1}
-    assert preview["leads"] == 12 and preview["held"] is False
+    assert preview["leads"] == 14 and preview["held"] is False and preview["retired_records"] == 0
     assert preview["bytes"]["lead"] > 0 and preview["bytes"]["call"] == 0
 
 
@@ -163,11 +183,6 @@ def test_retire_deletes_the_lead_with_its_rows_and_refuses_analysed_leads(su, wc
         " values ('R1', now() - interval '300 days', now() - interval '300 days',"
         " array[now() - interval '300 days'], array[1000], array[null::integer])"
     )
-    su.execute(
-        "insert into private.call_list_done (user_id, lead_id, day)"
-        " values (%s, 'R1', private.today_ist() - 300)",
-        [USER],
-    )
     add_lead(su, "R2")
     # an old finished job and a closed transcript row: no foreign key, they stay
     su.execute(
@@ -181,14 +196,20 @@ def test_retire_deletes_the_lead_with_its_rows_and_refuses_analysed_leads(su, wc
     add_lead(su, "X1")
     su.execute("insert into private.lead_insight (lead_id, card) values ('X1', %s)", [Jsonb({"s": "card"})])
     add_lead(su, "W1", 3)
+    add_lead(su, "U1")  # a user's "Called" tick: it stays until the tick is pruned
+    tick(su, "U1")
 
-    got = retire(wconn, ["R1", "R2", "X1", "W1", "GONE1", "R1"])
+    got = retire(wconn, ["R1", "R2", "X1", "W1", "U1", "GONE1", "R1"])
     assert got == {
-        "held": False, "asked": 5, "missing": 1, "locked_elsewhere": 0, "kept": 1, "refused_analysed": 1,
+        "held": False, "asked": 6, "missing": 1, "locked_elsewhere": 0, "kept": 2, "refused_analysed": 1,
         "retired": 2, "india_ids_deleted": 1,
     }  # fmt: skip
-    assert leads_now(su) == {"X1", "W1"}
-    for name in ("call", "activity_event", "lead_dial", "call_list_done", "india_lead_id"):
+    assert leads_now(su) == {"X1", "W1", "U1"}
+    # each removed lead leaves its record, for the facts sync
+    assert [r[0] for r in su.execute("select lead_id from private.lead_retired order by 1").fetchall()] == [
+        "R1", "R2",
+    ]  # fmt: skip
+    for name in ("call", "activity_event", "lead_dial", "india_lead_id"):
         assert su.execute(f"select count(*) from private.{name}").fetchone()[0] == 0, name
     assert su.execute("select count(*) from private.analysis_job where lead_id = 'R2'").fetchone()[0] == 1
     assert (
@@ -251,7 +272,9 @@ def test_the_hold_flag_stops_every_delete(su, wconn):
     su.execute("update private.app_flag set value = 'true' where name = 'retention_hold'")
     assert retire(wconn, ["R1"]) == {"held": True, "asked": 1, "retired": 0}
     with transaction(wconn):
-        assert wconn.execute("select worker.prune_india_ids()").fetchone()[0] == {"held": True, "deleted": 0}
+        assert wconn.execute("select worker.prune_india_ids()").fetchone()[0] == {
+            "held": True, "deleted": 0, "retired_erased": 0,
+        }  # fmt: skip
     assert leads_now(su) == {"R1"}
     assert su.execute("select count(*) from private.india_lead_id").fetchone()[0] == 2
 
@@ -262,16 +285,37 @@ def test_india_ids_without_a_lead_are_pruned(su, wconn):
         "insert into private.india_lead_id (lead_id, in_working_set, seen_at)"
         " values ('ORPHAN1', true, now()), ('ORPHAN2', false, now())"
     )
+    # the record of an erased lead goes too: it never loads again
+    su.execute("insert into private.lead_retired (lead_id) values ('GONE1'), ('GONE2')")
+    su.execute("insert into private.erasure_suppression (lead_id, requested_by) values ('GONE2', 'ops')")
     with transaction(wconn):
-        assert wconn.execute("select worker.prune_india_ids()").fetchone()[0] == {"held": False, "deleted": 2}
+        assert wconn.execute("select worker.prune_india_ids()").fetchone()[0] == {
+            "held": False, "deleted": 2, "retired_erased": 1,
+        }  # fmt: skip
     assert [r[0] for r in su.execute("select lead_id from private.india_lead_id").fetchall()] == ["W1"]
+    assert [r[0] for r in su.execute("select lead_id from private.lead_retired").fetchall()] == ["GONE1"]
+
+
+def test_the_records_are_read_and_cleared_only_through_the_worker_functions(su, wconn):
+    su.execute("insert into private.lead_retired (lead_id) values ('GONE1'), ('GONE2')")
+    with transaction(wconn):
+        got = wconn.execute("select worker.retired_among(%s)", [["GONE1", "W9"]]).fetchall()
+        assert [r[0] for r in got] == ["GONE1"]
+        assert wconn.execute("select worker.clear_retired(%s)", [["GONE1", "W9"]]).fetchone()[0] == 1
+    assert [r[0] for r in su.execute("select lead_id from private.lead_retired").fetchall()] == ["GONE2"]
+    for statement in ("select * from private.lead_retired", "delete from private.lead_retired"):
+        with pytest.raises(errors.InsufficientPrivilege), transaction(wconn):
+            wconn.execute(statement)
+    with pytest.raises(errors.InvalidParameterValue), transaction(wconn):
+        wconn.execute("select worker.retired_among(%s)", [[f"L{i}" for i in range(10001)]])
 
 
 MIGRATION = "20261222002900_lead_retention.sql"
 SUPABASE = Path(__file__).resolve().parents[3] / "supabase"
 NEW_FUNCTIONS = (
     "lead_is_working", "retention_opts", "retention_held", "retention_scan",
-    "retention_candidates", "retention_preview", "retire_leads", "prune_india_ids",
+    "retention_candidates", "retention_preview", "retire_leads", "prune_india_ids", "retired_among",
+    "clear_retired",
 )  # fmt: skip
 
 
@@ -286,14 +330,16 @@ def test_the_down_file_removes_everything_and_the_up_file_puts_it_back(su):
             0
         ]
         index = su.execute("select to_regclass('private.call_list_done_lead_id_idx')").fetchone()[0]
-        return functions, flags, index
+        table = su.execute("select to_regclass('private.lead_retired')").fetchone()[0]
+        return functions, flags, index, table
 
-    assert present() == (8, 1, "private.call_list_done_lead_id_idx")
+    up = (10, 1, "private.call_list_done_lead_id_idx", "private.lead_retired")
+    assert present() == up
     with su.transaction(force_rollback=True):
         su.execute((SUPABASE / "migrations_down" / MIGRATION).read_text(encoding="utf-8"))
-        assert present() == (0, 0, None)
+        assert present() == (0, 0, None, None)
         su.execute((SUPABASE / "migrations" / MIGRATION).read_text(encoding="utf-8"))
-        assert present() == (8, 1, "private.call_list_done_lead_id_idx")
+        assert present() == up
 
 
 def _connect(worker_url):
@@ -340,7 +386,7 @@ def test_the_step_on_deletes_in_capped_batches_then_prunes_india_ids(su, worker_
         "mode": "on", "candidates": 4, "batches": 2, "batches_timed_out": 0, "out_of_time": False,
         "held": False,
         "asked": 4, "missing": 0, "locked_elsewhere": 0, "kept": 0, "refused_analysed": 0, "retired": 4,
-        "india_ids_deleted": 4, "orphan_india_ids_deleted": 1,
+        "india_ids_deleted": 4, "orphan_india_ids_deleted": 1, "retired_erased": 0,
     }  # fmt: skip
     assert leads_now(su) == {"R4", "W1"}  # the oldest entry first, then lead id; one left for the next night
     assert _state(su)["retired"] == 4
@@ -357,4 +403,39 @@ def test_the_step_stops_at_its_time_budget_and_at_the_hold_flag(su, worker_url):
     su.execute("update private.app_flag set value = 'true' where name = 'retention_hold'")
     got = run_retention(_connect(worker_url), RetentionSettings(mode="on"))
     assert got["held"] is True and got["retired"] == 0 and got["orphan_india_ids_deleted"] == 0
+    assert len(leads_now(su)) == 2
+
+
+class _FailingSecondBatch:
+    """A worker connection whose second batch delete fails with an unexpected error."""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self._batches = 0
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._conn.close()
+
+    def execute(self, query, *args, **kwargs):
+        if "worker.retire_leads" in str(query):
+            self._batches += 1
+            if self._batches == 2:
+                raise RuntimeError("invented failure")
+        return self._conn.execute(query, *args, **kwargs)
+
+
+def test_an_unexpected_error_keeps_the_counts_of_the_batches_already_done(su, worker_url):
+    for i in range(3):
+        add_lead(su, f"R{i}")
+    connect_once = _connect(worker_url)
+    with pytest.raises(RuntimeError):
+        run_retention(lambda: _FailingSecondBatch(connect_once()), RetentionSettings(mode="on", batch=1))
+    state = _state(su)
+    assert state["failed"] == "RuntimeError" and state["retired"] == 1 and state["batches"] == 1
     assert len(leads_now(su)) == 2

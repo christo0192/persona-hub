@@ -37,10 +37,13 @@ Rules applied here (design 4.1, 4.5):
   `analysis_import pull-leads`); from then on it is a lead outside the working set like any other;
 - leads under erasure suppression are never loaded;
 - with HUB_RETENTION_MODE=on (hub_worker.retention) a lead not stored yet is inserted only when it
-  is working, or a transcript or the operator names it; a lead coming back gets its whole call
-  history from the direct lookup in the same run, or waits for a later run; India ids are written
-  only for stored leads; only transcripts of calls in the quiet window pull a lead in. dry_run
-  counts all of this (`*_dry` counts) and writes exactly what off writes;
+  is working, would be written enrolled, or a transcript or the operator names it. A lead the
+  nightly step removed before (it has a `lead_retired` record), or one whose last dial or entry
+  date is before this run's calls read, is inserted only with its whole call history from the
+  direct lookup of the same run, or waits for a later run; its record is cleared when it is
+  stored. India ids are written only for stored leads; only transcripts of calls in the quiet
+  window pull a lead in. dry_run counts all of this (`*_dry` counts) and writes exactly what off
+  writes;
 - people absent from HR, or marked inactive there, are set inactive (leavers);
 - a change of lead status or owner on a lead that already exists writes an `activity_event`;
 - the pod mapping (optional, `sync.pods`): read after HR, outside any transaction; a failed,
@@ -236,35 +239,57 @@ def _rkey(name: str, retention: RetentionSettings) -> str:
     return f"{name}_dry" if retention.dry_run else name
 
 
+def would_enroll(row: LeadRow, status_map: StatusMap) -> bool:
+    """Whether the lead write would mark this row enrolled (`_lead_values`: a sale date, or a
+    status the status map reads as enrolled), without counting unknown statuses twice."""
+    enrolled = row.sale_date is not None
+    return enrolled or status_map.stage(_clip(row.lead_status, 200), enrolled) == "enrolled"
+
+
 def retention_filter(
     rows: list[LeadRow],
     stored: set[str],
     named: set[str],
+    retired: set[str],
     today: date,
     window_start: datetime,
+    latest_call: dict[str, datetime],
     retention: RetentionSettings,
+    status_map: StatusMap,
     *,
     apply: bool,
 ) -> tuple[list[LeadRow], set[str], list[str]]:
-    """The leads read, filtered by the working-lead rule (hub_worker.retention.rule) on the values
-    the lead row is written from: (rows to write, ids skipped as not working, ids that need their
-    whole call history first). A row is kept when its lead is already stored (it stays refreshed
-    until the nightly step lets it go), when a pending transcript or the operator names it, or when
-    the rule says it is working on `today`. A kept row of a lead not stored yet whose last dial or
-    entry date is before `window_start` (the start of this run's calls read) may have calls the
-    read cannot see; those ids are returned most recently active first. `apply` False (dry_run)
-    returns every row unchanged and only reports."""
+    """The leads read, filtered by the working-lead rule (hub_worker.retention.rule): (rows to
+    write, ids skipped as not working, ids that need their whole call history first).
+
+    A row of a stored lead is always kept (it stays refreshed until the nightly step lets it go).
+    A row of a lead not stored yet is kept when a pending transcript or the operator names it, when
+    the rule says it is working on `today`, or (keep_enrolled) when the write would mark it
+    enrolled. The rule's last activity is the latest IST day of the row's last dial, its sale date
+    and the lead's latest call in this run's calls read (`latest_call`).
+
+    A kept row of a lead not stored yet needs its whole call history first when the nightly step
+    removed it before (`retired`), or when its last dial or entry date is before `window_start`
+    (the start of this run's calls read), since the read cannot see its older calls. Those ids
+    come named leads first, then the most recently active. `apply` False (dry_run) returns every
+    row unchanged and only reports."""
     kept: list[LeadRow] = []
     skipped: set[str] = set()
-    history: list[tuple[date, str]] = []
+    history: list[tuple[bool, int, str]] = []
     window_day = window_start.astimezone(IST).date()
     for row in rows:
-        if row.lead_id in stored or row.lead_id in named:
+        lead_id = row.lead_id
+        if lead_id in stored:
             kept.append(row)
             continue
-        last = last_activity(row.last_attempt_at, row.sale_date)
-        if not is_working(row.entry_date, last, today, retention.months_back, retention.quiet_days):
-            skipped.add(row.lead_id)
+        last = last_activity(row.last_attempt_at, row.sale_date, latest_call.get(lead_id))
+        keep = (
+            lead_id in named
+            or is_working(row.entry_date, last, today, retention.months_back, retention.quiet_days)
+            or (retention.keep_enrolled and would_enroll(row, status_map))
+        )
+        if not keep:
+            skipped.add(lead_id)
             if not apply:
                 kept.append(row)
             continue
@@ -272,10 +297,39 @@ def retention_filter(
         older = (row.last_attempt_at is not None and row.last_attempt_at < window_start) or (
             row.entry_date is not None and row.entry_date < window_day
         )
-        if older:
-            history.append((max(d for d in (last, row.entry_date, date.min) if d is not None), row.lead_id))
-    history.sort(key=lambda h: (-h[0].toordinal(), h[1]))
-    return kept, skipped, [lead_id for _, lead_id in history]
+        if lead_id in retired or older:
+            recent = max((d for d in (last, row.entry_date) if d is not None), default=date.min)
+            history.append((lead_id not in named, -recent.toordinal(), lead_id))
+    history.sort()
+    return kept, skipped, [lead_id for _, _, lead_id in history]
+
+
+_RETIRED_CHUNK = 10_000  # the most ids worker.retired_among and worker.clear_retired take
+
+
+def _retired_among(conn: psycopg.Connection, ids: set[str]) -> set[str]:
+    """The given lead ids that have a removal record (worker.retired_among)."""
+    out: set[str] = set()
+    for chunk in _chunks(sorted(i for i in ids if _LEAD_ID_RE.fullmatch(i or "")), _RETIRED_CHUNK):
+        out.update(r[0] for r in conn.execute("select worker.retired_among(%s)", [list(chunk)]).fetchall())
+    return out
+
+
+def _clear_retired(conn: psycopg.Connection, ids: set[str]) -> int:
+    """Deletes the removal records of the given lead ids (worker.clear_retired); returns how many."""
+    n = 0
+    for chunk in _chunks(sorted(ids), _RETIRED_CHUNK):
+        n += int(conn.execute("select worker.clear_retired(%s)", [list(chunk)]).fetchone()[0])  # type: ignore[index]
+    return n
+
+
+def _latest_calls(rows: Iterable[CallRow]) -> dict[str, datetime]:
+    """Each lead's latest call start among the given calls."""
+    latest: dict[str, datetime] = {}
+    for row in rows:
+        if row.started_at is not None and (row.lead_id not in latest or row.started_at > latest[row.lead_id]):
+            latest[row.lead_id] = row.started_at
+    return latest
 
 
 def _lookup_history(
@@ -760,15 +814,20 @@ def run_facts_sync(
                 report.counts[_rkey("pending_pull_too_old", retention)] = len(pending - recent)
                 if retention.on:
                     pending = recent
-        existing_ids = {r[0] for r in existing_rows}
+            existing_ids = {r[0] for r in existing_rows}
+            # the leads not stored that the nightly step removed before (worker.retire_leads)
+            not_stored = (working | pending | asked) - existing_ids
+            retired = _retired_among(conn, not_stored) if retention.counting else set()
 
         # Keep only working leads (hub_worker.retention): a row of the leads read that is not stored
-        # yet is written only when the rule says it is working or a pending transcript (or
-        # `pull_ids`) names it. A lead coming back whose activity is older than the calls window
-        # needs its whole call history first: it is written only in a run whose direct calls
-        # lookup covered it (at most return_run_max a run, the most recently active first); the
-        # rest qualify again in the next run, because they are still not stored. With dry_run all
-        # of this is only counted and every write is the same as with the mode off.
+        # yet is written only when the rule says it is working, it would be written enrolled, or a
+        # pending transcript (or `pull_ids`) names it. A lead the nightly step removed before, or
+        # whose activity is older than the calls window, needs its whole call history first: it is
+        # written only in a run whose direct calls lookup covered it (at most return_run_max a
+        # run, named leads first, then the most recently active); the rest qualify again in the
+        # next run, because they are still not stored. A lead named but not in the read is pulled
+        # with its whole history as before. With dry_run all of this is only counted and every
+        # write is the same as with the mode off.
         history_wanted: list[str] = []
         leads_read_n = len(leads)  # the shrink guard's state stays the count read, filter or not
         if retention.counting:
@@ -776,12 +835,16 @@ def run_facts_sync(
                 leads,
                 existing_ids,
                 pending | asked,
+                retired,
                 now.astimezone(IST).date(),
                 window[0] if window is not None else source.calls_window(calls_since)[0],
+                _latest_calls(snap.calls),
                 retention,
+                status_map,
                 apply=retention.on,
             )
             report.counts[_rkey("leads_skipped_not_working", retention)] = len(skipped)
+            report.counts[_rkey("leads_returning_retired", retention)] = len(set(history_wanted) & retired)
             if retention.dry_run:
                 report.counts["leads_returning_dry"] = len(history_wanted)
                 history_wanted = []
@@ -891,6 +954,9 @@ def run_facts_sync(
             _write_india_ids(
                 conn, india_ids & lead_ids_now if retention.on else india_ids, working, now, settings, report
             )
+            if retention.on:
+                # a lead stored again has its whole call history now: its removal record goes
+                report.counts["retired_cleared"] = _clear_retired(conn, lead_ids_now - existing_ids)
             _write_calls(
                 conn,
                 list(snap.calls) + pulled_calls,

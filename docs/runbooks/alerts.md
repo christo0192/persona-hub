@@ -305,14 +305,25 @@ Then, **in this order** (each step is cheaper to undo than the next):
    working while its entry date is in this month or the `HUB_RETENTION_MONTHS_BACK` (2) months
    before it, or it had a call, dial or sale in the last `HUB_RETENTION_QUIET_DAYS` (60). Run it
    as `dry_run` for a few nights first: nothing changes, and the night's `sync_run` row (lane
-   `housekeeping`, step `retire_leads`) and the sync_state row `housekeeping` / `retention` show
-   how many leads would go, why the others stay (`kept` by reason) and the bytes of their rows;
-   the facts runs count with `*_dry` names. Then `on`: the facts run stops storing new leads that
-   are not working and India ids of leads not stored, and each night quiet leads that were never
-   analysed are deleted (at most `HUB_RETENTION_NIGHT_MAX`, in batches of `HUB_RETENTION_BATCH`,
-   within `HUB_RETENTION_MINUTES`), then the India ids with no lead. A lead with any analysis row
-   is never deleted (counted as `refused_analysed`); a lead that works again is loaded again with
-   its whole call history. To stop every delete at once, with no deploy, as the administrator:
+   `housekeeping`, step `retire_leads`) and the sync_state row `housekeeping` / `retention` (also
+   listed on the Ops page) show how many leads would go, why the others stay (`kept` by reason:
+   `user` is a lead chat question, a "Called" tick or a promise mark, kept until its own prune),
+   how many removable leads are analysed (`candidates_analysed`: they stay) and the row data of the
+   removable leads per table (`bytes`: no indexes; deleting frees space for reuse, it does not
+   shrink the database until the rewrite below). The facts runs count with `*_dry` names, for
+   leads never stored only: those counts grow once deletes start. Then `on`: the facts run stops
+   storing new leads that are not working and India ids of leads not stored, and each night, as
+   the last housekeeping step, quiet leads that were never analysed are deleted (at most
+   `HUB_RETENTION_NIGHT_MAX`, in batches of `HUB_RETENTION_BATCH`, within
+   `HUB_RETENTION_MINUTES`), then the India ids with no lead. A lead with any analysis row is never
+   deleted (`refused_analysed`, normally 0). Each removed lead leaves a record
+   (`private.lead_retired`); when it works again, or a transcript or `pull-leads` names it, the
+   facts run stores it only together with its whole call history from the direct lookup, and
+   clears the record. If that lookup fails, or more leads come back than
+   `HUB_RETENTION_RETURN_RUN_MAX`, it waits for a later run (a pending transcript of it stays
+   pending meanwhile). Its CRM activity timeline is not reloaded: a lead that comes back shows its
+   timeline from the day it returns. To stop every delete at once, with no deploy, as the
+   administrator:
    `update private.app_flag set value = 'true' where name = 'retention_hold';` (the next batch
    stops; set it back to `'false'` to resume). Switching the mode back to `off` deletes nothing
    more; leads already removed come back when they work again. Run `vacuum full` afterwards as

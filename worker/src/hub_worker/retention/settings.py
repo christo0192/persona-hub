@@ -5,7 +5,7 @@ HUB_RETENTION_MODE              off | dry_run | on   default off
     they would skip or delete; every write is the same as with off. on: the facts sync stops
     inserting leads that are not working, writes India ids only for stored leads and ignores old
     re-processed transcripts when it pulls leads; the nightly step deletes quiet leads that were
-    never analysed and the India ids with no lead.
+    never analysed and hold nothing a user entered, then the India ids with no lead.
 HUB_RETENTION_MONTHS_BACK       2..6      default 2    entry months that keep a lead (M0 to M-2)
 HUB_RETENTION_QUIET_DAYS        30..180   default 60   days of no call, dial or sale before a lead is quiet
 HUB_RETENTION_GRACE_DAYS        0..31     default 7    the rule must also fail this many days ago
@@ -14,7 +14,8 @@ HUB_RETENTION_NIGHT_MAX         0..60000  default 10000  leads deleted a night a
 HUB_RETENTION_BATCH             100..2000 default 500  leads a transaction
 HUB_RETENTION_MINUTES           1..120    default 20   time budget of the nightly step
 HUB_RETENTION_RETURN_RUN_MAX    0..5000   default 500  leads coming back a facts run at most (each
-    one needs its whole call history looked up first; the rest come back in a later run)
+    one needs its whole call history looked up first; named leads first, then the most recently
+    active; the rest come back in a later run)
 """
 
 from __future__ import annotations

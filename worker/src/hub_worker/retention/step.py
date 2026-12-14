@@ -12,10 +12,13 @@ run, calls refresh, poll or job runs beside it. With HUB_RETENTION_MODE:
   the hold flag, skip-locked rows and the rule checked again), until the list or the time budget
   (HUB_RETENTION_MINUTES) runs out. A batch that times out or waits too long for a lock is logged
   and counted, and the next batch runs. The hold flag (`private.app_flag` retention_hold) stops the
-  step at the next batch. Then `worker.prune_india_ids`.
+  step at the next batch. Then `worker.prune_india_ids`. Each deleted lead leaves a removal record
+  (`private.lead_retired`), so the facts sync stores it again only with its whole call history.
 
 The counts go to the night's sync_run row (the step's return value) and to sync_state
-(housekeeping, retention). No lead id is ever logged or stored.
+(housekeeping, retention). Any other error in a batch stops the step: the counts of the batches
+already committed are logged and written to sync_state first, then the error fails the step. No
+lead id is ever logged or stored.
 """
 
 from __future__ import annotations
@@ -38,8 +41,8 @@ log = get_logger(__name__)
 
 LANE = "housekeeping"
 STATE_SOURCE = "retention"  # sync_state housekeeping / retention: the last night's counts
-# the candidate list and the dry run's counts scan every lead once; retire_leads sets its own
-# 5 s lock timeout and 120 s statement timeout
+# the candidate list and the dry run's counts scan every lead once; a batch's statement time limit
+# is the 120 s set here (retire_leads only shortens its own lock waits to 5 s)
 SCAN_TIMEOUTS = Timeouts(statement_ms=120_000, lock_ms=5_000, idle_in_transaction_ms=300_000)
 BATCH_TIMEOUTS = Timeouts(statement_ms=120_000, lock_ms=5_000, idle_in_transaction_ms=300_000)
 
@@ -66,8 +69,8 @@ def run_retention(
     *,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """The step. Returns its counts (for sync_run); raises only when the database cannot be read
-    at all (the step then shows as failed in the night's run)."""
+    """The step. Returns its counts (for sync_run); raises when the database cannot be read or a
+    batch fails other than by a timeout (the step then shows as failed in the night's run)."""
     if not settings.counting:
         log.info("retention: off; nothing read or deleted")
         return {"mode": "off"}
@@ -76,12 +79,15 @@ def run_retention(
         with transaction(conn, SCAN_TIMEOUTS):
             ids = [r[0] for r in conn.execute(_CANDIDATES, [settings.night_max, opts]).fetchall()]
         out = _dry_run(conn, ids, opts) if settings.dry_run else _retire(conn, ids, opts, settings, clock)
-        with transaction(conn):
-            now = conn.execute("select now()").fetchone()[0]  # type: ignore[index]
-            bookkeeping.put_state(
-                conn, LANE, STATE_SOURCE, watermark=now, detail={**out, "at": now.isoformat()}
-            )
+        _record(conn, out)
     return out
+
+
+def _record(conn: psycopg.Connection, out: dict[str, Any]) -> None:
+    """The night's counts into sync_state (housekeeping, retention): the Ops page lists the row."""
+    with transaction(conn):
+        now = conn.execute("select now()").fetchone()[0]  # type: ignore[index]
+        bookkeeping.put_state(conn, LANE, STATE_SOURCE, watermark=now, detail={**out, "at": now.isoformat()})
 
 
 def _dry_run(conn: psycopg.Connection, ids: list[str], opts: Jsonb) -> dict[str, Any]:
@@ -98,11 +104,12 @@ def _dry_run(conn: psycopg.Connection, ids: list[str], opts: Jsonb) -> dict[str,
         "kept": {k: int(v) for k, v in sorted(dict(preview.get("kept") or {}).items())},
         "bytes": {k: int(v) for k, v in sorted(dict(preview.get("bytes") or {}).items())},
         "orphan_india_ids": int(preview.get("orphan_india_ids", 0) or 0),
+        "retired_records": int(preview.get("retired_records", 0) or 0),
         "held": bool(preview.get("held")),
     }
     log.info(
         "retention dry run: %d leads, %d would be deleted tonight (%d removable unanalysed, %d removable "
-        "analysed kept by this build), about %.1f MB of rows, %d India ids with no lead",
+        "analysed kept by this build), about %.1f MB of row data, %d India ids with no lead",
         out["leads"], out["candidates"], out["candidates_unanalysed"], out["candidates_analysed"],
         sum(out["bytes"].values()) / 1e6, out["orphan_india_ids"],
     )  # fmt: skip
@@ -118,50 +125,68 @@ def _retire(
 ) -> dict[str, Any]:
     deadline = clock() + settings.minutes * 60
     totals: Counter[str] = Counter()
-    held = out_of_time = False
-    batches = timed_out = 0
-    for start in range(0, len(ids), settings.batch):
-        if clock() >= deadline:
-            out_of_time = True
-            break
-        chunk = ids[start : start + settings.batch]
-        try:
-            with transaction(conn, BATCH_TIMEOUTS):
-                got = conn.execute(_RETIRE, [chunk, opts]).fetchone()[0]  # type: ignore[index]
-        except (pg_errors.QueryCanceled, pg_errors.LockNotAvailable) as exc:
-            timed_out += 1
-            log.warning("retention: a batch of %d leads gave up (%s); the next batch runs", len(chunk),
-                        type(exc).__name__)  # fmt: skip
-            continue
-        got = dict(got or {})
-        if got.get("held"):
-            held = True
-            break
-        batches += 1
-        totals.update({k: int(got.get(k, 0) or 0) for k in _BATCH_KEYS})
+    state = {"held": False, "out_of_time": False, "batches": 0, "timed_out": 0}
     pruned: dict[str, Any] = {}
-    if not held:
-        with transaction(conn, BATCH_TIMEOUTS):
-            pruned = dict(conn.execute(_PRUNE_INDIA).fetchone()[0] or {})  # type: ignore[index]
-        held = bool(pruned.get("held"))
-    out: dict[str, Any] = {
-        "mode": "on",
-        "candidates": len(ids),
-        "batches": batches,
-        "batches_timed_out": timed_out,
-        "out_of_time": out_of_time,
-        "held": held,
-        **{k: totals.get(k, 0) for k in _BATCH_KEYS},
-        "orphan_india_ids_deleted": int(pruned.get("deleted", 0) or 0),
-    }
-    if held:
+
+    def summary() -> dict[str, Any]:
+        return {
+            "mode": "on",
+            "candidates": len(ids),
+            "batches": state["batches"],
+            "batches_timed_out": state["timed_out"],
+            "out_of_time": state["out_of_time"],
+            "held": state["held"],
+            **{k: totals.get(k, 0) for k in _BATCH_KEYS},
+            "orphan_india_ids_deleted": int(pruned.get("deleted", 0) or 0),
+            "retired_erased": int(pruned.get("retired_erased", 0) or 0),
+        }
+
+    try:
+        for start in range(0, len(ids), settings.batch):
+            if clock() >= deadline:
+                state["out_of_time"] = True
+                break
+            chunk = ids[start : start + settings.batch]
+            try:
+                with transaction(conn, BATCH_TIMEOUTS):
+                    got = conn.execute(_RETIRE, [chunk, opts]).fetchone()[0]  # type: ignore[index]
+            except (pg_errors.QueryCanceled, pg_errors.LockNotAvailable) as exc:
+                state["timed_out"] += 1
+                log.warning("retention: a batch of %d leads gave up (%s); the next batch runs", len(chunk),
+                            type(exc).__name__)  # fmt: skip
+                continue
+            got = dict(got or {})
+            if got.get("held"):
+                state["held"] = True
+                break
+            state["batches"] += 1
+            totals.update({k: int(got.get(k, 0) or 0) for k in _BATCH_KEYS})
+        if not state["held"]:
+            with transaction(conn, BATCH_TIMEOUTS):
+                pruned = dict(conn.execute(_PRUNE_INDIA).fetchone()[0] or {})  # type: ignore[index]
+            state["held"] = bool(pruned.get("held"))
+    except Exception as exc:
+        # the batches before this one are committed: keep their counts, then fail the step
+        partial = {**summary(), "failed": type(exc).__name__}
+        log.error(
+            "retention: stopped by %s after %d leads deleted in %d batches; the counts so far are "
+            "recorded", type(exc).__name__, partial["retired"], partial["batches"],
+        )  # fmt: skip
+        try:
+            _record(conn, partial)
+        except Exception as record_exc:  # the connection may be gone; the log line above stays
+            log.warning("retention: the counts could not be recorded (%s)", type(record_exc).__name__)
+        raise
+    out = summary()
+    if out["held"]:
         log.warning("retention: the hold flag is set; deletes stopped")
     log.info(
         "retention: %d candidates, %d leads deleted in %d batches (%d kept on the re-check, %d analysed "
         "refused, %d held by another transaction, %d batches gave up%s); %d India ids deleted with them, "
         "%d without a lead",
-        out["candidates"], out["retired"], batches, out["kept"], out["refused_analysed"],
-        out["locked_elsewhere"], timed_out, ", time budget used up" if out_of_time else "",
-        out["india_ids_deleted"], out["orphan_india_ids_deleted"],
+        out["candidates"], out["retired"], out["batches"], out["kept"], out["refused_analysed"],
+        out["locked_elsewhere"], out["batches_timed_out"],
+        ", time budget used up" if out["out_of_time"] else "", out["india_ids_deleted"],
+        out["orphan_india_ids_deleted"],
     )  # fmt: skip
     return out

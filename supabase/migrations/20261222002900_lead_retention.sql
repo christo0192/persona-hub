@@ -26,6 +26,10 @@
 --         grace            working on today - p_grace (a month roll-over does not drop a whole
 --                          cohort on the 1st);
 --         enrolled         enrolled (p_keep_enrolled only);
+--         user             a user entered something on the lead: a lead chat question
+--                          (chat_request), a "Called" tick (call_list_done) or a promise mark
+--                          (promise_mark); each is pruned by its own retention, after which the
+--                          lead may go;
 --         job              an analysis job of the lead is queued, delayed or running, or was
 --                          created in the last p_quiet days;
 --         open_transcript  a transcript_seen row of the lead is pending_lead or
@@ -40,21 +44,38 @@
 --
 --   worker.retention_preview(p_ids text[], p_opts jsonb) returns jsonb
 --       Counts only, for the worker's dry run: the bytes of the given leads' rows per table
---       (sum of pg_column_size; indexes not included), every stored lead counted by keep reason
---       and the removable ones by kind, the India ids with no lead row, and the hold flag.
+--       (sum of pg_column_size: row data of the listed tables only, no index), every stored lead
+--       counted by keep reason and the removable ones by kind, the India ids with no lead row, the
+--       removal records, and the hold flag.
 --
 --   worker.retire_leads(p_ids text[], p_opts jsonb) returns jsonb
---       Deletes one batch (at most 2000 ids) in the caller's transaction: lock_timeout 5 s and
---       statement_timeout 120 s for the rest of it, the retention advisory lock, the hold flag
+--       Deletes one batch (at most 2000 ids) in the caller's transaction: lock_timeout 5 s for
+--       every lock it waits for from then on (the statement's own time limit is the caller's
+--       statement_timeout, set before the call), the retention advisory lock, the hold flag
 --       (held: nothing deleted), the batch's lead rows locked FOR UPDATE SKIP LOCKED (a row
 --       another transaction holds, for example one inserting a call, is skipped), the rule checked
---       again on the locked rows, then the leads' India ids and the leads themselves are deleted
---       (their per-lead rows cascade). A lead with any analysis row is never deleted: it is
---       counted as refused_analysed. Returns counts only.
+--       again on the locked rows, then a removal record per lead (private.lead_retired), the leads'
+--       India ids and the leads themselves are deleted (their per-lead rows cascade). A lead with
+--       any analysis row is never deleted: it is counted as refused_analysed (normally 0, since
+--       the candidates already leave those out). Returns counts only.
+--
+--   private.lead_retired (lead_id, retired_at)
+--       One row per lead the nightly step removed, the id only. The facts sync reads it
+--       (worker.retired_among) so that a removed lead that comes back is stored only with its whole
+--       call history, and clears it (worker.clear_retired) when it stores the lead again. RLS on,
+--       no policy, no grant: only these functions reach it.
+--
+--   worker.retired_among(p_ids text[]) returns setof text
+--       The given ids (at most 10000) that have a removal record.
+--
+--   worker.clear_retired(p_ids text[]) returns integer
+--       Deletes the removal records of the given ids (at most 10000); returns how many.
 --
 --   worker.prune_india_ids() returns jsonb
 --       Deletes the India ids that have no lead row, under the same lock and hold flag. The facts
---       sync writes ids only for stored leads while retention is on, so this clears the rest.
+--       sync writes ids only for stored leads while retention is on, so this clears the rest. It
+--       also deletes the removal records of erased leads (erasure_suppression), which never load
+--       again.
 --
 --   private.app_flag retention_hold (false): set it to true to stop every retention delete at
 --       once, with no deploy:  update private.app_flag set value = 'true' where name = 'retention_hold';
@@ -63,13 +84,25 @@
 --       with on delete cascade leads an index, so the cascading deletes never scan a table. This
 --       was the one missing (the call list's 7-day ticks: a small table).
 --
--- The three private functions are executable by nobody but their owner. The four worker
+-- The four private functions are executable by nobody but their owner. The six worker
 -- functions are security definer as hub_api with an empty search path and executable by
--- hub_worker only. No table, view or api function changes.
+-- hub_worker only. One new private table; no view or api function changes.
 
 set role hub_api;
 
 create index call_list_done_lead_id_idx on private.call_list_done (lead_id);
+
+create table private.lead_retired (
+  lead_id    text primary key check (lead_id ~ '^[A-Za-z0-9_-]{1,64}$'),
+  retired_at timestamptz not null default now()
+);
+alter table private.lead_retired enable row level security;
+revoke all on private.lead_retired from public, anon, authenticated, service_role;
+
+comment on table private.lead_retired is
+  'Leads the nightly retention step removed, the id only. A removed lead that comes back is '
+  'stored only with its whole call history; its row is deleted then. Reached only through '
+  'worker.retired_among, worker.clear_retired, worker.retire_leads and worker.prune_india_ids.';
 
 insert into private.app_flag (name, value) values ('retention_hold', 'false'::jsonb)
 on conflict (name) do nothing;
@@ -168,6 +201,11 @@ as $$
       from private.transcript_seen t join ids on ids.lead_id = t.hubspot_id
      where t.state in ('pending_lead', 'waiting_qualification')
   ),
+  entered as (
+              select x.lead_id from private.chat_request x   join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.call_list_done x join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.promise_mark x   join ids on ids.lead_id = x.lead_id
+  ),
   audits as (
     select distinct a.lead_id
       from private.quality_audit a join ids on ids.lead_id = a.lead_id
@@ -191,6 +229,7 @@ as $$
            when private.lead_is_working(l.entry_date, d.last_day, p_at, p_months, p_quiet) then 'working'
            when private.lead_is_working(l.entry_date, d.last_day, p_at - p_grace, p_months, p_quiet) then 'grace'
            when p_keep_enrolled and (l.enrolled or l.stage = 'enrolled') then 'enrolled'
+           when u.lead_id is not null then 'user'
            when j.lead_id is not null then 'job'
            when t.lead_id is not null then 'open_transcript'
            when a.lead_id is not null then 'audit'
@@ -198,6 +237,7 @@ as $$
     from ids
     join private.lead l on l.lead_id = ids.lead_id
     left join last_call lc on lc.lead_id = l.lead_id
+    left join entered u on u.lead_id = l.lead_id
     left join jobs j on j.lead_id = l.lead_id
     left join open_seen t on t.lead_id = l.lead_id
     left join audits a on a.lead_id = l.lead_id
@@ -315,6 +355,7 @@ begin
     'candidates', v_cand,
     'bytes', v_bytes,
     'orphan_india_ids', v_orph,
+    'retired_records', (select count(*) from private.lead_retired),
     'held', private.retention_held());
 end
 $$;
@@ -347,8 +388,9 @@ declare
   v_india   bigint;
   v_retired bigint;
 begin
+  -- read at every lock wait, so it bounds the waits below; the running statement's time limit
+  -- is the caller's statement_timeout (setting one here would not apply to this statement)
   perform pg_catalog.set_config('lock_timeout', '5s', true);
-  perform pg_catalog.set_config('statement_timeout', '120s', true);
   select * into v from private.retention_opts(p_opts);
   if p_ids is null or cardinality(p_ids) > 2000
      or exists (select 1 from unnest(p_ids) as u (id) where u.id is null or u.id !~ '^[A-Za-z0-9_-]{1,64}$') then
@@ -373,6 +415,7 @@ begin
     into v_retire, v_refused, v_kept
     from private.retention_scan(v_locked, private.today_ist(), v.months, v.quiet, v.grace, v.keep_enrolled) s;
 
+  insert into private.lead_retired (lead_id) select unnest(v_retire) on conflict (lead_id) do nothing;
   delete from private.india_lead_id i where i.lead_id = any(v_retire);
   get diagnostics v_india = row_count;
   delete from private.lead l where l.lead_id = any(v_retire);
@@ -392,8 +435,8 @@ $$;
 
 comment on function worker.retire_leads(text[], jsonb) is
   'Deletes one batch of quiet leads with no analysis rows (worker only): retention lock, hold flag, '
-  'rows locked skip-locked, the rule checked again, then the leads and their India ids. Analysed '
-  'ids are refused and counted. Counts only.';
+  'rows locked skip-locked, the rule checked again, then a removal record per lead, the leads and '
+  'their India ids. Analysed ids are refused and counted. Counts only.';
 
 revoke all on function worker.retire_leads(text[], jsonb) from public, anon, authenticated, service_role;
 grant execute on function worker.retire_leads(text[], jsonb) to hub_worker;
@@ -410,23 +453,78 @@ set search_path = ''
 as $$
 declare
   v_deleted bigint;
+  v_erased  bigint;
 begin
   perform pg_catalog.set_config('lock_timeout', '5s', true);
   perform pg_catalog.pg_advisory_xact_lock(18499, 31);
   if private.retention_held() then
-    return jsonb_build_object('held', true, 'deleted', 0);
+    return jsonb_build_object('held', true, 'deleted', 0, 'retired_erased', 0);
   end if;
   delete from private.india_lead_id i
    where not exists (select 1 from private.lead l where l.lead_id = i.lead_id);
   get diagnostics v_deleted = row_count;
-  return jsonb_build_object('held', false, 'deleted', v_deleted);
+  delete from private.lead_retired r
+   where exists (select 1 from private.erasure_suppression s where s.lead_id = r.lead_id);
+  get diagnostics v_erased = row_count;
+  return jsonb_build_object('held', false, 'deleted', v_deleted, 'retired_erased', v_erased);
 end
 $$;
 
 comment on function worker.prune_india_ids() is
-  'Deletes the India ids that have no lead row (worker only), under the retention lock and hold flag.';
+  'Deletes the India ids that have no lead row and the removal records of erased leads (worker '
+  'only), under the retention lock and hold flag.';
 
 revoke all on function worker.prune_india_ids() from public, anon, authenticated, service_role;
 grant execute on function worker.prune_india_ids() to hub_worker;
+
+-- ---------------------------------------------------------------------------
+-- The removal records, for the facts sync
+-- ---------------------------------------------------------------------------
+create function worker.retired_among(p_ids text[])
+returns setof text
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+begin
+  if p_ids is null or cardinality(p_ids) > 10000 then
+    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_ids';
+  end if;
+  return query select r.lead_id from private.lead_retired r where r.lead_id = any(p_ids);
+end
+$$;
+
+comment on function worker.retired_among(text[]) is
+  'The given lead ids (at most 10000) that the nightly retention step removed (worker only).';
+
+revoke all on function worker.retired_among(text[]) from public, anon, authenticated, service_role;
+grant execute on function worker.retired_among(text[]) to hub_worker;
+
+create function worker.clear_retired(p_ids text[])
+returns integer
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_n integer;
+begin
+  if p_ids is null or cardinality(p_ids) > 10000 then
+    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_ids';
+  end if;
+  delete from private.lead_retired r where r.lead_id = any(p_ids);
+  get diagnostics v_n = row_count;
+  return v_n;
+end
+$$;
+
+comment on function worker.clear_retired(text[]) is
+  'Deletes the removal records of the given lead ids (at most 10000), once the facts sync stored '
+  'them again with their whole call history (worker only). Returns how many.';
+
+revoke all on function worker.clear_retired(text[]) from public, anon, authenticated, service_role;
+grant execute on function worker.clear_retired(text[]) to hub_worker;
 
 reset role;
