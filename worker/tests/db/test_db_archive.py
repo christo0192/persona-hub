@@ -15,7 +15,7 @@ from psycopg import errors
 from psycopg.types.json import Jsonb
 
 from hub_worker.archive.config import ArchiveConfig
-from hub_worker.archive.doc import DocError, canonical, parse_doc, snapshot_from_text
+from hub_worker.archive.doc import canonical, parse_doc, snapshot_from_text
 from hub_worker.archive.mirror import ERASED_SOURCE, LANE, STATE_SOURCE, MirrorFailed, run_archive_mirror
 from hub_worker.archive.schema import ERASED, TABLE
 from hub_worker.archive.writer import ArchiveLoadFailed, ArchiveNotReady, ArchiveTables
@@ -26,6 +26,7 @@ from hub_worker.retention.settings import ArchiveSettings
 CONFIG = ArchiveConfig("p-proj1.arch.snap_v1", "p-proj1.arch.snap_erased", "p-proj1.arch.snap_latest")
 USER = "00000000-0000-0000-0000-0000000000ab"
 ON = ArchiveSettings(mode="on", batch=100, night_max=5000)
+SWEEP_EVERY_NIGHT = ArchiveSettings(mode="on", batch=100, sweep_days=1)
 
 
 def add_lead(su, lead_id: str) -> None:
@@ -123,6 +124,24 @@ def state(su, source: str = STATE_SOURCE) -> dict | None:
     return None if row is None else row[0]
 
 
+def quiet_night(su, ids: list[str], days: int = 31, hour: int = 17) -> datetime:
+    """A time whose full-check slice (of `days`) holds none of `ids`, so a test that is about the
+    changed-leads order sees no full-check sends (the slice follows the IST day number)."""
+    used = {
+        r[0]
+        for r in su.execute(
+            "select (('x' || substr(md5(u.id), 1, 7))::bit(28)::integer %% %s)"
+            " from unnest(%s::text[]) u (id)",
+            [days, ids],
+        ).fetchall()
+    }
+    free = next(s for s in range(days) if s not in used)
+    day = datetime(2026, 11, 3, tzinfo=UTC).date()
+    while day.toordinal() % days != free:
+        day += timedelta(days=1)
+    return datetime(day.year, day.month, day.day, hour, 30, tzinfo=UTC)
+
+
 def marks(su) -> dict[str, str]:
     return dict(su.execute("select lead_id, content_digest from private.lead_archive_mark").fetchall())
 
@@ -130,6 +149,18 @@ def marks(su) -> dict[str, str]:
 # ------------------------------------------------------------------ the document
 def test_the_sql_document_matches_the_python_shape_and_keeps_its_bytes(su, wconn, new_wconn):
     add_analysis(su, "T-AR-0001")
+    for source, source_id, kind, days in (
+        ("persona_hub", "persona_change:T-AR-0001-C1", "persona_change", 1),
+        ("persona_hub", "persona_change:T-AR-0001-C2", "persona_change", 0),
+        ("salesforce", "task:T-TASK-1", "task", 0),  # CRM activity: not the archive's
+    ):
+        su.execute(
+            "insert into private.activity_event"
+            " (source, source_id, lead_id, occurred_at, kind, title, detail)"
+            " values (%s, %s, 'T-AR-0001', timestamptz '2026-11-02 04:30:00+00' + make_interval(days => %s),"
+            ' %s, \'Persona changed\', \'{"from": "P01", "to": "P07"}\')',
+            [source, source_id, days, kind],
+        )
     text = docs(wconn, ["T-AR-0001", "T-AR-NONE"])
     assert set(text) == {"T-AR-0001"}
     snap = snapshot_from_text(text["T-AR-0001"])  # validates against the schema's shape
@@ -147,11 +178,12 @@ def test_the_sql_document_matches_the_python_shape_and_keeps_its_bytes(su, wconn
     assert d["calls"][0]["transcript_id"] == "T-AR-0001-TX1"
     assert [i["item_id"] for i in d["items"]] == ["T-AR-0001-I1", "T-AR-0001-I2"]
     assert [p["promise_key"] for p in d["promises"]] == ["K1", "K2"]
-    assert d["promises"][0]["mark"] == {
-        "mark": "sent",
-        "marked_at": "2026-11-02T04:30:00.000000Z",
-        "marked_by": USER,
-    }
+    assert d["promises"][0]["mark"] == {"mark": "sent", "marked_at": "2026-11-02T04:30:00.000000Z"}
+    assert USER not in snap.doc_json and "marked_by" not in snap.doc_json  # no user id
+    assert [e["source_id"] for e in d["persona_events"]] == ["persona_change:T-AR-0001-C2",
+                                                          "persona_change:T-AR-0001-C1"]  # fmt: skip
+    assert d["persona_events"][0]["detail"] == {"from": "P01", "to": "P07"}
+    assert d["persona_events"][1]["occurred_at"] == "2026-11-03T04:30:00.000000Z"
     assert d["promises"][0]["due_on"] == "2026-11-05" and d["promises"][1]["mark"] is None
     assert d["persona"]["code"] == "P07" and d["factors"][0]["quote_speaker"] == "advisor"
     # nothing about the lead beyond its id: no lead fact column appears anywhere
@@ -245,14 +277,16 @@ def test_on_sends_marks_skips_unchanged_and_sends_changes_again(su, worker_url):
     )
     writer = ready_writer()
     tables = ArchiveTables(CONFIG, writer)
-    clock = iter(datetime(2026, 11, 3, 17, 30, tzinfo=UTC) + timedelta(minutes=m) for m in range(100))
-    settings = ArchiveSettings(mode="on", batch=2, night_max=5000)
+    base = quiet_night(su, [f"T-AR-{i:04d}" for i in range(3)])
+    clock = iter(base + timedelta(minutes=m) for m in range(100))
+    settings = ArchiveSettings(mode="on", batch=2, night_max=5000, sweep_days=31)
     got = run_archive_mirror(_connect(worker_url), settings, tables, now=lambda: next(clock))
     assert (got["sent"], got["backfill"], got["mirror"], got["pages"], got["erased_sent"]) == (3, 3, 0, 2, 1)
+    assert got["sweep_checked"] == 0 and got["sweep_finished"] is True and got["out_of_time"] is False
     assert got["load_jobs"] == ["job_001", "job_002", "job_003"] and got["finished"] is True
     rows = writer.rows(CONFIG.table)
     assert [r["lead_id"] for r in rows] == ["T-AR-0000", "T-AR-0001", "T-AR-0002"]
-    assert all(r["reason"] == "backfill" and r["archived_at"].startswith("2026-11-03T17:3") for r in rows)
+    assert all(r["reason"] == "backfill" and r["archived_at"][11:15] == "17:3" for r in rows)
     assert marks(su) == {r["lead_id"]: r["content_digest"] for r in rows}
     assert writer.rows(CONFIG.erased) == [
         {"lead_id": "T-AR-GONE", "erased_at": writer.rows(CONFIG.erased)[0]["erased_at"]}
@@ -262,13 +296,14 @@ def test_on_sends_marks_skips_unchanged_and_sends_changes_again(su, worker_url):
     archived = su.execute(
         "select archived_at from private.lead_archive_mark where lead_id = 'T-AR-0000'"
     ).fetchone()[0]
-    assert archived == datetime(2026, 11, 3, 17, 30, tzinfo=UTC)
+    assert archived == base + timedelta(minutes=1)  # the first time read went to tonight's slice
 
     # the next night: nothing changed, nothing sent (the hour of overlap is read and skipped)
     got = run_archive_mirror(
         _connect(worker_url), settings, ArchiveTables(CONFIG, writer), now=lambda: next(clock)
     )
-    assert got["sent"] == 0 and got["unchanged"] == 3 and len(writer.loads) == 4  # one more erased page
+    assert got["sent"] == 0 and got["unchanged"] == 3 and got["erased_sent"] == 0  # no id sent twice
+    assert len(writer.loads) == 3
     # a user marks a promise: that lead goes again, as a change
     su.execute(
         "insert into private.promise_mark (lead_id, promise_key, marked_by, marked_at, mark)"
@@ -292,7 +327,7 @@ def test_a_failed_load_marks_nothing_and_keeps_the_position(su, worker_url):
         add_analysis(su, f"T-AR-{i:04d}")
     writer = ready_writer()
     writer.fail_load_at = 2
-    settings = ArchiveSettings(mode="on", batch=2)
+    settings = ArchiveSettings(mode="on", batch=2, sweep_days=31)
     with pytest.raises(ArchiveLoadFailed):
         run_archive_mirror(_connect(worker_url), settings, ArchiveTables(CONFIG, writer))
     assert set(marks(su)) == {"T-AR-0000", "T-AR-0001"}  # the first page only
@@ -318,21 +353,102 @@ def test_the_night_limit_and_a_missing_table(su, worker_url):
     assert empty.loads == []
 
 
-def test_an_invalid_document_is_skipped_and_fails_the_step(su, worker_url, monkeypatch):
-    for i in range(2):
-        add_analysis(su, f"T-AR-{i:04d}")
-    import hub_worker.archive.mirror as mirror
-
-    real = mirror.snapshot_from_text
-
-    def broken(text: str):
-        snap = real(text)
-        if snap.lead_id == "T-AR-0000":
-            raise DocError("schema_unknown", "an invented newer version")
-        return snap
-
-    monkeypatch.setattr(mirror, "snapshot_from_text", broken)
+def test_an_invalid_document_is_counted_and_the_rest_of_its_page_goes_on(su, worker_url):
+    ids = [f"T-AR-{i:04d}" for i in range(3)]
+    for lead in ids:
+        add_analysis(su, lead)
+    # a NULL inside an array column: the row cannot be built for this lead
+    su.execute(
+        "update private.lead_insight set source_calls = array['T-AR-0001-C1', null]"
+        " where lead_id = 'T-AR-0001'"
+    )
     writer = ready_writer()
+    settings = ArchiveSettings(mode="on", batch=100, sweep_days=31)
     with pytest.raises(MirrorFailed):
-        run_archive_mirror(_connect(worker_url), ON, ArchiveTables(CONFIG, writer))
-    assert set(marks(su)) == {"T-AR-0001"} and state(su)["night"]["invalid"] == 1
+        run_archive_mirror(_connect(worker_url), settings, ArchiveTables(CONFIG, writer),
+                           now=lambda: quiet_night(su, ids))  # fmt: skip
+    assert set(marks(su)) == {"T-AR-0000", "T-AR-0002"}
+    assert [r["lead_id"] for r in writer.rows(CONFIG.table)] == ["T-AR-0000", "T-AR-0002"]
+    kept = state(su)
+    assert kept["after_lead"] == "T-AR-0002" and kept["night"]["invalid"] == 1  # the position moved on
+    # once the data is right, the next night sends it
+    su.execute(
+        "update private.lead_insight set source_calls = array['T-AR-0001-C1'] where lead_id = 'T-AR-0001'"
+    )
+    got = run_archive_mirror(_connect(worker_url), SWEEP_EVERY_NIGHT, ArchiveTables(CONFIG, writer))
+    assert got["invalid"] == 0 and len(marks(su)) == 3
+
+
+# ------------------------------------------------------------------ the full check
+def test_the_slices_cover_every_analysed_lead_once_a_cycle(su, wconn):
+    ids = [f"T-AR-{i:04d}" for i in range(40)]
+    for lead in ids:
+        add_lead(su, lead)
+        su.execute(
+            "insert into private.lead_item (item_id, lead_id, kind, method)"
+            " values (%s, %s, 'question', 'read')",
+            [f"{lead}-I", lead],
+        )
+    add_lead(su, "T-AR-QUIET")  # no analysis: never in a slice
+    seen: list[str] = []
+    for s in range(7):
+        after = None
+        while True:
+            with transaction(wconn):
+                page = wconn.execute(
+                    "select lead_id from worker.archive_sweep(7, %s, %s, 5)", [s, after]
+                ).fetchall()
+            if not page:
+                break
+            seen.extend(r[0] for r in page)
+            after = page[-1][0]
+    assert sorted(seen) == ids  # each once, none twice
+    for bad in ((0, 0), (7, 7), (32, 0)):
+        with pytest.raises(errors.InvalidParameterValue), transaction(wconn):
+            wconn.execute("select * from worker.archive_sweep(%s, %s, null, 10)", list(bad))
+
+
+def test_the_full_check_sends_what_the_changed_order_cannot_see(su, worker_url):
+    add_analysis(su, "T-AR-A1", at="2026-11-05 10:00:00+00")
+    add_analysis(su, "T-AR-A2", at="2026-11-05 10:00:00+00")
+    add_analysis(su, "T-AR-B", at="2026-11-10 10:00:00+00")
+    writer = ready_writer()
+    first = run_archive_mirror(_connect(worker_url), SWEEP_EVERY_NIGHT, ArchiveTables(CONFIG, writer))
+    assert first["backfill"] == 3 and first["sweep_checked"] == 3 and first["sweep_stale"] == 0
+    before = marks(su)
+    # no stamp moves for any of these
+    su.execute("update private.lead_item set quote = 'Other words now' where item_id = 'T-AR-A1-I1'")
+    su.execute("delete from private.lead_item where item_id = 'T-AR-A2-I2'")  # a shorter document
+    add_analysis(su, "T-AR-C", at="2026-11-01 10:00:00+00")  # first written with an older stamp
+    add_lead(su, "T-AR-D")  # items only
+    su.execute(
+        "insert into private.lead_item (item_id, lead_id, kind, method)"
+        " values ('T-AR-D-I', 'T-AR-D', 'question', 'read')"
+    )
+    got = run_archive_mirror(_connect(worker_url), SWEEP_EVERY_NIGHT, ArchiveTables(CONFIG, writer))
+    assert (got["sweep"], got["sweep_stale"], got["sweep_checked"]) == (4, 4, 5)
+    assert (got["backfill"], got["mirror"], got["sent"], got["sweep_finished"]) == (0, 0, 4, True)
+    sent = {r["lead_id"]: r["reason"] for r in writer.rows(CONFIG.table)[3:]}
+    assert sent == {"T-AR-A1": "sweep", "T-AR-A2": "sweep", "T-AR-C": "sweep", "T-AR-D": "sweep"}
+    now = marks(su)
+    assert now["T-AR-B"] == before["T-AR-B"] and now["T-AR-A1"] != before["T-AR-A1"] and len(now) == 5
+    again = run_archive_mirror(_connect(worker_url), SWEEP_EVERY_NIGHT, ArchiveTables(CONFIG, writer))
+    assert again["sent"] == 0 and again["sweep_checked"] == 5  # unchanged leads are never sent again
+
+
+def test_the_time_budget_stops_after_the_current_page(su, worker_url):
+    for i in range(3):
+        add_analysis(su, f"T-AR-{i:04d}")
+    ticks = iter([0.0, 0.0, 61.0, 61.0, 61.0])
+    settings = ArchiveSettings(mode="on", batch=1, minutes=1, sweep_days=1)
+    writer = ready_writer()
+    got = run_archive_mirror(
+        _connect(worker_url), settings, ArchiveTables(CONFIG, writer), clock=lambda: next(ticks)
+    )
+    assert (got["sent"], got["out_of_time"], got["finished"], got["sweep_finished"]) == (
+        1,
+        True,
+        False,
+        False,
+    )
+    assert state(su)["night"]["out_of_time"] is True and len(marks(su)) == 1

@@ -123,28 +123,32 @@ def test_build_archive_reader_needs_the_archive_allowance():
 def test_archive_settings_defaults_bounds_and_check_line(tmp_path):
     s = load_archive_settings({})
     assert s == ArchiveSettings()
-    assert (s.mode, s.batch, s.night_max, s.day_max_bytes, s.query_max_bytes) == (
-        "off",
-        500,
-        5000,
-        5 * GB,
-        2 * GB,
-    )
+    assert (s.mode, s.batch, s.night_max, s.sweep_days, s.minutes) == ("off", 200, 5000, 7, 20)
+    assert (s.day_max_bytes, s.query_max_bytes) == (5 * GB, 2 * GB)
     key = tmp_path / "key.json"
     key.write_text("{}", encoding="utf-8")
     on = load_archive_settings({"HUB_ARCHIVE_MODE": "ON", "HUB_BQ_ARCHIVE_CREDENTIALS": str(key),
-                                "HUB_ARCHIVE_BATCH": "100", "HUB_ARCHIVE_NIGHT_MAX": "0"})  # fmt: skip
+                                "HUB_ARCHIVE_BATCH": "100", "HUB_ARCHIVE_NIGHT_MAX": "0",
+                                "HUB_ARCHIVE_SWEEP_DAYS": "1", "HUB_ARCHIVE_MINUTES": "120"})  # fmt: skip
     assert on.on and on.credentials_path == key and on.batch == 100 and on.night_max == 0
+    assert (on.sweep_days, on.minutes) == (1, 120)
     for bad in (
         {"HUB_ARCHIVE_MODE": "maybe"},
         {"HUB_ARCHIVE_BATCH": "99"},
-        {"HUB_ARCHIVE_NIGHT_MAX": "50001"},
+        {"HUB_ARCHIVE_NIGHT_MAX": "20001"},
+        {"HUB_ARCHIVE_SWEEP_DAYS": "0"},
+        {"HUB_ARCHIVE_SWEEP_DAYS": "32"},
+        {"HUB_ARCHIVE_MINUTES": "121"},
         {"HUB_BQ_ARCHIVE_CREDENTIALS": str(tmp_path / "missing.json")},
         {"HUB_BQ_DAY_ARCHIVE_MAX_BYTES": "99999999"},
         {"HUB_BQ_ARCHIVE_QUERY_MAX_BYTES": "3000000000", "HUB_BQ_DAY_ARCHIVE_MAX_BYTES": "2000000000"},
     ):
         with pytest.raises(ConfigError):
-            load_archive_settings(bad)
+            load_archive_settings(bad, check_all=True)
+        if "HUB_ARCHIVE_MODE" not in bad:  # off: nothing else is read, so nothing can stop the worker
+            assert load_archive_settings(bad) == ArchiveSettings()
+            with pytest.raises(ConfigError):
+                load_archive_settings({**bad, "HUB_ARCHIVE_MODE": "dry_run"})
     assert archive_check_line(on, True).startswith("archive: configured (mode on, batch 100")
     off_line = archive_check_line(s, True)
     assert off_line.startswith("archive: not configured (no HUB_BQ_ARCHIVE_CREDENTIALS; mode off")

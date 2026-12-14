@@ -232,13 +232,16 @@ def build_archive(settings: Settings, env: Mapping[str, str] | None, writer: Any
     """The warehouse archive's tables and writer (hub_worker.archive) when the private sources file
     has the `archive` object and HUB_BQ_ARCHIVE_CREDENTIALS is set; else None (the mirror is then
     "not configured"). The writer runs load jobs in HUB_BQ_PROJECT and HUB_BQ_LOCATION with that key;
-    nothing connects until the first load. A wrong `archive` object or setting raises."""
+    nothing connects until the first load. With HUB_ARCHIVE_MODE off nothing of the archive is read or
+    checked (None); otherwise a wrong `archive` object or setting raises."""
     from hub_worker.archive.config import load_archive_config
     from hub_worker.archive.writer import ArchiveTables, GoogleArchiveWriter
     from hub_worker.retention.settings import load_archive_settings
     from hub_worker.sources.settings import load_bq_connection
 
     archive = load_archive_settings(env)
+    if archive.mode == "off":
+        return None
     config = load_archive_config(settings.private_dir)
     if config is None or archive.credentials_path is None:
         return None
@@ -255,7 +258,7 @@ def describe_archive(settings: Settings, env: Mapping[str, str] | None) -> str:
 
     try:
         has_object = load_archive_config(settings.private_dir) is not None
-        return archive_check_line(load_archive_settings(env), has_object)
+        return archive_check_line(load_archive_settings(env, check_all=True), has_object)
     except (ConfigError, PrivateContentError) as e:
         return f"archive: settings invalid ({e})"
 
@@ -275,7 +278,7 @@ def archive_init(
     from hub_worker.sources.settings import load_bq_connection
 
     try:
-        archive = load_archive_settings(env)
+        archive = load_archive_settings(env, check_all=True)
         config = load_archive_config(settings.private_dir)
         if config is None or archive.credentials_path is None:
             out("archive init: not configured (needs HUB_BQ_ARCHIVE_CREDENTIALS and the archive object of "

@@ -230,6 +230,7 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
         ("worker", "apply_person_teams"),
         ("worker", "archive_changed"),
         ("worker", "archive_docs"),
+        ("worker", "archive_sweep"),
         ("worker", "chat_claim"),
         ("worker", "chat_context"),
         ("worker", "chat_finish"),

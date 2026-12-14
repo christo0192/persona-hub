@@ -101,9 +101,14 @@ CREATE TABLE `{archive_table}` (
     state STRING,
     mark STRUCT<
       mark STRING,
-      marked_at TIMESTAMP,
-      marked_by STRING
+      marked_at TIMESTAMP
     >
+  >>,
+  persona_events ARRAY<STRUCT<
+    source_id STRING,
+    occurred_at TIMESTAMP,
+    title STRING,
+    detail_json STRING
   >>
 )
 PARTITION BY DATE(archived_at)

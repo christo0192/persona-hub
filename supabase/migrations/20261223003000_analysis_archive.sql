@@ -29,22 +29,34 @@
 --       One document per given lead (at most 5000 ids) that is stored and not under erasure:
 --       schema_version 1, lead_id, the card and its columns (analysed_at, analysed_through,
 --       model, prompt_version, taxonomy_version, rules_version, source_calls, card, placement,
---       not_enrolled; null when the lead has no card), persona (null when none), and five arrays
+--       not_enrolled; null when the lead has no card), persona (null when none), and six arrays
 --       in a fixed order: calls (the latest call_analysis version of each call, with the call's
 --       transcript id and start time when the call row exists) by call_id, items by item_id,
---       exchanges by exchange_id, factors by factor_id, promises (each with its mark or null)
---       by promise_key. Times are private.archive_time text, dates 'YYYY-MM-DD'; jsonb columns
---       are carried as they are. The worker turns the document into canonical text (sorted keys,
---       compact separators, decimals as written) and hashes those bytes; nothing else is held:
---       no name, phone, email, transcript or lead fact beyond the id.
+--       exchanges by exchange_id, factors by factor_id, promises (each with its mark's value
+--       and time, or null; never who marked it) by promise_key, and persona_events (the persona
+--       changes the analysis itself wrote to activity_event, source persona_hub, kind
+--       persona_change) by occurred_at then source_id. Times are private.archive_time text,
+--       dates 'YYYY-MM-DD'; jsonb columns are carried as they are. The worker turns the document
+--       into canonical text (sorted keys, compact separators, decimals as written) and hashes
+--       those bytes; nothing else is held: no name, phone, email, user id, transcript or lead
+--       fact beyond the id (of a call: its start time and transcript id only).
 --
 --   worker.mark_archived(p_rows jsonb) returns integer
 --       Upserts the marks of a chunk the warehouse accepted: an array (at most 5000) of
 --       {lead_id, archived_at, analysed_at, digest}. A lead no longer stored is left out. Returns
 --       how many marks were written.
 --
+--   worker.archive_sweep(p_slices integer, p_slice integer, p_after_lead text, p_limit integer)
+--       returns table (lead_id text, archived_digest text)
+--       One slice of ALL analysed leads not under erasure, for the nightly full check that
+--       catches what the changed_at order cannot see (a writer that moves no stamp, a lead first
+--       written with an older stamp, items-only leads, deleted rows): the leads whose stable hash
+--       (the first 28 bits of md5(lead_id)) modulo p_slices (1 to 31) is p_slice, in lead_id
+--       order after p_after_lead, at most p_limit (1 to 5000), with their mark. The worker picks
+--       the slice from the IST day number, so every lead is checked once every p_slices days.
+--
 -- The erased ids the mirror appends to the warehouse come from worker.erasure_suppression (a
--- view the worker already reads). The three worker functions are security definer as hub_api
+-- view the worker already reads). The four worker functions are security definer as hub_api
 -- with an empty search path and executable by hub_worker only; the private function by nobody
 -- but its owner.
 
@@ -267,13 +279,22 @@ begin
                         'state', pr.state,
                         'mark', case when pk.lead_id is null then null else jsonb_build_object(
                                   'mark', pk.mark,
-                                  'marked_at', private.archive_time(pk.marked_at),
-                                  'marked_by', pk.marked_by::text) end)
+                                  'marked_at', private.archive_time(pk.marked_at)) end)
                       order by pr.promise_key)
                  from private.promise pr
                  left join private.promise_mark pk
                    on pk.lead_id = pr.lead_id and pk.promise_key = pr.promise_key
-                where pr.lead_id = l.lead_id), '[]'::jsonb))
+                where pr.lead_id = l.lead_id), '[]'::jsonb),
+             'persona_events', coalesce((
+               select jsonb_agg(jsonb_build_object(
+                        'source_id', ev.source_id,
+                        'occurred_at', private.archive_time(ev.occurred_at),
+                        'title', ev.title,
+                        'detail', ev.detail)
+                      order by ev.occurred_at, ev.source_id)
+                 from private.activity_event ev
+                where ev.lead_id = l.lead_id and ev.source = 'persona_hub'
+                  and ev.kind = 'persona_change'), '[]'::jsonb))
       from ids
       join private.lead l on l.lead_id = ids.lead_id
       left join private.lead_insight li on li.lead_id = l.lead_id
@@ -283,11 +304,58 @@ $$;
 
 comment on function worker.archive_docs(text[]) is
   'One analysis document per given stored lead not under erasure (worker only): the card, the '
-  'persona, the latest analysis of each call, items, exchanges, advisor factors and promises with '
-  'their marks, arrays in key order, times as fixed UTC text.';
+  'persona, the latest analysis of each call, items, exchanges, advisor factors, promises with '
+  'their marks (value and time) and the persona changes, arrays in key order, times as fixed UTC text.';
 
 revoke all on function worker.archive_docs(text[]) from public, anon, authenticated, service_role;
 grant execute on function worker.archive_docs(text[]) to hub_worker;
+
+-- ---------------------------------------------------------------------------
+-- worker.archive_sweep
+-- ---------------------------------------------------------------------------
+create function worker.archive_sweep(p_slices integer, p_slice integer, p_after_lead text, p_limit integer)
+returns table (lead_id text, archived_digest text)
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+#variable_conflict use_column
+begin
+  if p_slices is null or p_slices < 1 or p_slices > 31
+     or p_slice is null or p_slice < 0 or p_slice >= p_slices
+     or p_limit is null or p_limit < 1 or p_limit > 5000
+     or (p_after_lead is not null and p_after_lead !~ '^[A-Za-z0-9_-]{0,64}$') then
+    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_slices, p_slice, p_after_lead, p_limit';
+  end if;
+  return query
+    with analysed as (
+                select x.lead_id from private.lead_insight x
+      union     select x.lead_id from private.call_analysis x
+      union     select x.lead_id from private.lead_item x
+      union     select x.lead_id from private.lead_persona x
+      union     select x.lead_id from private.promise x
+      union     select x.lead_id from private.objection_exchange x
+      union     select x.lead_id from private.advisor_factor x
+    )
+    select a.lead_id, m.content_digest
+      from analysed a
+      left join private.lead_archive_mark m on m.lead_id = a.lead_id
+     where (('x' || substr(md5(a.lead_id), 1, 7))::bit(28)::integer % p_slices) = p_slice
+       and a.lead_id > coalesce(p_after_lead, '')
+       and not exists (select 1 from private.erasure_suppression s where s.lead_id = a.lead_id)
+     order by a.lead_id
+     limit p_limit;
+end
+$$;
+
+comment on function worker.archive_sweep(integer, integer, text, integer) is
+  'One slice (stable hash of the lead id modulo p_slices) of all analysed leads not under erasure, '
+  'in lead_id order after the given id, with the digest the warehouse holds (worker only).';
+
+revoke all on function worker.archive_sweep(integer, integer, text, integer)
+  from public, anon, authenticated, service_role;
+grant execute on function worker.archive_sweep(integer, integer, text, integer) to hub_worker;
 
 -- ---------------------------------------------------------------------------
 -- worker.mark_archived

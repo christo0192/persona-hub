@@ -325,9 +325,10 @@ WORKER_FUNCTIONS = {
     "worker.retired_among(text[])": 1,
     "worker.clear_retired(text[])": 1,
     # 20261223003000: the nightly mirror of finished analysis to the warehouse archive (changed leads,
-    # their documents, the marks of what the warehouse accepted)
+    # their documents, the full check's slices, the marks of what the warehouse accepted)
     "worker.archive_changed(timestamp with time zone,text,integer)": 3,
     "worker.archive_docs(text[])": 1,
+    "worker.archive_sweep(integer,integer,text,integer)": 4,
     "worker.mark_archived(jsonb)": 1,
 }
 

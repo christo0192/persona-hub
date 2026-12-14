@@ -15,6 +15,12 @@ exist, and when the key may not create them it says the owner must run the templ
 The key is HUB_BQ_ARCHIVE_CREDENTIALS: the read key's own file, or a separate key that may only
 append to the archive dataset (and run jobs). The read runner's read-only guard is unchanged: it
 never sees these jobs.
+
+Every call to the library has a time limit (the upload UPLOAD_TIMEOUT_S, the wait for the job
+JOB_TIMEOUT_S, a table read or create REQUEST_TIMEOUT_S), and every library error is turned into
+one of this module's errors carrying only the error's class name: no request address, table name
+or library text reaches a log line or a traceback (the original is dropped, `from None`). The
+library is imported only inside the adapter's methods, never when this module is imported.
 """
 
 from __future__ import annotations
@@ -45,20 +51,33 @@ BQ_SCOPE = "https://www.googleapis.com/auth/bigquery"
 _TYPE_ALIASES = {"INTEGER": "INT64", "BOOLEAN": "BOOL", "STRUCT": "RECORD"}
 
 
-class ArchiveNotReady(RuntimeError):
+UPLOAD_TIMEOUT_S = 180.0  # sending one load file
+JOB_TIMEOUT_S = 300.0  # waiting for one load job to be done
+REQUEST_TIMEOUT_S = 60.0  # reading or creating a table
+
+
+class ArchiveError(RuntimeError):
+    """Any failure of the archive writer (its text never holds a name or the library's text)."""
+
+
+class ArchiveNotReady(ArchiveError):
     """A table is missing or does not hold this code's columns: nothing is sent."""
 
 
-class ArchiveLoadFailed(RuntimeError):
-    """A load job failed or reported row errors: nothing of its chunk is marked."""
+class ArchiveLoadFailed(ArchiveError):
+    """A load job failed, timed out or reported row errors: nothing of its chunk is marked."""
 
 
-class ArchiveForbidden(RuntimeError):
+class ArchiveForbidden(ArchiveError):
     """The key may not do what was asked (HTTP 403)."""
 
 
-class ArchiveMissing(RuntimeError):
+class ArchiveMissing(ArchiveError):
     """The dataset or a table does not exist (HTTP 404)."""
+
+
+class ArchiveCallFailed(ArchiveError):
+    """Another library error (network, time limit, credentials): only its class name is kept."""
 
 
 def _code(exc: BaseException) -> int | None:
@@ -209,53 +228,64 @@ class GoogleArchiveWriter:
 
     def _get(self) -> Any:
         if self._client is None:
-            from google.cloud import bigquery
+            try:
+                from google.cloud import bigquery
 
-            project, credentials_path, location = self._args
-            credentials = None
-            if credentials_path is not None:
-                from google.oauth2 import service_account
+                project, credentials_path, location = self._args
+                credentials = None
+                if credentials_path is not None:
+                    from google.oauth2 import service_account
 
-                credentials = service_account.Credentials.from_service_account_file(
-                    str(credentials_path), scopes=[BQ_SCOPE]
-                )
-            self._client = bigquery.Client(project=project, credentials=credentials, location=location)
+                    credentials = service_account.Credentials.from_service_account_file(
+                        str(credentials_path), scopes=[BQ_SCOPE]
+                    )
+                self._client = bigquery.Client(project=project, credentials=credentials, location=location)
+            except Exception as exc:
+                raise ArchiveCallFailed(
+                    f"the archive client could not be made ({type(exc).__name__})"
+                ) from None
         return self._client
 
     @staticmethod
-    def _raise(exc: BaseException) -> None:
+    def _wrap(exc: BaseException, what: str) -> ArchiveError:
+        """This module's error for a library error: by HTTP code, else its class name only."""
+        if isinstance(exc, ArchiveError):
+            return exc
         code = _code(exc)
         if code == 403:
-            raise ArchiveForbidden(type(exc).__name__) from None
+            return ArchiveForbidden(f"{what}: forbidden")
         if code == 404:
-            raise ArchiveMissing(type(exc).__name__) from None
+            return ArchiveMissing(f"{what}: not found")
+        return ArchiveCallFailed(f"{what}: {type(exc).__name__}")
 
     def describe(self, table: str) -> list[TableShape] | None:
         try:
-            got = self._get().get_table(table)
+            got = self._get().get_table(table, timeout=REQUEST_TIMEOUT_S)
+            return _shape(got.schema)
         except Exception as exc:
             if _code(exc) == 404:
                 return None
-            self._raise(exc)
-            raise
-        return _shape(got.schema)
+            raise self._wrap(exc, "reading a table") from None
 
     def append(self, table: str, fields: Sequence[Field], ndjson: IO[bytes]) -> str:
-        from google.cloud import bigquery
-
-        config = bigquery.LoadJobConfig(
-            source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
-            write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
-            create_disposition=bigquery.CreateDisposition.CREATE_NEVER,
-            schema=bigquery_schema(fields),
-            max_bad_records=0,
-            ignore_unknown_values=False,
-        )
-        job = self._get().load_table_from_file(ndjson, table, job_config=config)
         try:
-            job.result()
+            from google.cloud import bigquery
+
+            config = bigquery.LoadJobConfig(
+                source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
+                write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
+                create_disposition=bigquery.CreateDisposition.CREATE_NEVER,
+                schema=bigquery_schema(fields),
+                max_bad_records=0,
+                ignore_unknown_values=False,
+            )
+            job = self._get().load_table_from_file(ndjson, table, job_config=config, timeout=UPLOAD_TIMEOUT_S)
         except Exception as exc:
-            raise ArchiveLoadFailed(f"load job failed: {type(exc).__name__}") from None
+            raise self._wrap(exc, "sending a load file") from None
+        try:
+            job.result(timeout=JOB_TIMEOUT_S)
+        except Exception as exc:
+            raise ArchiveLoadFailed(f"load job failed or timed out: {type(exc).__name__}") from None
         if job.errors:
             raise ArchiveLoadFailed(f"load job reported {len(job.errors)} errors")
         return str(job.job_id)
@@ -264,29 +294,27 @@ class GoogleArchiveWriter:
         self, table: str, fields: Sequence[Field], *, partition_field: str | None,
         cluster_fields: Sequence[str], description: str,
     ) -> None:  # fmt: skip
-        from google.cloud import bigquery
-
-        t = bigquery.Table(table, schema=bigquery_schema(fields))
-        if partition_field is not None:
-            t.time_partitioning = bigquery.TimePartitioning(
-                type_=bigquery.TimePartitioningType.DAY, field=partition_field
-            )
-        if cluster_fields:
-            t.clustering_fields = list(cluster_fields)
-        t.description = description
         try:
-            self._get().create_table(t, exists_ok=True)
+            from google.cloud import bigquery
+
+            t = bigquery.Table(table, schema=bigquery_schema(fields))
+            if partition_field is not None:
+                t.time_partitioning = bigquery.TimePartitioning(
+                    type_=bigquery.TimePartitioningType.DAY, field=partition_field
+                )
+            if cluster_fields:
+                t.clustering_fields = list(cluster_fields)
+            t.description = description
+            self._get().create_table(t, exists_ok=True, timeout=REQUEST_TIMEOUT_S)
         except Exception as exc:
-            self._raise(exc)
-            raise
+            raise self._wrap(exc, "creating a table") from None
 
     def create_view(self, view: str, sql: str) -> None:
-        from google.cloud import bigquery
-
-        t = bigquery.Table(view)
-        t.view_query = sql
         try:
-            self._get().create_table(t, exists_ok=True)
+            from google.cloud import bigquery
+
+            t = bigquery.Table(view)
+            t.view_query = sql
+            self._get().create_table(t, exists_ok=True, timeout=REQUEST_TIMEOUT_S)
         except Exception as exc:
-            self._raise(exc)
-            raise
+            raise self._wrap(exc, "creating the view") from None

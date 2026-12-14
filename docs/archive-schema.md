@@ -18,14 +18,28 @@ equal.
 ## What a row is
 
 A **snapshot** of one lead's analysis as the database held it when the night's load job was
-built. A lead gets a new row only when its analysis changed (a new call read, a persona change,
-a promise mark); an unchanged lead is never sent again. The first rows of each lead are marked
-`backfill`, later ones `mirror`.
+built. A lead gets a new row only when its analysis changed; an unchanged lead is never sent
+again. The first row of each lead is marked `backfill`; a change found through the leads' change
+times (a new call read, a persona change, a promise mark) is `mirror`; a change found by the
+nightly full check, which compares a slice of every analysed lead with what the archive holds so
+that each lead is checked at least once every `HUB_ARCHIVE_SWEEP_DAYS` nights, is `sweep`.
 
-The archive holds nothing the database does not: no lead names, phones or emails, no transcripts
-and no lead facts (owner, status, course, city) beyond the lead id the database keys on. The text
-fields are the already-masked analysis text. Category, persona and approach columns carry the
-**codes** as stored; their meanings are not part of this interface.
+The archive holds nothing the database does not: no lead names, phones or emails, no user ids, no
+transcripts and no lead facts (owner, status, course, city) beyond the lead id the database keys
+on. Of a call it holds two facts: its start time and its transcript id (with the call's id). The
+text fields are the already-masked analysis text. Category, persona and approach columns carry
+the **codes** as stored; their meanings are not part of this interface.
+
+## What the archive does not hold
+
+A restore from the archive cannot rebuild these, because they are not in it:
+
+- older versions of a call's analysis (only the latest version of each call is kept);
+- the history of the lead card (earlier cards the database keeps for a while after a re-read);
+- CRM activity (tasks, emails, status and owner changes, dial counts) and the lead's facts; only
+  the persona changes the analysis itself wrote are kept (`persona_events`);
+- who marked a promise (the mark's value and time are kept);
+- transcripts.
 
 ## Columns
 
@@ -37,7 +51,7 @@ query them with `JSON_VALUE` / `JSON_QUERY`.
 | `snapshot_id` | STRING, required | SHA-256 of `lead_id:content_digest`: the same lead and content always get the same id, so a resent row is a duplicate of the same id |
 | `lead_id` | STRING, required | the CRM lead id |
 | `archived_at` | TIMESTAMP, required | when the load job was built; the table is partitioned by `DATE(archived_at)` |
-| `reason` | STRING, required | `backfill` (the lead's first snapshot), `mirror` (its analysis changed); `retire` is reserved |
+| `reason` | STRING, required | `backfill` (the lead's first snapshot), `mirror` (its analysis changed, found by its change times), `sweep` (changed, found by the nightly full check); `retire` is reserved |
 | `schema_version` | INT64, required | the row layout, 1 |
 | `content_digest` | STRING, required | SHA-256 (hex) of `doc_json`'s bytes |
 | `doc_json` | STRING, required | the whole document as canonical JSON text: the exact source of every typed column below |
@@ -50,7 +64,8 @@ query them with `JSON_VALUE` / `JSON_QUERY`.
 | `items` | ARRAY<STRUCT> | by `item_id`: `call_id`, `call_started_at`, `kind`, `category`, `quote`, `minute` (NUMERIC), `is_primary`, `method`, `provisional`, `what`, `source`, `detail_json` |
 | `exchanges` | ARRAY<STRUCT> | objection exchanges, by `exchange_id`: `call_id`, `persona_code`, `objection_theme`, `lead_quote`, `advisor_reply_summary`, `advisor_turn`, `outcome`, `approach_code`, `before_sale`, `lead_enrolled` |
 | `factors` | ARRAY<STRUCT> | advisor factors, by `factor_id`: `call_id`, `call_started_at`, `category`, `what`, `quote`, `quote_speaker`, `minute`, `is_primary` |
-| `promises` | ARRAY<STRUCT> | by `promise_key`: `made_by`, `what`, `quote`, `call_id`, `call_no`, `minute`, `made_on`, `due_on` (DATE), `due_source`, `resolved_by_call_id`, `state`, and `mark` (`mark`, `marked_at`, `marked_by`, an app-user id; null when unmarked) |
+| `promises` | ARRAY<STRUCT> | by `promise_key`: `made_by`, `what`, `quote`, `call_id`, `call_no`, `minute`, `made_on`, `due_on` (DATE), `due_source`, `resolved_by_call_id`, `state`, and `mark` (`mark`, `marked_at`; null when unmarked; never who marked it) |
+| `persona_events` | ARRAY<STRUCT> | the persona changes the analysis wrote to the lead's timeline, by `occurred_at` then `source_id`: `source_id`, `occurred_at`, `title`, `detail_json` |
 
 The erased-ids table has `lead_id` (STRING, required) and `erased_at` (TIMESTAMP, required). An id
 may appear more than once.
@@ -60,14 +75,19 @@ may appear more than once.
 - `schema_version` is the row layout. Changes are additive only: a new nullable column, and the
   version goes up. Old rows keep their version.
 - A change that is not additive makes a new table (`..._v2`); the old one stays, read-only.
+- When the table gains a column, the worker version that writes it is deployed first and the
+  table is altered after: a load job may leave out a nullable column the table has, but may not
+  carry one the table lacks (the worker then stops the night with "lacks ... columns" and sends
+  nothing).
 - The model, prompt, taxonomy and rules versions are copied from the database rows as they were;
   leads not re-read since a prompt or taxonomy change carry the older versions.
 
 ## Duplicates and the latest view
 
 A load job that the warehouse accepted but whose marks the database never wrote (a crash in
-between) is sent again the next night with the same `snapshot_id`s. The view picks one row per
-lead, so reusers should query the view:
+between, or a job that finished after the worker stopped waiting) is sent again the next night:
+the table then holds two identical rows with the same `snapshot_id`. The view picks exactly one
+row per lead, so reusers should query the view:
 
 ```sql
 CREATE VIEW `{latest_view}` AS
@@ -76,7 +96,9 @@ WHERE s.lead_id NOT IN (SELECT e.lead_id FROM `{erased_table}` e)
 QUALIFY ROW_NUMBER() OVER (PARTITION BY s.lead_id ORDER BY s.archived_at DESC, s.snapshot_id) = 1
 ```
 
-On the table itself, `SELECT DISTINCT snapshot_id` removes duplicates.
+When reading the table itself, de-duplicate the same way, by `ROW_NUMBER() OVER (PARTITION BY
+snapshot_id ...) = 1` or `QUALIFY` as in the view; selecting distinct ids alone does not remove the
+duplicate rows.
 
 ## Erasure
 

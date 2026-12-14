@@ -30,7 +30,7 @@ TYPES = ("STRING", "INT64", "BOOL", "TIMESTAMP", "DATE", "NUMERIC", "RECORD")
 MODES = ("NULLABLE", "REQUIRED", "REPEATED")
 PARTITION_FIELD = "archived_at"  # partitioned by DATE(archived_at)
 CLUSTER_FIELDS = ("lead_id",)
-REASONS = ("backfill", "mirror", "retire")
+REASONS = ("backfill", "mirror", "sweep", "retire")
 TABLE_DESCRIPTION = "Lead analysis snapshots, schema v1; see docs/archive-schema.md"
 
 TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z")
@@ -107,7 +107,10 @@ TABLE: tuple[Field, ...] = (
             "call_no:INT64", "minute:NUMERIC", "made_on:DATE", "due_on:DATE", "due_source:STRING",
             "resolved_by_call_id:STRING", "state:STRING",
         ),
-        _record("mark", _cols("mark:STRING", "marked_at:TIMESTAMP", "marked_by:STRING")),
+        _record("mark", _cols("mark:STRING", "marked_at:TIMESTAMP")),
+    ), repeated=True),
+    _record("persona_events", _cols(
+        "source_id:STRING", "occurred_at:TIMESTAMP", "title:STRING", "detail_json:STRING",
     ), repeated=True),
 )  # fmt: skip
 

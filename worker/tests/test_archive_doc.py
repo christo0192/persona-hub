@@ -28,7 +28,6 @@ from hub_worker.archive.schema import (
 
 REPO = Path(__file__).resolve().parents[2]
 TS = "2026-11-02T04:30:00.000000Z"
-USER = "00000000-0000-0000-0000-0000000000aa"
 
 
 def sample_doc() -> dict:
@@ -93,7 +92,7 @@ def sample_doc() -> dict:
                 "promise_key": "T-PR-1", "made_by": "advisor", "what": "Send the brochure", "quote": None,
                 "call_id": "T-CALL-1", "call_no": 1, "minute": None, "made_on": "2026-11-01", "due_on": None,
                 "due_source": "default_2_working_days", "resolved_by_call_id": None, "state": "open",
-                "mark": {"mark": "sent", "marked_at": TS, "marked_by": USER},
+                "mark": {"mark": "sent", "marked_at": TS},
             },
             {
                 "promise_key": "T-PR-2", "made_by": "lead", "what": "Share a resume",
@@ -101,6 +100,13 @@ def sample_doc() -> dict:
                 "call_id": None, "call_no": None, "minute": Decimal("1.5"), "made_on": "2026-11-01",
                 "due_on": "2026-11-04", "due_source": "stated", "resolved_by_call_id": None, "state": "open",
                 "mark": None,
+            },
+        ],
+        "persona_events": [
+            {
+                "source_id": "persona_change:T-CALL-1", "occurred_at": TS,
+                "title": "Persona changed from P01 to P07 after call 1",
+                "detail": {"from": "P01", "to": "P07", "call_no": 1},
             },
         ],
     }  # fmt: skip
@@ -189,7 +195,7 @@ def test_a_document_without_card_or_persona_is_valid():
         "persona",
     ):
         doc[key] = None  # fmt: skip
-    doc.update(calls=[], items=[], exchanges=[], factors=[], promises=[])
+    doc.update(calls=[], items=[], exchanges=[], factors=[], promises=[], persona_events=[])
     D.validate(doc)
     row = D.to_row(D.snapshot_from_text(D.canonical(doc)), datetime(2026, 11, 3, tzinfo=UTC), "backfill")
     assert row["source_calls"] == [] and row["card_json"] is None and row["persona"] is None
@@ -239,7 +245,12 @@ def test_the_row_matches_the_schema_field_by_field():
         "3.0"
     )
     assert row["persona"]["placement_json"] == "{}"
-    assert row["promises"][1]["mark"] is None and row["promises"][0]["mark"]["mark"] == "sent"
+    assert row["promises"][1]["mark"] is None and row["promises"][0]["mark"] == {
+        "mark": "sent",
+        "marked_at": TS,
+    }
+    assert row["persona_events"][0]["detail_json"] == '{"call_no":1,"from":"P01","to":"P07"}'
+    assert "marked_by" not in row["doc_json"]  # no user id anywhere
     line = D.ndjson_line(row)
     assert line.endswith(b"\n") and line.isascii() and b'"minute":3.0' in line
     assert json.loads(line, parse_float=Decimal)["doc_json"] == snap.doc_json
@@ -267,6 +278,8 @@ def test_check_row_refuses_extra_missing_and_mistyped_fields():
 
 
 def test_the_load_job_schema_is_the_definition():
+    pytest.importorskip("google.cloud.bigquery")
+
     def flat(schema, prefix=""):
         for f in schema:
             yield prefix + f.name, f.field_type, f.mode

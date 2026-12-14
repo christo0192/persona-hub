@@ -41,6 +41,12 @@ class FakeArchiveWriter:
         if table not in self.tables:
             raise ArchiveMissing("NotFound")
         n = len(self.loads) + 1
+        try:
+            from google.cloud.bigquery.client import _check_mode
+        except ImportError:  # the library is optional; without it the check is skipped
+            _check_mode = None
+        if _check_mode is not None:
+            _check_mode(ndjson)  # the real library would refuse a stream it cannot upload
         data = ndjson.read()
         if self.fail_load_at == n:
             self.fail_load_at = None
