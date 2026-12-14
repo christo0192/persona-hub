@@ -3,6 +3,7 @@ in-memory transcript source."""
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from datetime import UTC, date, datetime, timedelta
 
@@ -229,7 +230,10 @@ def test_transcript_keys_bound_the_text_fetch(wconn, su):
 def test_bigquery_source_is_lazy_and_partition_filtered():
     from hub_worker.sources import bigquery as bq
 
-    assert "google.cloud.bigquery" not in sys.modules
+    # importing the source must not import the warehouse library; a fresh interpreter, because
+    # another test of this run may already have loaded it
+    probe = "import sys, hub_worker.sources.bigquery; sys.exit('google.cloud.bigquery' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", probe], check=False).returncode == 0
     detect = " ".join(bq._DETECT_SQL.split())
     assert "transcript_text" not in detect
     assert "hubspot_call_datetime >= @call_window_start" in detect
