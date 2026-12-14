@@ -21,10 +21,12 @@ night's prunes and before the export and the removal of quiet leads. With HUB_AR
        with its mark itself and returns only the leads that differ or have no mark, so an
        unchanged lead is never downloaded. It catches what the change times cannot see (a writer
        that moves no stamp, a lead first written with an older stamp, items-only leads, deleted
-       rows). A slice cut short resumes from the lead where it stopped the next time it comes
-       up; each slice's last completed day is kept, and `sweep_overdue` counts the slices not
-       completed within twice HUB_ARCHIVE_SWEEP_DAYS days (one warning line, the step does not
-       fail for it);
+       rows). It has its own error handling: when it fails, the changed leads still run and the
+       night ends failed (`failed_in: full_check`). Each database call compares SWEEP_CHECK leads.
+       A slice cut short resumes after the last lead whose page was sent and marked, the next time
+       it comes up (a change of HUB_ARCHIVE_SWEEP_DAYS starts every slice clean); each slice's
+       last completed day is kept, and `sweep_overdue` counts the slices not completed within
+       twice HUB_ARCHIVE_SWEEP_DAYS days (one warning line, the step does not fail for it);
     3. the changed leads, page by page in the order `worker.archive_changed` gives
        ((changed_at, lead_id) after the kept position, at most HUB_ARCHIVE_BATCH a page),
        starting one hour before the kept position so that a change committed late is still
@@ -78,7 +80,7 @@ ERASED_SOURCE = "archive_erased"  # where the next erased-ids read starts
 OVERLAP = timedelta(hours=1)
 ERASED_PAGE = 5_000
 DOCS_AT_ONCE = 50  # documents the database builds in one read
-SWEEP_CHECK = 500  # leads the database compares in one full-check call
+SWEEP_CHECK = 100  # leads the database compares in one full-check call (far from the statement limit)
 TIMEOUTS = Timeouts(statement_ms=120_000, lock_ms=5_000, idle_in_transaction_ms=300_000)
 
 _CHANGED = "select lead_id, changed_at, archived_digest, stale from worker.archive_changed(%s, %s, %s)"
@@ -139,6 +141,15 @@ def overdue_slices(sweep: dict[str, Any], slices: int, today: date) -> int:
         if (today - last).days > 2 * slices:
             n += 1
     return n
+
+
+def _failure(exc: BaseException) -> dict[str, Any]:
+    """What a failed night's row says about the error: its class, and a load job's id and reason
+    codes (no table or row text)."""
+    out: dict[str, Any] = {"failed": type(exc).__name__}
+    if isinstance(exc, ArchiveLoadFailed):
+        out["failed_job"], out["failed_reasons"] = exc.job_id, list(exc.reasons)
+    return out
 
 
 def run_archive_mirror(
@@ -226,17 +237,25 @@ class _Night:
                 state = bookkeeping.get_state(conn, LANE, STATE_SOURCE)
                 erased_state = bookkeeping.get_state(conn, LANE, ERASED_SOURCE)
             self.sweep = dict(state.detail.get("sweep") or {})
-            self.sweep.setdefault("since", self.today.isoformat())
+            if self.sweep.get("slices") != self.slices:  # another number of slices: start the check clean
+                self.sweep = {"slices": self.slices, "since": self.today.isoformat()}
+            sweep_failed: Exception | None = None
             try:
                 if self.tables is not None:
                     self.tables.ready()
                 self._erased(conn, erased_state.detail)
-                self._full_check(conn)
+                try:
+                    self._full_check(conn)
+                except Exception as exc:  # the changed leads still go tonight; the night ends failed
+                    sweep_failed = exc
+                    self.overdue = overdue_slices(self.sweep, self.slices, self.today)
+                    log.error("archive: the full check stopped (%s); the changed leads still run",
+                              type(exc).__name__)  # fmt: skip
                 self._changed(conn, state.detail)
             except Exception as exc:
-                out = {**self.summary(), "failed": type(exc).__name__}
-                if isinstance(exc, ArchiveLoadFailed):
-                    out["failed_job"], out["failed_reasons"] = exc.job_id, list(exc.reasons)
+                out = {**self.summary(), **_failure(exc)}
+                if sweep_failed is not None:
+                    out["full_check_failed"] = type(sweep_failed).__name__
                 log.error(
                     "archive: stopped by %s after %d leads sent in %d load jobs; the counts so far are kept",
                     type(exc).__name__, self.counts["sent"], len(self.jobs),
@@ -247,8 +266,12 @@ class _Night:
             out = self.summary()
             if self.counts["invalid"]:
                 out["failed"] = "MirrorFailed"
+            if sweep_failed is not None:
+                out.update(_failure(sweep_failed), failed_in="full_check")
             self._record(conn, out)
         self._log_night()
+        if sweep_failed is not None:
+            raise sweep_failed
         if self.counts["invalid"]:
             raise MirrorFailed(f"archive: {self.counts['invalid']} documents could not be archived")
         return out
@@ -337,10 +360,12 @@ class _Night:
             cut = len(stale) > room
             send = stale[:room] if cut else stale
             after = send[-1][0] if cut else str(got["last_lead"])
-            resume[key] = after
-            self.sweep["resume"] = resume
+            moved = {**resume, key: after}
             self.counts["sweep_stale"] += len(send)
-            self._page(conn, send, path="sweep", position={"sweep": self.sweep})
+            # the resume point moves only with the page's marks, after its load job is done
+            self._page(conn, send, path="sweep", position={"sweep": {**self.sweep, "resume": moved}})
+            resume = moved
+            self.sweep["resume"] = resume
             if cut:
                 break
             if checked < SWEEP_CHECK:  # the slice's last leads: done, no need to ask again

@@ -518,7 +518,7 @@ def test_overdue_slices_are_counted(su, worker_url):
     old = (today - timedelta(days=30)).isoformat()
     su.execute(
         "insert into private.sync_state (lane, source, detail) values (%s, %s, %s)",
-        [LANE, STATE_SOURCE, Jsonb({"sweep": {"since": old, "done": {"1": old}}})],
+        [LANE, STATE_SOURCE, Jsonb({"sweep": {"slices": 7, "since": old, "done": {"1": old}}})],
     )
     got = run_archive_mirror(_connect(worker_url), ArchiveSettings(mode="dry_run", sweep_days=7), None)
     assert got["sweep_finished"] is True and got["sweep_overdue"] == 6  # tonight's slice is done, six are not
@@ -542,3 +542,49 @@ def test_a_late_erasure_is_still_sent_and_a_quiet_night_sends_nothing(su, worker
     assert (
         run_archive_mirror(_connect(worker_url), settings, ArchiveTables(CONFIG, writer))["erased_sent"] == 0
     )
+
+
+def test_a_failing_full_check_still_lets_the_changed_leads_go(su, worker_url, monkeypatch):
+    import hub_worker.archive.mirror as mirror
+
+    for i in range(2):
+        add_analysis(su, f"T-AR-{i:04d}")
+    monkeypatch.setattr(mirror, "_SWEEP", "select worker.no_such_check(%s, %s, %s, %s)")
+    writer = ready_writer()
+    with pytest.raises(errors.UndefinedFunction):
+        run_archive_mirror(_connect(worker_url), SWEEP_EVERY_NIGHT, ArchiveTables(CONFIG, writer))
+    assert set(marks(su)) == {"T-AR-0000", "T-AR-0001"}  # sent by the changed-leads order
+    night = state(su)["night"]
+    assert (
+        night["failed"] == "UndefinedFunction" and night["failed_in"] == "full_check" and night["sent"] == 2
+    )
+
+
+def test_a_slice_resumes_only_past_pages_that_were_sent(su, worker_url):
+    for i in range(3):
+        add_analysis(su, f"T-AR-{i:04d}")
+    writer = ready_writer()
+    writer.fail_load_at = 1  # the full check's first page
+    one = ArchiveSettings(mode="on", batch=100, night_max=1, sweep_days=1)
+    with pytest.raises(ArchiveLoadFailed):
+        run_archive_mirror(_connect(worker_url), one, ArchiveTables(CONFIG, writer))
+    kept = state(su)
+    assert kept["sweep"].get("resume", {}) == {} and kept["night"]["failed_in"] == "full_check"
+    assert set(marks(su)) == {"T-AR-0000"}  # the changed-leads order sent one
+    got = run_archive_mirror(_connect(worker_url), one, ArchiveTables(CONFIG, writer))
+    assert (got["sweep_checked"], got["sent"]) == (3, 1)  # the failed page is checked again from the start
+    assert state(su)["sweep"]["resume"] == {"0": "T-AR-0001"}
+
+
+def test_another_number_of_slices_starts_the_check_clean(su, worker_url):
+    for i in range(3):
+        add_analysis(su, f"T-AR-{i:04d}")
+    su.execute(
+        "insert into private.sync_state (lane, source, detail) values (%s, %s, %s)",
+        [LANE, STATE_SOURCE, Jsonb({"sweep": {"slices": 7, "since": "2026-01-01",
+                                              "resume": {"0": "T-AR-0002"}, "done": {"3": "2026-01-02"}}})],
+    )  # fmt: skip
+    got = run_archive_mirror(_connect(worker_url), SWEEP_EVERY_NIGHT, ArchiveTables(CONFIG, ready_writer()))
+    assert got["sweep_checked"] == 3 and got["sweep_overdue"] == 0  # not resumed after T-AR-0002
+    kept = state(su)["sweep"]
+    assert kept["slices"] == 1 and kept["resume"] == {} and set(kept["done"]) == {"0"}
