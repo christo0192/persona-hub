@@ -75,7 +75,8 @@
 --       Deletes the India ids that have no lead row, under the same lock and hold flag. The facts
 --       sync writes ids only for stored leads while retention is on, so this clears the rest. It
 --       also deletes the removal records of erased leads (erasure_suppression), which never load
---       again.
+--       again, and of leads stored again by a path that does not clear them, so the records count
+--       only leads still out.
 --
 --   private.app_flag retention_hold (false): set it to true to stop every retention delete at
 --       once, with no deploy:  update private.app_flag set value = 'true' where name = 'retention_hold';
@@ -454,11 +455,12 @@ as $$
 declare
   v_deleted bigint;
   v_erased  bigint;
+  v_stored  bigint;
 begin
   perform pg_catalog.set_config('lock_timeout', '5s', true);
   perform pg_catalog.pg_advisory_xact_lock(18499, 31);
   if private.retention_held() then
-    return jsonb_build_object('held', true, 'deleted', 0, 'retired_erased', 0);
+    return jsonb_build_object('held', true, 'deleted', 0, 'retired_erased', 0, 'retired_stored', 0);
   end if;
   delete from private.india_lead_id i
    where not exists (select 1 from private.lead l where l.lead_id = i.lead_id);
@@ -466,13 +468,18 @@ begin
   delete from private.lead_retired r
    where exists (select 1 from private.erasure_suppression s where s.lead_id = r.lead_id);
   get diagnostics v_erased = row_count;
-  return jsonb_build_object('held', false, 'deleted', v_deleted, 'retired_erased', v_erased);
+  -- a lead stored again by a path that does not clear its record (the backfill loader, say)
+  delete from private.lead_retired r
+   where exists (select 1 from private.lead l where l.lead_id = r.lead_id);
+  get diagnostics v_stored = row_count;
+  return jsonb_build_object('held', false, 'deleted', v_deleted, 'retired_erased', v_erased,
+                            'retired_stored', v_stored);
 end
 $$;
 
 comment on function worker.prune_india_ids() is
-  'Deletes the India ids that have no lead row and the removal records of erased leads (worker '
-  'only), under the retention lock and hold flag.';
+  'Deletes the India ids that have no lead row and the removal records of erased or stored leads '
+  '(worker only), under the retention lock and hold flag.';
 
 revoke all on function worker.prune_india_ids() from public, anon, authenticated, service_role;
 grant execute on function worker.prune_india_ids() to hub_worker;

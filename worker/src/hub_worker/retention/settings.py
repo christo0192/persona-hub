@@ -13,7 +13,7 @@ HUB_RETENTION_KEEP_ENROLLED     on | off  default on   enrolled leads always sta
 HUB_RETENTION_NIGHT_MAX         0..60000  default 10000  leads deleted a night at most
 HUB_RETENTION_BATCH             100..2000 default 500  leads a transaction
 HUB_RETENTION_MINUTES           1..120    default 20   time budget of the nightly step
-HUB_RETENTION_RETURN_RUN_MAX    0..5000   default 500  leads coming back a facts run at most (each
+HUB_RETENTION_RETURN_RUN_MAX    1..5000   default 500  leads coming back a facts run at most (each
     one needs its whole call history looked up first; named leads first, then the most recently
     active; the rest come back in a later run)
 """
@@ -87,7 +87,7 @@ def load_retention_settings(env: Mapping[str, str] | None = None) -> RetentionSe
         night_max=_int(env, "HUB_RETENTION_NIGHT_MAX", 10_000, 0, 60_000),
         batch=_int(env, "HUB_RETENTION_BATCH", 500, 100, 2000),
         minutes=_int(env, "HUB_RETENTION_MINUTES", 20, 1, 120),
-        return_run_max=_int(env, "HUB_RETENTION_RETURN_RUN_MAX", 500, 0, 5000),
+        return_run_max=_int(env, "HUB_RETENTION_RETURN_RUN_MAX", 500, 1, 5000),
     )
 
 

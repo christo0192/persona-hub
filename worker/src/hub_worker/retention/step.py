@@ -139,6 +139,7 @@ def _retire(
             **{k: totals.get(k, 0) for k in _BATCH_KEYS},
             "orphan_india_ids_deleted": int(pruned.get("deleted", 0) or 0),
             "retired_erased": int(pruned.get("retired_erased", 0) or 0),
+            "retired_stored": int(pruned.get("retired_stored", 0) or 0),
         }
 
     try:
@@ -183,10 +184,10 @@ def _retire(
     log.info(
         "retention: %d candidates, %d leads deleted in %d batches (%d kept on the re-check, %d analysed "
         "refused, %d held by another transaction, %d batches gave up%s); %d India ids deleted with them, "
-        "%d without a lead",
+        "%d without a lead; removal records dropped: %d of erased leads, %d of leads stored again",
         out["candidates"], out["retired"], out["batches"], out["kept"], out["refused_analysed"],
         out["locked_elsewhere"], out["batches_timed_out"],
         ", time budget used up" if out["out_of_time"] else "", out["india_ids_deleted"],
-        out["orphan_india_ids_deleted"],
+        out["orphan_india_ids_deleted"], out["retired_erased"], out["retired_stored"],
     )  # fmt: skip
     return out

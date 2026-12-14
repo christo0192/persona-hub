@@ -273,7 +273,7 @@ def test_the_hold_flag_stops_every_delete(su, wconn):
     assert retire(wconn, ["R1"]) == {"held": True, "asked": 1, "retired": 0}
     with transaction(wconn):
         assert wconn.execute("select worker.prune_india_ids()").fetchone()[0] == {
-            "held": True, "deleted": 0, "retired_erased": 0,
+            "held": True, "deleted": 0, "retired_erased": 0, "retired_stored": 0,
         }  # fmt: skip
     assert leads_now(su) == {"R1"}
     assert su.execute("select count(*) from private.india_lead_id").fetchone()[0] == 2
@@ -286,11 +286,11 @@ def test_india_ids_without_a_lead_are_pruned(su, wconn):
         " values ('ORPHAN1', true, now()), ('ORPHAN2', false, now())"
     )
     # the record of an erased lead goes too: it never loads again
-    su.execute("insert into private.lead_retired (lead_id) values ('GONE1'), ('GONE2')")
+    su.execute("insert into private.lead_retired (lead_id) values ('GONE1'), ('GONE2'), ('W1')")
     su.execute("insert into private.erasure_suppression (lead_id, requested_by) values ('GONE2', 'ops')")
     with transaction(wconn):
         assert wconn.execute("select worker.prune_india_ids()").fetchone()[0] == {
-            "held": False, "deleted": 2, "retired_erased": 1,
+            "held": False, "deleted": 2, "retired_erased": 1, "retired_stored": 1,
         }  # fmt: skip
     assert [r[0] for r in su.execute("select lead_id from private.india_lead_id").fetchall()] == ["W1"]
     assert [r[0] for r in su.execute("select lead_id from private.lead_retired").fetchall()] == ["GONE1"]
@@ -386,7 +386,7 @@ def test_the_step_on_deletes_in_capped_batches_then_prunes_india_ids(su, worker_
         "mode": "on", "candidates": 4, "batches": 2, "batches_timed_out": 0, "out_of_time": False,
         "held": False,
         "asked": 4, "missing": 0, "locked_elsewhere": 0, "kept": 0, "refused_analysed": 0, "retired": 4,
-        "india_ids_deleted": 4, "orphan_india_ids_deleted": 1, "retired_erased": 0,
+        "india_ids_deleted": 4, "orphan_india_ids_deleted": 1, "retired_erased": 0, "retired_stored": 0,
     }  # fmt: skip
     assert leads_now(su) == {"R4", "W1"}  # the oldest entry first, then lead id; one left for the next night
     assert _state(su)["retired"] == 4

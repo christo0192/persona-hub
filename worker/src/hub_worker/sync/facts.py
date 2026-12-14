@@ -43,7 +43,8 @@ Rules applied here (design 4.1, 4.5):
   direct lookup of the same run, or waits for a later run; its record is cleared when it is
   stored. India ids are written only for stored leads; only transcripts of calls in the quiet
   window pull a lead in. dry_run counts all of this (`*_dry` counts) and writes exactly what off
-  writes;
+  writes. In every mode, off included, a lead with a removal record is written only with its whole
+  call history and its record is cleared then (no records: nothing changes);
 - people absent from HR, or marked inactive there, are set inactive (leavers);
 - a change of lead status or owner on a lead that already exists writes an `activity_event`;
 - the pod mapping (optional, `sync.pods`): read after HR, outside any transaction; a failed,
@@ -815,9 +816,11 @@ def run_facts_sync(
                 if retention.on:
                     pending = recent
             existing_ids = {r[0] for r in existing_rows}
-            # the leads not stored that the nightly step removed before (worker.retire_leads)
+            # the leads not stored that the nightly step removed before (worker.retire_leads), read
+            # in every mode: a removed lead must come back with its old calls even after the mode
+            # is switched back to off (no records: nothing changes)
             not_stored = (working | pending | asked) - existing_ids
-            retired = _retired_among(conn, not_stored) if retention.counting else set()
+            retired = _retired_among(conn, not_stored)
 
         # Keep only working leads (hub_worker.retention): a row of the leads read that is not stored
         # yet is written only when the rule says it is working, it would be written enrolled, or a
@@ -827,7 +830,9 @@ def run_facts_sync(
         # run, named leads first, then the most recently active); the rest qualify again in the
         # next run, because they are still not stored. A lead named but not in the read is pulled
         # with its whole history as before. With dry_run all of this is only counted and every
-        # write is the same as with the mode off.
+        # write is the same as with the mode off, except for removed leads: in every mode a lead
+        # with a removal record is written only with its whole call history (same cap, named
+        # leads first, then by id), and its record is cleared then.
         history_wanted: list[str] = []
         leads_read_n = len(leads)  # the shrink guard's state stays the count read, filter or not
         if retention.counting:
@@ -844,10 +849,13 @@ def run_facts_sync(
                 apply=retention.on,
             )
             report.counts[_rkey("leads_skipped_not_working", retention)] = len(skipped)
-            report.counts[_rkey("leads_returning_retired", retention)] = len(set(history_wanted) & retired)
             if retention.dry_run:
                 report.counts["leads_returning_dry"] = len(history_wanted)
-                history_wanted = []
+        if not retention.on:
+            named = pending | asked
+            history_wanted = sorted(working & retired, key=lambda i: (i not in named, i))
+        if retention.on or history_wanted:
+            report.counts["leads_returning_retired"] = len(set(history_wanted) & retired)
         history_ask = set(history_wanted[: retention.return_run_max])
         deferred = set(history_wanted[retention.return_run_max :])
         to_pull = sorted(((pending | asked) & india_ids) - working - existing_ids - suppressed)
@@ -878,10 +886,10 @@ def run_facts_sync(
             pulled_read, covered = _lookup_history(source, pulled_ids, history_ask, report)
         pulled_calls, pulled_dials = _split_kept(pulled_read, with_dials)
         confirmed_gone = set(to_confirm) - found
-        if retention.on:
-            deferred |= history_ask - covered
-            if deferred:
-                leads = [r for r in leads if r.lead_id not in deferred]
+        deferred |= history_ask - covered
+        if deferred:
+            leads = [r for r in leads if r.lead_id not in deferred]
+        if retention.on or history_wanted:
             report.counts["history_lookups"] = len(covered)
             report.counts["leads_return_deferred"] = len(deferred)
         # the leads whose whole call history this run read (their dials window is all time)
@@ -954,9 +962,11 @@ def run_facts_sync(
             _write_india_ids(
                 conn, india_ids & lead_ids_now if retention.on else india_ids, working, now, settings, report
             )
-            if retention.on:
-                # a lead stored again has its whole call history now: its removal record goes
-                report.counts["retired_cleared"] = _clear_retired(conn, lead_ids_now - existing_ids)
+            # a lead stored again has its whole call history now: its removal record goes (with
+            # the mode on every newly stored lead is cleared; otherwise only those with a record)
+            back = (lead_ids_now - existing_ids) if retention.on else (retired & lead_ids_now)
+            if retention.on or back:
+                report.counts["retired_cleared"] = _clear_retired(conn, back)
             _write_calls(
                 conn,
                 list(snap.calls) + pulled_calls,

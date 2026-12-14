@@ -100,6 +100,7 @@ def test_settings_defaults_bounds_and_check_line():
         ("HUB_RETENTION_BATCH", "2001"),
         ("HUB_RETENTION_MINUTES", "0"),
         ("HUB_RETENTION_MINUTES", "121"),
+        ("HUB_RETENTION_RETURN_RUN_MAX", "0"),
         ("HUB_RETENTION_RETURN_RUN_MAX", "5001"),
     ):
         with pytest.raises(ConfigError):

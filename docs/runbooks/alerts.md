@@ -322,12 +322,18 @@ Then, **in this order** (each step is cheaper to undo than the next):
    clears the record. If that lookup fails, or more leads come back than
    `HUB_RETENTION_RETURN_RUN_MAX`, it waits for a later run (a pending transcript of it stays
    pending meanwhile). Its CRM activity timeline is not reloaded: a lead that comes back shows its
-   timeline from the day it returns. To stop every delete at once, with no deploy, as the
-   administrator:
+   timeline from the day it returns. Its first transcript waits for the next fixed facts run
+   (`HUB_FACTS_AT`), not the 30-minute calls refresh; if its lookup keeps failing until the
+   pending transcript row closes (48 hours), that transcript closes and is not analysed.
+   Transcripts of leads that are not stored close with the unknown-lead reason. To stop every
+   delete at once, with no deploy, leave the mode `on` and as the administrator:
    `update private.app_flag set value = 'true' where name = 'retention_hold';` (the next batch
    stops; set it back to `'false'` to resume). Switching the mode back to `off` deletes nothing
-   more; leads already removed come back when they work again. Run `vacuum full` afterwards as
-   below.
+   more, but the removal records still apply: the removed leads that are still in the source come
+   back through the capped history lookup (`HUB_RETENTION_RETURN_RUN_MAX`, a few hundred a run),
+   which undoes the space saved. Apply the migration `20261222002900_lead_retention` before
+   deploying this worker version, whatever the mode: the facts run reads the removal records every
+   run. Run `vacuum full` afterwards as below.
 3. **Remove unanswered dials, if `HUB_FACTS_CALLS_KEEP=all` was ever used.** With the default
    `talked` they are never stored, and switching `all` back to `talked` deletes nothing by
    itself. To remove them (one statement, as the administrator, outside working hours; it keeps

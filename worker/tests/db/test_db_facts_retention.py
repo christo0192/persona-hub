@@ -130,12 +130,15 @@ def test_a_lead_coming_back_is_stored_with_its_whole_call_history(su, wconn, sta
 
 def test_leads_coming_back_beyond_the_cap_wait_for_a_later_run(su, wconn, status_map):
     run_facts_sync(wconn, source(), status_map, settings(), now=NOW)
-    src = source([*leads(), returning()], returning_calls())
-    report = run_facts_sync(wconn, src, status_map, settings(return_run_max=0), now=NOW + DAY)
-    assert report.ok and report.counts["leads_return_deferred"] == 1 and report.counts["history_lookups"] == 0
-    assert "300004" not in stored(su) and "300004" not in stored(su, "india_lead_id")
+    # a second lead coming back, dialled less recently than 300004
+    later = LeadRow("300010", owner_name="Advisor One", lead_status="chasing", entry_date=OLD,
+                    last_attempt_at=NOW - 30 * DAY)  # fmt: skip
+    src = source([*leads(), returning(), later], returning_calls())
+    report = run_facts_sync(wconn, src, status_map, settings(return_run_max=1), now=NOW + DAY)
+    assert report.ok and report.counts["leads_return_deferred"] == 1 and report.counts["history_lookups"] == 1
+    assert "300004" in stored(su) and "300010" not in stored(su)
     report = run_facts_sync(wconn, src, status_map, settings(), now=NOW + DAY)
-    assert "300004" in stored(su) and report.counts["history_lookups"] == 1
+    assert "300010" in stored(su) and report.counts["history_lookups"] == 1
 
 
 def test_a_failed_history_lookup_defers_the_lead_and_the_run_still_succeeds(su, wconn, status_map):
@@ -312,3 +315,34 @@ def test_the_filter_counts_enrolment_and_this_runs_calls_like_the_night(su, wcon
     assert stored(su) == ["300001", "300002", "300003"] and report.counts["leads_skipped_not_working"] == 1
     report = run_facts_sync(wconn, source(rows, called), status_map, settings(), now=NOW + DAY)
     assert "300008" in stored(su)  # keep_enrolled on: written enrolled, so kept
+
+
+@pytest.mark.parametrize("mode", ["off", "dry_run"])
+def test_a_removed_lead_comes_back_with_its_old_calls_in_every_mode(su, wconn, status_map, mode):
+    run_facts_sync(wconn, source(), status_map, settings(mode), now=NOW)
+    retire_record(su, "300006")
+    src = source([*leads(), removed_lead("300006")], [*calls(), old_call("300006")])
+    report = run_facts_sync(wconn, src, status_map, settings(mode), now=NOW + DAY)
+    assert report.ok and "300006" in stored(su)
+    assert "C-300006-1" in stored(su, "call", "call_id")  # 200 days old: only the direct lookup has it
+    assert records(su) == []
+    assert (report.counts["leads_returning_retired"], report.counts["history_lookups"]) == (1, 1)
+    assert report.counts["retired_cleared"] == 1
+
+
+def test_with_the_mode_off_a_failed_lookup_defers_a_removed_lead_and_keeps_its_record(su, wconn, status_map):
+    run_facts_sync(wconn, source(), status_map, settings("off"), now=NOW)
+    retire_record(su, "300006")
+    src = source([*leads(), removed_lead("300006")], [*calls(), old_call("300006")], fail_on="lookup_calls")
+    report = run_facts_sync(wconn, src, status_map, settings("off"), now=NOW + DAY)
+    assert report.ok and report.counts["leads_return_deferred"] == 1
+    assert "300006" not in stored(su) and records(su) == ["300006"]
+
+
+def test_with_no_records_the_mode_off_looks_nothing_up(su, wconn, status_map):
+    run_facts_sync(wconn, source(), status_map, settings("off"), now=NOW)
+    src = source([*leads(), removed_lead("300006")], [*calls(), old_call("300006")], fail_on="lookup_calls")
+    report = run_facts_sync(wconn, src, status_map, settings("off"), now=NOW + DAY)
+    # no direct lookup ran (it would have failed), the lead is stored as before, without its old call
+    assert report.ok and "300006" in stored(su) and "C-300006-1" not in stored(su, "call", "call_id")
+    assert not any(k.startswith(("leads_return", "history_", "retired_")) for k in report.counts)
