@@ -344,6 +344,16 @@ def describe_dials(env: Mapping[str, str] | None, db: DbSettings) -> str:
     return f"{head}; loaded {loaded}, kept from {detail.get('kept_from') or 'not set'}"
 
 
+def describe_retention(env: Mapping[str, str] | None) -> str:
+    """`--check`: the retention mode and its settings (hub_worker.retention.settings). Read only."""
+    from hub_worker.retention.settings import check_line, load_retention_settings
+
+    try:
+        return check_line(load_retention_settings(env))
+    except ConfigError as e:
+        return f"retention: settings invalid ({e})"
+
+
 def describe_pod_mapping(sources: Sources, db: DbSettings) -> str:
     """`--check`: whether the pod mapping is read, its last good read and its health, and where
     teams come from, read from sync_state facts / pod_mapping (no name or label). Read only."""
@@ -721,6 +731,7 @@ def main(
         if sources.facts is not None:
             print(describe_dials(env, db))
             print(describe_pod_mapping(sources, db))
+        print(describe_retention(env))
         line, readable = describe_bq_day(sources)
         print(line)
         print(describe_model_limit(settings, db))

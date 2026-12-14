@@ -250,8 +250,12 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
         ("worker", "prune_chat"),
         ("worker", "prune_chat_tx"),
         ("worker", "prune_dials"),
+        ("worker", "prune_india_ids"),
         ("worker", "prune_retention"),
         ("worker", "prune_seen"),
+        ("worker", "retention_candidates"),
+        ("worker", "retention_preview"),
+        ("worker", "retire_leads"),
     ]
 
 

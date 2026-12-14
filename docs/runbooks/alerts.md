@@ -301,6 +301,22 @@ Then, **in this order** (each step is cheaper to undo than the next):
 2. **Narrow the working set.** `HUB_FACTS_WORKING_MONTHS` (default 6) lower, for example 4, the
    same way. This slows growth (fewer leads and calls are loaded from then on); it deletes
    nothing already stored, and leads already loaded stay (outside the working set).
+   **Keep only working leads** (`HUB_RETENTION_MODE`, default `off`) goes further: a lead is
+   working while its entry date is in this month or the `HUB_RETENTION_MONTHS_BACK` (2) months
+   before it, or it had a call, dial or sale in the last `HUB_RETENTION_QUIET_DAYS` (60). Run it
+   as `dry_run` for a few nights first: nothing changes, and the night's `sync_run` row (lane
+   `housekeeping`, step `retire_leads`) and the sync_state row `housekeeping` / `retention` show
+   how many leads would go, why the others stay (`kept` by reason) and the bytes of their rows;
+   the facts runs count with `*_dry` names. Then `on`: the facts run stops storing new leads that
+   are not working and India ids of leads not stored, and each night quiet leads that were never
+   analysed are deleted (at most `HUB_RETENTION_NIGHT_MAX`, in batches of `HUB_RETENTION_BATCH`,
+   within `HUB_RETENTION_MINUTES`), then the India ids with no lead. A lead with any analysis row
+   is never deleted (counted as `refused_analysed`); a lead that works again is loaded again with
+   its whole call history. To stop every delete at once, with no deploy, as the administrator:
+   `update private.app_flag set value = 'true' where name = 'retention_hold';` (the next batch
+   stops; set it back to `'false'` to resume). Switching the mode back to `off` deletes nothing
+   more; leads already removed come back when they work again. Run `vacuum full` afterwards as
+   below.
 3. **Remove unanswered dials, if `HUB_FACTS_CALLS_KEEP=all` was ever used.** With the default
    `talked` they are never stored, and switching `all` back to `talked` deletes nothing by
    itself. To remove them (one statement, as the administrator, outside working hours; it keeps
