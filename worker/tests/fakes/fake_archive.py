@@ -41,6 +41,9 @@ class FakeArchiveWriter:
         if table not in self.tables:
             raise ArchiveMissing("NotFound")
         n = len(self.loads) + 1
+        mode = getattr(ndjson, "mode", None)
+        if mode is not None and mode not in ("rb", "r+b", "rb+"):  # the library's own rule, kept here
+            raise ValueError(f"a load stream must be opened read-binary, not {mode!r}")
         try:
             from google.cloud.bigquery.client import _check_mode
         except ImportError:  # the library is optional; without it the check is skipped
@@ -50,7 +53,7 @@ class FakeArchiveWriter:
         data = ndjson.read()
         if self.fail_load_at == n:
             self.fail_load_at = None
-            raise ArchiveLoadFailed("load job reported 1 errors")
+            raise ArchiveLoadFailed("reported 1 errors", f"job_{n:03d}", ["invalid"])
         self.loads.append((table, [f.name for f in fields], data))
         return f"job_{n:03d}"
 

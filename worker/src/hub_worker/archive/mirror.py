@@ -4,58 +4,66 @@ archive, and the ids erased since the last night go to its erased-ids table.
 It runs in the nightly housekeeping process, which holds the single-instance lock, after the
 night's prunes and before the export and the removal of quiet leads. With HUB_ARCHIVE_MODE:
 - off: nothing is read or sent; the step says so.
-- dry_run: the same pages and documents as `on` are built, digested and counted (rows, bytes,
-  first archive, changed, stale in the full check, unchanged); nothing is sent, nothing is marked,
-  nothing is written to the database (the counts go to the night's run row only).
+- dry_run: the same checks and documents as `on` are read, digested and counted (rows, bytes,
+  documents read, first archive, changed, unchanged); nothing is sent, nothing is marked, nothing
+  is written to the database (the counts go to the night's run row only).
 - on, but without HUB_BQ_ARCHIVE_CREDENTIALS or without the `archive` object of the private
   sources file: "not configured", said once (the step runs once a night), nothing else.
 - on, in this order, within the time budget HUB_ARCHIVE_MINUTES and the night's limit
-  HUB_ARCHIVE_NIGHT_MAX (leads sent; unchanged leads do not count):
-    1. the ids erased after the kept erasure position (sync_state housekeeping /
-       archive_erased) are appended to the erased-ids table, in pages, the position moving after
-       each page; an id at or below the position is never sent again;
-    2. the changed leads, page by page in the order `worker.archive_changed` gives
-       ((changed_at, lead_id) after the kept position, at most HUB_ARCHIVE_BATCH leads a page),
-       starting one hour before the kept position so that a change committed late (a user's mark
-       in a transaction that began before last night's read) is still found;
-    3. the full check: one slice of ALL analysed leads (`worker.archive_sweep`: a stable hash of
-       the lead id modulo HUB_ARCHIVE_SWEEP_DAYS, the slice picked by the IST day number), so
-       every lead is compared with its mark at least once every HUB_ARCHIVE_SWEEP_DAYS nights.
-       It catches what the changed_at order cannot see: a writer that moves no stamp, a lead
-       first written with an older stamp, items-only leads, deleted rows. A slice cut short by
-       the limit or the budget is reported as not finished (`sweep_finished`).
-  Each page: the documents are read (`worker.archive_docs`, 50 ids at a time, each read its own
-  short transaction that ends before anything is sent) and turned into canonical text and digest
-  (`archive.doc`); a lead whose digest equals its mark is unchanged and skipped; the rest are
-  written as newline-delimited JSON to a temporary file on disk (memory stays flat; the file is
-  removed when closed), reason `backfill` (never archived), `mirror` (changed, found by the
-  changed_at order) or `sweep` (found by the full check). One load job appends the file and is
-  waited for; a failed job stops the step: nothing of that page is marked and the kept position
-  does not move, so the next night sends the page again. Once the job is done, the page's marks
-  (`worker.mark_archived`) and the kept position (sync_state housekeeping / archive_mirror; the
-  full check keeps none) are written in one transaction.
+  HUB_ARCHIVE_NIGHT_MAX (leads SENT; checking a lead costs nothing against it):
+    1. erased ids: those requested after the start of the previous run minus one hour (kept in
+       sync_state housekeeping / archive_erased) are appended to the erased-ids table, so an
+       erasure whose transaction committed late is still sent; an id inside that hour may be
+       sent twice, which the latest view tolerates, and a quiet night sends nothing;
+    2. the full check, with at most half of the time budget: one slice of ALL analysed leads
+       (`worker.archive_sweep`: a stable hash of the lead id modulo HUB_ARCHIVE_SWEEP_DAYS, the
+       slice picked by the IST day number). The database compares each lead's document digest
+       with its mark itself and returns only the leads that differ or have no mark, so an
+       unchanged lead is never downloaded. It catches what the change times cannot see (a writer
+       that moves no stamp, a lead first written with an older stamp, items-only leads, deleted
+       rows). A slice cut short resumes from the lead where it stopped the next time it comes
+       up; each slice's last completed day is kept, and `sweep_overdue` counts the slices not
+       completed within twice HUB_ARCHIVE_SWEEP_DAYS days (one warning line, the step does not
+       fail for it);
+    3. the changed leads, page by page in the order `worker.archive_changed` gives
+       ((changed_at, lead_id) after the kept position, at most HUB_ARCHIVE_BATCH a page),
+       starting one hour before the kept position so that a change committed late is still
+       found; the database says which listed leads differ from their mark, and only those are
+       downloaded.
+  Each page: the documents that differ are read (`worker.archive_docs`, 50 ids at a time, each
+  read its own short transaction that ends before anything is sent; `docs_read` counts them) and
+  turned into canonical text and digest (`archive.doc`), written as newline-delimited JSON to a
+  temporary file on disk (removed when closed), reason `backfill` (no mark yet, whichever path
+  finds it), `mirror` (found by the change times) or `sweep` (found by the full check). One load
+  job appends the file and is waited for; a failed job stops the step: nothing of that page is
+  marked and no position moves, so the next night sends it again. Once the job is done the
+  page's marks (`worker.mark_archived`: both digests) and the positions (sync_state housekeeping
+  / archive_mirror) are written in one transaction.
 
 A lead whose document cannot be built, read or turned into a row is skipped and counted
-(`invalid`); the rest of its page goes on and the position moves. The step then ends as failed
-with the count, and the full check tries the lead again within HUB_ARCHIVE_SWEEP_DAYS nights. When
-the time budget runs out the step stops after the current page (`out_of_time`). Counts only are
-logged and stored: no lead id. The load-job ids (the warehouse's job names, no data) are in the
-step's counts.
+(`invalid`, by reason code; one log line per code, the first unexpected error with its
+traceback); the rest of its page goes on and the position moves. The night then records
+`failed` and ends as failed; the full check tries the lead again within HUB_ARCHIVE_SWEEP_DAYS
+nights. When the time budget runs out the step stops after the current page (`out_of_time`).
+Counts only are logged and stored: no lead id. The load-job ids (the warehouse's job names, no
+data) are in the step's counts.
 """
 
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import IO, Any
 
 import psycopg
 from psycopg.types.json import Jsonb
 
 from hub_worker.archive.doc import DocError, archive_time, canonical, ndjson_line, snapshot_from_text, to_row
-from hub_worker.archive.writer import ArchiveTables
+from hub_worker.archive.writer import ArchiveLoadFailed, ArchiveTables
 from hub_worker.db import bookkeeping
 from hub_worker.db.connection import Timeouts, transaction
 from hub_worker.logs import get_logger
@@ -65,26 +73,29 @@ from hub_worker.workdays import IST
 log = get_logger(__name__)
 
 LANE = "housekeeping"
-STATE_SOURCE = "archive_mirror"  # the kept position of the changed leads, and the last night's counts
-ERASED_SOURCE = "archive_erased"  # the kept position of the erased ids
+STATE_SOURCE = "archive_mirror"  # the positions, the full check's progress and the last night's counts
+ERASED_SOURCE = "archive_erased"  # where the next erased-ids read starts
 OVERLAP = timedelta(hours=1)
 ERASED_PAGE = 5_000
 DOCS_AT_ONCE = 50  # documents the database builds in one read
+SWEEP_CHECK = 500  # leads the database compares in one full-check call
 TIMEOUTS = Timeouts(statement_ms=120_000, lock_ms=5_000, idle_in_transaction_ms=300_000)
 
-_CHANGED = "select lead_id, changed_at, archived_digest from worker.archive_changed(%s, %s, %s)"
-_SWEEP = "select lead_id, archived_digest from worker.archive_sweep(%s, %s, %s, %s)"
+_CHANGED = "select lead_id, changed_at, archived_digest, stale from worker.archive_changed(%s, %s, %s)"
+_SWEEP = "select worker.archive_sweep(%s, %s, %s, %s)"
 _DOCS = "select d.lead_id, d.doc::text from worker.archive_docs(%s) as d"
 _MARK = "select worker.mark_archived(%s)"
+_NOW = "select now()"
 _ERASED = (
     "select e.lead_id, e.requested_at from worker.erasure_suppression e"
-    " where %s::timestamptz is null or (e.requested_at, e.lead_id) > (%s::timestamptz, %s::text)"
+    " where (e.requested_at, e.lead_id) > (%s::timestamptz, %s::text)"
     " order by e.requested_at, e.lead_id limit %s"
 )
+_EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
 
 _COUNTS = (
-    "pages", "considered", "sent", "backfill", "mirror", "sweep", "unchanged", "vanished", "invalid", "bytes",
-    "sweep_checked", "sweep_stale",
+    "pages", "considered", "docs_read", "sent", "backfill", "mirror", "sweep", "unchanged", "vanished",
+    "invalid", "bytes", "sweep_checked", "sweep_stale",
 )  # fmt: skip
 # what a lead whose document could not be built, read or turned into a row raises
 _BAD_DOC = (DocError, ValueError, TypeError)
@@ -110,12 +121,24 @@ def sweep_slice(at: datetime, slices: int) -> int:
     return at.astimezone(IST).date().toordinal() % slices
 
 
-def _start(detail: dict[str, Any]) -> tuple[datetime | None, str | None]:
-    """Where tonight's changed leads start: an hour before the kept position, or the very start."""
-    after = detail.get("after")
-    if not isinstance(after, str):
-        return None, None
-    return datetime.fromisoformat(after) - OVERLAP, ""
+def db_digest(doc_text: str) -> str:
+    """The database's digest of a document: SHA-256 of its jsonb text as the database sent it
+    (what private.archive_db_digest computes)."""
+    return hashlib.sha256(doc_text.encode("utf-8")).hexdigest()
+
+
+def overdue_slices(sweep: dict[str, Any], slices: int, today: date) -> int:
+    """Slices whose last completion (or, never completed, the first night of the full check) is
+    more than twice `slices` days ago."""
+    done = sweep.get("done") or {}
+    since = date.fromisoformat(str(sweep.get("since") or today.isoformat()))
+    n = 0
+    for s in range(slices):
+        raw = done.get(str(s))
+        last = date.fromisoformat(raw) if isinstance(raw, str) else since
+        if (today - last).days > 2 * slices:
+            n += 1
+    return n
 
 
 def run_archive_mirror(
@@ -152,24 +175,34 @@ class _Night:
         self.tables = tables if settings.on else None
         self.now = now
         self.clock = clock
-        self.deadline = clock() + settings.minutes * 60
+        start = clock()
+        self.deadline = start + settings.minutes * 60
+        self.sweep_deadline = start + settings.minutes * 30  # the full check: half the budget at most
         self.counts = dict.fromkeys(_COUNTS, 0)
+        self.invalid_codes: Counter[str] = Counter()
+        self.unexpected_logged = False
         self.jobs: list[str] = []
         self.erased = 0
         self.finished = False
         self.sweep_finished = False
         self.out_of_time = False
         self.slices = settings.sweep_days
-        self.slice = sweep_slice(now(), self.slices)
-        self.counted: set[str] = set()  # dry run only: leads counted already tonight
+        tonight = now()
+        self.today = tonight.astimezone(IST).date()
+        self.slice = sweep_slice(tonight, self.slices)
+        self.overdue = 0
+        self.sweep: dict[str, Any] = {}  # the full check's progress (kept in the state row)
+        self.counted: set[str] = set()  # dry run only: leads counted already tonight (nothing is marked)
 
     # ------------------------------------------------------------------ the counts
     def summary(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "mode": self.settings.mode, **self.counts, "finished": self.finished,
             "sweep_slice": self.slice, "sweep_slices": self.slices, "sweep_finished": self.sweep_finished,
-            "out_of_time": self.out_of_time,
+            "sweep_overdue": self.overdue, "out_of_time": self.out_of_time,
         }  # fmt: skip
+        if self.invalid_codes:
+            out["invalid_codes"] = dict(sorted(self.invalid_codes.items()))
         if self.settings.on:
             out["load_jobs"] = list(self.jobs)
             out["erased_sent"] = self.erased
@@ -192,85 +225,140 @@ class _Night:
             with transaction(conn):
                 state = bookkeeping.get_state(conn, LANE, STATE_SOURCE)
                 erased_state = bookkeeping.get_state(conn, LANE, ERASED_SOURCE)
+            self.sweep = dict(state.detail.get("sweep") or {})
+            self.sweep.setdefault("since", self.today.isoformat())
             try:
                 if self.tables is not None:
                     self.tables.ready()
                 self._erased(conn, erased_state.detail)
+                self._full_check(conn)
                 self._changed(conn, state.detail)
-                self._sweep(conn)
             except Exception as exc:
                 out = {**self.summary(), "failed": type(exc).__name__}
+                if isinstance(exc, ArchiveLoadFailed):
+                    out["failed_job"], out["failed_reasons"] = exc.job_id, list(exc.reasons)
                 log.error(
                     "archive: stopped by %s after %d leads sent in %d load jobs; the counts so far are kept",
                     type(exc).__name__, self.counts["sent"], len(self.jobs),
                 )  # fmt: skip
+                self._log_invalid()
                 self._record(conn, out)
                 raise
             out = self.summary()
+            if self.counts["invalid"]:
+                out["failed"] = "MirrorFailed"
             self._record(conn, out)
-        c, verb = self.counts, ("sent" if self.settings.on else "would send")
-        log.info(
-            "archive %s: %d leads considered in %d pages, %s %d (%d first archive, %d changed, %d found by "
-            "the full check of slice %d of %d: %d checked%s), %d unchanged, %d gone meanwhile, %d invalid, "
-            "%.1f MB; erased ids %s %d%s%s",
-            self.settings.mode, c["considered"], c["pages"], verb, c["sent"], c["backfill"], c["mirror"],
-            c["sweep"], self.slice + 1, self.slices, c["sweep_checked"],
-            "" if self.sweep_finished else ", slice not finished", c["unchanged"], c["vanished"],
-            c["invalid"],
-            c["bytes"] / 1e6, verb, self.erased, "" if self.finished else "; more changed leads left",
-            "; time budget used up" if self.out_of_time else "",
-        )  # fmt: skip
-        if c["invalid"]:
-            raise MirrorFailed(f"archive: {c['invalid']} documents could not be archived")
+        self._log_night()
+        if self.counts["invalid"]:
+            raise MirrorFailed(f"archive: {self.counts['invalid']} documents could not be archived")
         return out
 
+    def _log_invalid(self) -> None:
+        for code, n in sorted(self.invalid_codes.items()):
+            log.error("archive: %d documents skipped (%s)", n, code)
+
+    def _log_night(self) -> None:
+        c, verb = self.counts, ("sent" if self.settings.on else "would send")
+        log.info(
+            "archive %s: %s %d (%d first archive, %d changed, %d by the full check of slice %d of %d, %d "
+            "checked%s); %d documents read, %d unchanged, %d gone meanwhile, %d invalid, %.1f MB; erased ids "
+            "%s %d%s%s",
+            self.settings.mode, verb, c["sent"], c["backfill"], c["mirror"], c["sweep"], self.slice + 1,
+            self.slices, c["sweep_checked"], "" if self.sweep_finished else ", slice not finished",
+            c["docs_read"], c["unchanged"], c["vanished"], c["invalid"], c["bytes"] / 1e6, verb, self.erased,
+            "" if self.finished else "; more changed leads left",
+            "; time budget used up" if self.out_of_time else "",
+        )  # fmt: skip
+        self._log_invalid()
+        if self.overdue:
+            log.warning("archive: the full check is behind: %d of %d slices not completed within %d days",
+                        self.overdue, self.slices, 2 * self.slices)  # fmt: skip
+
     def _record(self, conn: psycopg.Connection, out: dict[str, Any]) -> None:
-        """The night's counts beside the kept position (on only: a dry run writes nothing)."""
+        """The night's counts beside the positions (on only: a dry run writes nothing)."""
         if not self.settings.on:
             return
         try:
             with transaction(conn):
                 current = bookkeeping.get_state(conn, LANE, STATE_SOURCE)
-                stamp = conn.execute("select now()").fetchone()[0]  # type: ignore[index]
-                position = {k: current.detail[k] for k in ("after", "after_lead") if k in current.detail}
-                night = {**out, "at": stamp.isoformat()}
-                bookkeeping.put_state(
-                    conn, LANE, STATE_SOURCE, watermark=current.watermark, detail={**position, "night": night}
-                )
+                stamp = conn.execute(_NOW).fetchone()[0]  # type: ignore[index]
+                kept = {k: v for k, v in current.detail.items() if k != "night"}
+                kept["sweep"] = self.sweep
+                bookkeeping.put_state(conn, LANE, STATE_SOURCE, watermark=current.watermark,
+                                      detail={**kept, "night": {**out, "at": stamp.isoformat()}})  # fmt: skip
         except Exception as exc:  # the connection may be gone; the log line stays
             log.warning("archive: the counts could not be recorded (%s)", type(exc).__name__)
 
     # ------------------------------------------------------------------ erased ids
     def _erased(self, conn: psycopg.Connection, kept: dict[str, Any]) -> None:
-        raw = kept.get("after")
-        after = datetime.fromisoformat(raw) if isinstance(raw, str) else None
-        after_lead = str(kept.get("after_lead") or "")
+        with transaction(conn):
+            started = conn.execute(_NOW).fetchone()[0]  # type: ignore[index]
+        raw = kept.get("since")
+        after, after_lead = (datetime.fromisoformat(raw) if isinstance(raw, str) else _EPOCH), ""
         while True:
             with transaction(conn, TIMEOUTS):
-                rows = conn.execute(_ERASED, [after, after, after_lead, ERASED_PAGE]).fetchall()
-            if not rows:
-                return
-            self.erased += len(rows)
-            last_lead, last_at = rows[-1][0], rows[-1][1]
-            if self.tables is not None:
-                with open_spool() as spool:
-                    for lead_id, at in rows:
-                        spool.write(
-                            canonical({"lead_id": lead_id, "erased_at": archive_time(at)}).encode("ascii")
-                        )
-                        spool.write(b"\n")
-                    spool.seek(0)
-                    self.jobs.append(self.tables.append_erased(spool))
-                with transaction(conn, TIMEOUTS):
-                    position = {"after": last_at.isoformat(), "after_lead": last_lead}
-                    bookkeeping.put_state(conn, LANE, ERASED_SOURCE, watermark=last_at, detail=position)
+                rows = conn.execute(_ERASED, [after, after_lead, ERASED_PAGE]).fetchall()
+            if rows:
+                self.erased += len(rows)
+                if self.tables is not None:
+                    with open_spool() as spool:
+                        for lead_id, at in rows:
+                            line = canonical({"lead_id": lead_id, "erased_at": archive_time(at)})
+                            spool.write(line.encode("ascii") + b"\n")
+                        spool.seek(0)
+                        self.jobs.append(self.tables.append_erased(spool))
             if len(rows) < ERASED_PAGE:
-                return
-            after, after_lead = last_at, last_lead
+                break
+            after, after_lead = rows[-1][1], rows[-1][0]
+        if self.tables is not None:  # every id requested after it was sent: the next run starts here
+            since = started - OVERLAP
+            with transaction(conn, TIMEOUTS):
+                bookkeeping.put_state(conn, LANE, ERASED_SOURCE, watermark=since,
+                                      detail={"since": since.isoformat()})  # fmt: skip
+
+    # ------------------------------------------------------------------ the full check
+    def _full_check(self, conn: psycopg.Connection) -> None:
+        key = str(self.slice)
+        resume: dict[str, str] = dict(self.sweep.get("resume") or {})
+        after = resume.get(key)
+        while True:
+            if self._room() <= 0 or self._over() or self.clock() >= self.sweep_deadline:
+                break
+            with transaction(conn, TIMEOUTS):
+                got = conn.execute(_SWEEP, [self.slices, self.slice, after, SWEEP_CHECK]).fetchone()[0]  # type: ignore[index]
+            got = dict(got or {})
+            checked = int(got.get("checked") or 0)
+            if checked == 0:
+                self.sweep_finished = True
+                break
+            self.counts["sweep_checked"] += checked
+            stale = [(str(s["lead_id"]), bool(s["marked"])) for s in got.get("stale") or []]
+            room = self._room()
+            cut = len(stale) > room
+            send = stale[:room] if cut else stale
+            after = send[-1][0] if cut else str(got["last_lead"])
+            resume[key] = after
+            self.sweep["resume"] = resume
+            self.counts["sweep_stale"] += len(send)
+            self._page(conn, send, path="sweep", position={"sweep": self.sweep})
+            if cut:
+                break
+            if checked < SWEEP_CHECK:  # the slice's last leads: done, no need to ask again
+                self.sweep_finished = True
+                break
+        if self.sweep_finished:
+            resume.pop(key, None)
+            done = dict(self.sweep.get("done") or {})
+            done[key] = self.today.isoformat()
+            self.sweep.update(resume=resume, done=done)
+        self.overdue = overdue_slices(self.sweep, self.slices, self.today)
 
     # ------------------------------------------------------------------ changed leads
     def _changed(self, conn: psycopg.Connection, kept: dict[str, Any]) -> None:
-        after, after_lead = _start(kept)
+        raw = kept.get("after")
+        after, after_lead = (
+            (datetime.fromisoformat(raw) - OVERLAP, "") if isinstance(raw, str) else (None, None)
+        )
         while self._room() > 0 and not self._over():
             with transaction(conn, TIMEOUTS):
                 page = conn.execute(
@@ -280,35 +368,26 @@ class _Night:
                 self.finished = True
                 return
             after, after_lead = page[-1][1], page[-1][0]
-            self._page(conn, [(lead, digest) for lead, _at, digest in page], sweep=False,
-                       position=(after, after_lead))  # fmt: skip
-
-    # ------------------------------------------------------------------ the full check
-    def _sweep(self, conn: psycopg.Connection) -> None:
-        after: str | None = None
-        while self._room() > 0 and not self._over():
-            with transaction(conn, TIMEOUTS):
-                page = conn.execute(
-                    _SWEEP, [self.slices, self.slice, after, min(self.settings.batch, self._room())]
-                ).fetchall()
-            if not page:
-                self.sweep_finished = True
-                return
-            after = page[-1][0]
-            self._page(conn, [(lead, digest) for lead, digest in page], sweep=True, position=None)
+            stale = [(lead, digest is not None) for lead, _at, digest, is_stale in page if is_stale]
+            self.counts["unchanged"] += len(page) - len(stale)
+            position = {"after": after.isoformat(), "after_lead": after_lead}
+            self._page(conn, stale, path="mirror", position=position, listed=len(page))
 
     # ------------------------------------------------------------------ one page
     def _page(
         self,
         conn: psycopg.Connection,
-        page: Sequence[tuple[str, str | None]],
+        leads: Sequence[tuple[str, bool]],
         *,
-        sweep: bool,
-        position: tuple[datetime, str] | None,
+        path: str,
+        position: dict[str, Any],
+        listed: int | None = None,
     ) -> None:
+        """Read, build and send the documents of `leads` ((lead id, has a mark)), then write their
+        marks and `position` (merged into the state row) together."""
         self.counts["pages"] += 1
-        self.counts["considered"] += len(page)
-        marked = {lead: digest for lead, digest in page if not (sweep and lead in self.counted)}
+        self.counts["considered"] += len(leads) if listed is None else listed
+        marked = {lead: has_mark for lead, has_mark in leads if lead not in self.counted}
         archived_at = self.now()
         marks: list[dict[str, Any]] = []
         ids = list(marked)
@@ -317,33 +396,25 @@ class _Night:
                 chunk = ids[start : start + DOCS_AT_ONCE]
                 with transaction(conn, TIMEOUTS):
                     rows = conn.execute(_DOCS, [chunk]).fetchall()
+                self.counts["docs_read"] += len(rows)
                 self.counts["vanished"] += len(chunk) - len(rows)
-                if sweep:
-                    self.counts["sweep_checked"] += len(rows)
                 for lead_id, text in rows:
+                    reason = path if marked[lead_id] else "backfill"
                     try:
                         snap = snapshot_from_text(text)
                         if snap.lead_id != lead_id:
                             raise DocError("corrupt", "the document names another lead")
-                        if snap.content_digest == marked[lead_id]:
-                            self.counts["unchanged"] += 1
-                            continue
-                        reason = "sweep" if sweep else ("backfill" if marked[lead_id] is None else "mirror")
                         line = ndjson_line(to_row(snap, archived_at, reason))
                     except _BAD_DOC as exc:
-                        self.counts["invalid"] += 1
-                        log.error(
-                            "archive: a document was skipped (%s)", getattr(exc, "code", type(exc).__name__)
-                        )
+                        self._invalid(exc)
                         continue
                     spool.write(line)
                     self.counts["bytes"] += len(line)
                     self.counts[reason] += 1
-                    if sweep:
-                        self.counts["sweep_stale"] += 1
                     marks.append({
                         "lead_id": lead_id, "archived_at": archive_time(archived_at),
                         "analysed_at": snap.analysed_at, "digest": snap.content_digest,
+                        "db_digest": db_digest(text),
                     })  # fmt: skip
             if self.tables is None:  # dry run: counted, nothing sent or marked
                 self.counts["sent"] += len(marks)
@@ -356,11 +427,19 @@ class _Night:
         with transaction(conn, TIMEOUTS):
             if marks:
                 conn.execute(_MARK, [Jsonb(marks)])
-            if position is not None:
-                current = bookkeeping.get_state(conn, LANE, STATE_SOURCE)
-                at, lead = position
-                bookkeeping.put_state(
-                    conn, LANE, STATE_SOURCE, watermark=at,
-                    detail={**current.detail, "after": at.isoformat(), "after_lead": lead},
-                )  # fmt: skip
+            current = bookkeeping.get_state(conn, LANE, STATE_SOURCE)
+            watermark = (
+                datetime.fromisoformat(position["after"]) if "after" in position else current.watermark
+            )
+            bookkeeping.put_state(conn, LANE, STATE_SOURCE, watermark=watermark,
+                                  detail={**current.detail, **position})  # fmt: skip
         self.counts["sent"] += len(marks)
+
+    def _invalid(self, exc: BaseException) -> None:
+        code = exc.code if isinstance(exc, DocError) else type(exc).__name__
+        self.counts["invalid"] += 1
+        self.invalid_codes[code] += 1
+        if isinstance(exc, TypeError) and not self.unexpected_logged:
+            self.unexpected_logged = True
+            log.error("archive: an unexpected error while building a document (logged once a night)",
+                      exc_info=exc)  # fmt: skip

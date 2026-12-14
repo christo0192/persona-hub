@@ -65,7 +65,26 @@ class ArchiveNotReady(ArchiveError):
 
 
 class ArchiveLoadFailed(ArchiveError):
-    """A load job failed, timed out or reported row errors: nothing of its chunk is marked."""
+    """A load job failed, timed out or reported row errors: nothing of its chunk is marked. It
+    carries the job's id and the errors' reason codes (never a table name or row text)."""
+
+    def __init__(self, what: str, job_id: str | None = None, reasons: Sequence[str] = ()) -> None:
+        self.job_id = job_id
+        self.reasons = tuple(sorted(set(reasons)))
+        super().__init__(
+            f"load job {job_id or 'unknown'} {what}; reasons: {', '.join(self.reasons) or 'none given'}"
+        )
+
+
+def reason_codes(errors: Any) -> list[str]:
+    """The `reason` codes of a job's or an exception's error list (short words such as
+    `invalid`; the messages, which may quote rows or names, are left out)."""
+    out = []
+    for e in errors or []:
+        reason = e.get("reason") if isinstance(e, dict) else None
+        if isinstance(reason, str) and reason.isidentifier() and len(reason) <= 40:
+            out.append(reason)
+    return out
 
 
 class ArchiveForbidden(ArchiveError):
@@ -285,9 +304,16 @@ class GoogleArchiveWriter:
         try:
             job.result(timeout=JOB_TIMEOUT_S)
         except Exception as exc:
-            raise ArchiveLoadFailed(f"load job failed or timed out: {type(exc).__name__}") from None
+            reasons = reason_codes(getattr(job, "errors", None)) or reason_codes(getattr(exc, "errors", None))
+            raise ArchiveLoadFailed(
+                f"failed or timed out ({type(exc).__name__})",
+                str(getattr(job, "job_id", None) or ""),
+                reasons,
+            ) from None
         if job.errors:
-            raise ArchiveLoadFailed(f"load job reported {len(job.errors)} errors")
+            raise ArchiveLoadFailed(
+                f"reported {len(job.errors)} errors", str(job.job_id), reason_codes(job.errors)
+            )
         return str(job.job_id)
 
     def create_table(

@@ -29,6 +29,7 @@ from hub_worker.archive.writer import (
     GoogleArchiveWriter,
     init_archive,
     missing_columns,
+    reason_codes,
 )
 from hub_worker.config import ConfigError
 from hub_worker.private_content import PrivateContentError
@@ -191,13 +192,37 @@ def test_the_google_writer_appends_ndjson_with_the_schema_timeouts_and_no_query(
     assert [f.name for f in config.schema] == [f.name for f in TABLE]
 
 
-@pytest.mark.parametrize("job", [_Job(fail=True), _Job(errors=[{"reason": "invalid"}])])
+@pytest.mark.parametrize(
+    "job", [_Job(fail=True), _Job(errors=[{"reason": "invalid", "message": "row 1: bad value in snap_v1"}])]
+)
 def test_a_failed_load_job_raises_without_the_library_text(job):
     pytest.importorskip("google.cloud.bigquery")
     w, _ = _writer(job)
     with _spool(b"{}\n") as f, pytest.raises(ArchiveLoadFailed) as info:
         w.append(CONFIG.table, TABLE, f)
-    assert "row 1" not in str(info.value) and info.value.__cause__ is None
+    text = str(info.value)
+    assert "row 1" not in text and "snap_v1" not in text and info.value.__cause__ is None
+    assert info.value.job_id == "load_job_x1" and "load_job_x1" in text
+    assert info.value.reasons == (() if job.errors is None else ("invalid",))
+
+
+def test_reason_codes_keep_only_short_codes():
+    assert reason_codes(
+        [{"reason": "invalid", "message": "x"}, {"reason": "bad code with spaces"}, "x", {}]
+    ) == ["invalid"]
+    assert reason_codes(None) == []
+
+
+def test_the_fake_writer_refuses_a_stream_the_library_would_refuse():
+    # the guard runs without the library, so every environment exercises it
+    fake = FakeArchiveWriter(tables={CONFIG.table: shape_of(TABLE)})
+    with tempfile.SpooledTemporaryFile(max_size=1 << 20) as memory:
+        memory.write(b"{}\n")
+        memory.seek(0)
+        with pytest.raises(ValueError):
+            fake.append(CONFIG.table, TABLE, memory)
+    with _spool(b"{}\n") as f:
+        assert fake.append(CONFIG.table, TABLE, f) == "job_001"
 
 
 class _Http(Exception):

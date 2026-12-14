@@ -68,10 +68,12 @@ account emails). Real names go only into the private files and secrets.
    `HUB_ARCHIVE_NIGHT_MAX` (5000) a night in load jobs of `HUB_ARCHIVE_BATCH` (200), within
    `HUB_ARCHIVE_MINUTES` (20); then only changed leads, normally a few hundred a night. Every night
    the full check also compares one slice of all analysed leads with the archive (each lead once
-   every `HUB_ARCHIVE_SWEEP_DAYS`, 7, nights) and sends what differs as `sweep`. The step's counts
-   are in the night's run row (`sent`, `backfill`, `mirror`, `sweep`, `unchanged`, `invalid`,
-   `sweep_checked`, `sweep_stale`, `sweep_finished`, `out_of_time`, `load_jobs`, `erased_sent`,
-   `finished`) and in `sync_state` `housekeeping` / `archive_mirror` (`night`, with the kept
+   every `HUB_ARCHIVE_SWEEP_DAYS`, 7, nights) and sends what differs as `sweep`. The database does
+   the comparing itself, so only leads that differ are downloaded (`docs_read`); the check runs
+   first, with at most half the time budget, and a slice cut short resumes where it stopped. The
+   step's counts are in the night's run row (`sent`, `backfill`, `mirror`, `sweep`, `unchanged`,
+   `docs_read`, `invalid`, `invalid_codes`, `sweep_checked`, `sweep_stale`, `sweep_finished`,
+   `sweep_overdue`, `out_of_time`, `load_jobs`, `erased_sent`, `finished`) and in `sync_state` `housekeeping` / `archive_mirror` (`night`, with the kept
    position).
 4. Keep one night's partition below the read side's per-query cap
    (`HUB_BQ_ARCHIVE_QUERY_MAX_BYTES`, 2 GB): a read-back query reads whole day partitions, so the
@@ -87,9 +89,10 @@ database depends on the archive yet.
 |---|---|
 | `skipped: not configured` | `on` without `HUB_BQ_ARCHIVE_CREDENTIALS` or without the `archive` object; see section 1 |
 | `failed: ArchiveNotReady` | a table is missing or lacks a column this code writes; run `--archive-init`, or compare the table with the template. Nothing was sent |
-| `failed: ArchiveLoadFailed` | a load job failed, timed out or reported row errors (permissions, a changed table). Nothing of that page was marked; the next night sends it again (a job that finished after the worker stopped waiting leaves duplicate rows, which the view hides). Pages sent before it stay sent and marked |
+| `failed: ArchiveLoadFailed` (with `failed_job` and `failed_reasons`) | a load job failed, timed out or reported row errors (permissions, a changed table); look the job up by its id in the warehouse's job history. Nothing of that page was marked; the next night sends it again (a job that finished after the worker stopped waiting leaves duplicate rows, which the view hides). Pages sent before it stay sent and marked |
 | `failed: ArchiveForbidden` / `ArchiveMissing` / `ArchiveCallFailed` | the key lost its grant, the dataset or table is gone, or a call failed or timed out (only the error's class name is logged) |
 | `failed: MirrorFailed`, `invalid` above 0 | a lead's document could not be built or turned into a row (bad data, or a code and schema mismatch); the rest of its page was sent and the position moved on. The full check tries the lead again within `HUB_ARCHIVE_SWEEP_DAYS` nights, so once the data or the code is fixed it goes without anyone naming it |
+| `sweep_overdue` above 0 (a warning line) | some slices of the full check were not completed within twice `HUB_ARCHIVE_SWEEP_DAYS` days: the budget or the night's limit is too tight for the backlog; raise `HUB_ARCHIVE_MINUTES` or `HUB_ARCHIVE_NIGHT_MAX` for a while. The step does not fail for it |
 | `out_of_time: true` | the time budget ran out; the step stopped after the page it was on, and the next night carries on |
 | a database error | the migration is missing, or the database was busy; the next night retries from the kept position |
 

@@ -124,7 +124,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install, lint and test
-        run: cd worker && pip install -e ".[dev]" && ruff check . && pytest
+        run: cd worker && pip install -e ".[dev,bigquery]" && ruff check . && pytest
 
   web:
     runs-on: ubuntu-24.04
