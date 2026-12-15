@@ -7,8 +7,8 @@ usage:
                                  [--margin 1.1] [--min-gain-mb 1]
 
 Run by hand at night with the worker on hold, never by a workflow. Deleting rows frees space
-inside a table's files only; the database's size falls when the table is rewritten. While an index
-is rebuilt the table's writes wait, and while a table is rewritten every read and write of it waits.
+inside a table's files only; the database's size falls when the table is rewritten. While one of its
+indexes is rebuilt, and while the table itself is rewritten, every read and write of it may wait.
 
 - `--check` (the default without `--yes`) prints the plan from the current statistics and changes
   nothing at all, not even a plain vacuum.
@@ -28,8 +28,9 @@ The gate. A rewrite writes a full copy of the live rows and the rebuilt indexes 
 files until it ends, so it runs only when
     database size + margin x estimated copy < limit.
 The copy is estimated on the high side from the statistics (`estimate_copy`): for the heap, the
-live rows (the greater of `n_live_tup` and `reltuples`) at whole rows per page; for the TOAST
-table, the live chunks at a quarter page each; indexes and other forks at their current size.
+live rows (the greater of `n_live_tup` and `reltuples`) at whole rows per page, with room for one
+wide row lost at the end of every page (rows differ in width); for the TOAST table, the live
+chunks at a quarter page each; indexes and other forks at their current size.
 A row-count ratio alone would not do: right after a vacuum the dead count is 0 while the freed
 space is still in the files. No live rows counted for a heap that is not empty, no column widths,
 or rows wider than a page: that part counts at its whole size. A table that fails the gate is
@@ -93,6 +94,7 @@ TUPLE_HEADER = 23  # before the null bitmap
 LINE_POINTER = 4
 MAX_TUPLES_PER_PAGE = 291
 TOAST_CHUNK = PAGE // 4  # a TOAST chunk is sized so that four fill a page
+WIDE_ROW = PAGE // 4  # about the widest row kept in the heap: wider ones have values moved to TOAST
 
 REWRITE, STOP, SKIP, REINDEX = "REWRITE", "STOP", "SKIP", "REINDEX"
 QUIET_SEVERITIES = frozenset({"DEBUG", "LOG", "INFO", "NOTICE"})
@@ -145,14 +147,18 @@ def usable_page(fillfactor: int) -> int:
 
 
 def estimate_heap(s: TableStats) -> int:
-    """The rewritten heap on the high side: whole rows per page (at least one, at most the page's
-    tuple limit). Whole heap when the width is unknown or a row is wider than a page."""
+    """The rewritten heap on the high side: the greater of two counts. Whole rows of the average
+    width per page (at most the page's tuple limit); and the rows' bytes when every page ends with
+    a gap just too small for a wide row, since rows differ in width. Whole heap when the width is
+    unknown, or when the average row or the fill factor leaves no room for that reasoning."""
     width = s.row_width
     usable = usable_page(s.fillfactor)
-    if width is None or width > usable:
+    filled = usable - WIDE_ROW
+    if width is None or width > usable or filled < WIDE_ROW // 2:
         return s.heap
     per_page = min(MAX_TUPLES_PER_PAGE, max(1, usable // width))
-    return min(s.heap, math.ceil(s.live_rows / per_page) * PAGE)
+    pages = max(math.ceil(s.live_rows / per_page), math.ceil(s.live_rows * width / filled))
+    return min(s.heap, pages * PAGE)
 
 
 def estimate_copy(s: TableStats) -> int:

@@ -66,16 +66,19 @@ def test_row_width_and_whole_rows_per_page():
     # header 23 + 1 bitmap byte -> 24; 24 + 100 -> 128; plus the line pointer
     assert stats(data_width=100, natts=3).row_width == 132
     assert stats(data_width=100, natts=9).row_width == 140  # a 2-byte bitmap: header 32
-    # rows of 1692 bytes: 4 whole rows a page, not 4.8
+    # rows of 1692 bytes: 4 whole rows a page need 1000 pages; with a wide row's gap left at the
+    # end of every page, 4000 * 1692 / (8168 - 2048) need 1106, and the greater count is used
     wide = stats(heap=10**9, n_live=4000, data_width=1664, natts=2)
     assert wide.row_width == 1692
-    assert estimate_heap(wide) == 1000 * PAGE
+    assert estimate_heap(wide) == 1106 * PAGE
     # a row wider than a page: the whole heap
     assert estimate_heap(stats(n_live=10, data_width=9000)) == 60 * PAGE
-    # a half fill factor: (8192 - 24 - 4096) // 132 = 30 rows a page
-    assert estimate_heap(stats(heap=10**9, n_live=300, fillfactor=50)) == 10 * PAGE
-    # tiny rows: at most 291 a page
-    assert estimate_heap(stats(heap=10**9, n_live=2910, data_width=0, natts=1)) == 10 * PAGE
+    # a half fill factor: 300 * 132 / (8192 - 24 - 4096 - 2048)
+    assert estimate_heap(stats(heap=10**9, n_live=300, fillfactor=50)) == 20 * PAGE
+    # a fill factor that leaves no room for the reasoning: the whole heap
+    assert estimate_heap(stats(n_live=300, fillfactor=30)) == 60 * PAGE
+    # tiny rows: 28 bytes each
+    assert estimate_heap(stats(heap=10**9, n_live=2910, data_width=0, natts=1)) == 14 * PAGE
     # never more than the current heap; unknown width: the whole heap
     assert estimate_heap(stats(n_live=10**9)) == 60 * PAGE
     assert estimate_heap(stats(n_live=10, data_width=None)) == 60 * PAGE
@@ -366,6 +369,23 @@ def test_wide_rows_are_never_under_estimated(migrated_db, tmp_path, capsys):
         heap = su.execute("select pg_relation_size('private.rc_wide')").fetchone()[0]
     assert heap == 1000 * PAGE  # 4000 rows, 4 a page
     assert copy_of(out, "rc_wide") * MB >= state(migrated_db, "rc_wide")[1] - 0.05 * MB  # printed to 0.1 MB
+
+
+def test_rows_of_mixed_width_are_never_under_estimated(migrated_db, tmp_path, capsys):
+    """Half the rows narrow, then half wide, so each kind has pages of its own: the average width
+    alone would say 8 rows a page, while the wide half takes a page for every 4."""
+    owner_exec(migrated_db,
+               "create table private.rc_mixed (id int not null, body text not null)"
+               " with (autovacuum_enabled = false)",
+               "alter table private.rc_mixed alter column body set storage plain",
+               "insert into private.rc_mixed select g, repeat('w', case when g <= 4000 then 100 else 1650 end)"
+               " from generate_series(1, 8000) g",
+               "delete from private.rc_mixed where id % 2 = 0")
+    env = env_for(tmp_path, migrated_db)
+    assert reclaim.main(["--env-file", env, "--local", "--yes", "--tables", "rc_mixed", "--min-gain-mb", "0"]) == 0
+    out = capsys.readouterr().out
+    assert ": REWRITE\n  rewritten" in out
+    assert copy_of(out, "rc_mixed") * MB >= state(migrated_db, "rc_mixed")[1] - 0.05 * MB  # printed to 0.1 MB
 
 
 def test_order_is_computed_and_stopped_tables_get_a_second_pass(migrated_db, tmp_path, capsys):

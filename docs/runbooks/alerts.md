@@ -383,8 +383,8 @@ transaction pooler's port 6543 is refused, and so is any session whose role and 
 hold):
 
 1. Hold the worker (`fly ssh console --app <FLY_APP> -C "touch /data/HOLD"`, then
-   `fly machine restart <machine id> --app <FLY_APP>`): while an index is rebuilt the table's
-   writes wait, and while a table is rewritten every read and write of it waits.
+   `fly machine restart <machine id> --app <FLY_APP>`): while one of its indexes is
+   rebuilt, and while a table is rewritten, every read and write of it may wait, the app's too.
 2. `.venv\Scripts\python tools/deploy/reclaim.py --env-file .env.deploy --check` changes nothing
    and prints the plan from the current statistics, smallest copy first: per table its index
    steps (each index of 1 MB or more, smallest first: `REINDEX` when the database has room for
