@@ -738,6 +738,10 @@ variable named. `worker/.env.example` lists them with placeholders.
 | `HUB_FACTS_RETRY_S` | `30,120,480` | facts sync retries after transient errors |
 | `HUB_POLL_WINDOW_H` / `HUB_SWEEP_DAYS` | 48 / 60 | transcript partitions read by a poll and by the nightly sweep; final seen rows are kept `HUB_SWEEP_DAYS` + 15 days (at least 30) |
 | `HUB_SWEEP_RECENT_DAYS` | 3 | the nightly sweep records a row whose call has no row in `call` yet only when its source call time is within this many days (0 to 60; 0: only rows whose call row exists). The 5-minute poll records every row |
+| `HUB_CAPTIONS_MODE` | `off` | call transcripts that arrive as meeting captions without a transcript id (`hub_worker.captions`): `off` drops them at detect and only counts them (caption jobs already queued wait a day at a time, no attempt counted); `dry_run` gives them their synthetic id and counts them, records nothing; `on` records, queues and reads them through the caption reader (speaker names replaced by role labels and scrubbed from the speech before anything else sees the text; a call whose advisor and lead cannot be told apart is refused with a `captions_*` code, never guessed). See `docs/runbooks/alerts.md` (captions) |
+| `HUB_CAPTIONS_CATCHUP_PER_NIGHT` | 40 | caption rows older than the poll window the nightly sweep records a night, newest first (0 to 1000; 0: the live flow only). Also the most `--requeue` puts back per run |
+| `HUB_CAPTIONS_MAX_CHARS` | 150000 | a converted caption text longer than this is refused `captions_too_long` (10,000 to 400,000) |
+| `HUB_CAPTIONS_UNREAD_WARN` | 50 | `/healthz` warns `captions_unread` when the last sweep left more caption rows unread than this |
 | `HUB_POLL_OVERLAP_MIN` | 30 | watermark overlap of a poll |
 | `HUB_PENDING_CLOSE_H` / `HUB_WAITING_CLOSE_D` | 48 / 60 | when unknown-lead and unqualified rows are closed |
 | `HUB_QUALIFY_MS` | 300000 | a lead qualifies at its first call longer than this |

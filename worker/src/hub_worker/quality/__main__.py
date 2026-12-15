@@ -36,6 +36,8 @@ from typing import Any
 import psycopg
 
 from hub_worker.analysis.pipeline import Deps
+from hub_worker.captions.reader import CaptionReader, DbPeople
+from hub_worker.captions.settings import load_caption_settings
 from hub_worker.config import ConfigError, Settings, load_settings
 from hub_worker.db import connect_from, load_db_settings, transaction
 from hub_worker.db.settings import DbSettings
@@ -104,7 +106,19 @@ def default_source(env: Mapping[str, str]) -> TranscriptSource:
     from hub_worker.sources.bigquery import BigQueryTranscriptSource
     from hub_worker.sources.settings import load_bigquery_settings
 
-    return BigQueryTranscriptSource(load_bigquery_settings(env))
+    return BigQueryTranscriptSource(
+        load_bigquery_settings(env), captions_mode=load_caption_settings(env).mode
+    )
+
+
+def caption_source(source: Any, env: Mapping[str, str], settings: Settings) -> Any:
+    """The transcript source as the quality tools read it: through the caption reader, so a
+    caption text is converted and scrubbed before anything here sees it (hub_worker.captions)."""
+    db = load_db_settings(env)
+    keep = MaskWords.load(settings.private_dir).keep
+    return CaptionReader(
+        source, load_caption_settings(env), DbPeople(lambda: connect_from(db), lambda: keep), lambda: keep
+    )
 
 
 def build_masker(
@@ -233,7 +247,7 @@ def _run(
         folder,
         args.arm,
         conn=conn,
-        source=sources(env),
+        source=caption_source(sources(env), env, settings),
         deps=deps,
         masker=masker,
         effort=effort,
@@ -301,7 +315,7 @@ def _masking(
     s = masking_sample(
         folder,
         conn,
-        sources(env),
+        caption_source(sources(env), env, settings),
         masker,
         leads,
         calls=args.calls,

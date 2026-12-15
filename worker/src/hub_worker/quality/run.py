@@ -229,7 +229,8 @@ def run_arm(
                 return finish(STOP_SOURCE)
             for cid, k in keys.items():
                 found = got.get((cid, k.transcript_id))
-                texts[cid] = None if found is None else found.text
+                # a caption text the caption reader refused counts as no transcript
+                texts[cid] = None if found is None or found.refused is not None else found.text
         read = read_lead(
             plan,
             texts,

@@ -27,6 +27,7 @@ import psycopg
 
 from hub_worker.analysis_import.config import CONFIG_FILE, ImportConfigError, load_config
 from hub_worker.analysis_import.mapping import SOURCE as EARLIER_RUN
+from hub_worker.captions.ids import rank as caption_rank
 from hub_worker.db.connection import transaction
 from hub_worker.db.results import load_lead_state
 from hub_worker.sources.transcripts import TranscriptKey, TranscriptSource
@@ -212,16 +213,17 @@ def detect_keys(
     source: TranscriptSource, wanted: Mapping[str, tuple[str, datetime]]
 ) -> dict[str, TranscriptKey]:
     """Keys of the calls in `wanted` (call id -> (lead id, call start)) through one `detect` call:
-    the newest completed transcript of that call whose lead is the call's lead."""
+    the current completed transcript of that call whose lead is the call's lead, ranked as the
+    poller ranks them (`captions.ids.rank`: a real id beats a caption, then the newest)."""
     if not wanted:
         return {}
     start = min(at for _, at in wanted.values()) - DETECT_MARGIN
-    best: dict[str, tuple[tuple[Any, str], TranscriptKey]] = {}
+    best: dict[str, tuple[tuple[Any, ...], TranscriptKey]] = {}
     for row in source.detect(call_window_start=start, processed_after=None):
         want = wanted.get(row.call_id)
         if want is None or row.hubspot_id != want[0] or row.status not in (None, "completed"):
             continue
-        rank = (row.processing_timestamp.timestamp() if row.processing_timestamp else 0.0, row.transcript_id)
+        rank = caption_rank(row.transcript_id, row.processing_timestamp)
         if row.call_id not in best or rank > best[row.call_id][0]:
             key = TranscriptKey(row.call_id, row.transcript_id, row.hubspot_id, row.source_call_at)
             best[row.call_id] = (rank, key)

@@ -71,6 +71,11 @@ SPOKEN_MIN_WORDS = 2
 
 # speaker labels, any form ("Speaker Prospect - 1 [0:00:01.119]:", "Speaker A [..]:")
 _LABEL = re.compile(r"^(Speaker\s+[^\[\n]{0,40}\[[^\]]*\]\s*:)(.*)$", re.IGNORECASE)
+# raw meeting captions: a WEBVTT header line, or a cue timing line ("00:01.000 --> 00:02.500")
+_RAW_CAPTIONS = re.compile(
+    r"^﻿?\s*WEBVTT\b|(?:\d{1,3}:)?\d{1,2}:\d{2}[.,]\d{1,3}\s*-->\s*(?:\d{1,3}:)?\d{1,2}:\d{2}",
+    re.MULTILINE,
+)
 
 # ------------------------------------------------------------------ second pass
 _NAME = r"([A-Z][a-zA-Z]{2,})"
@@ -261,7 +266,10 @@ def mask_spoken_digits(text: str) -> tuple[str, int]:
 
 
 def leak_scan(text: str) -> dict[str, int]:
-    """Structured personal data still present (pipeline 06 audit, plus the additions)."""
+    """Structured personal data still present (pipeline 06 audit, plus the additions), and raw
+    meeting captions (`RAW_CAPTIONS`: a WEBVTT header line or a cue timing line), whose speaker
+    names were never replaced: every gate refuses any finding, so a caption text that did not go
+    through the caption reader (hub_worker.captions) is never sent or stored."""
     found: dict[str, int] = {}
     for tag, _, pattern in PATTERNS:
         n = len(pattern.findall(text))
@@ -270,6 +278,9 @@ def leak_scan(text: str) -> dict[str, int]:
     _, spoken = mask_spoken_digits(text)
     if spoken:
         found["SPOKEN_DIGITS"] = spoken
+    raw = len(_RAW_CAPTIONS.findall(text))
+    if raw:
+        found["RAW_CAPTIONS"] = raw
     return found
 
 

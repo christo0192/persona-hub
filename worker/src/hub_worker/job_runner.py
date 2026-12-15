@@ -23,7 +23,10 @@ Per batch:
   00:00 IST (`bq_poll_reserve`; the day account logs it once a day); while the account cannot be
   read or saved, a little (`bq_day_unsaved`).
   A transcript the source no longer returns is retried with the queue's backoff (then failed),
-  never taken for "no transcript".
+  never taken for "no transcript". A caption text the caption reader refused (hub_worker.captions:
+  the source given to the runner is the reader) is settled before the pipeline: `captions_empty`
+  as no transcript, `captions_error` retried, any other code skipped with the code (call
+  not_eligible); while the captions are off a caption job is delayed a day without an attempt.
 - While the model runs, a heartbeat on its own connection extends the leases every 60 seconds.
 - Outcomes: ready -> done; no transcript -> skipped, call no_transcript; not eligible -> skipped,
   call not_eligible; masking refused -> failed with the reason, nothing sent; failed -> failed;
@@ -63,6 +66,9 @@ import psycopg
 from hub_worker.analysis.pipeline import Deps, PipelineError, analyse_batch
 from hub_worker.analysis.rows import WriteSet
 from hub_worker.analysis.types import CallOutcome, CallToAnalyse, Outcome, PipelineResult
+from hub_worker.captions.convert import EMPTY as CAPTIONS_EMPTY
+from hub_worker.captions.convert import ERROR as CAPTIONS_ERROR
+from hub_worker.captions.convert import OFF as CAPTIONS_OFF
 from hub_worker.config import Settings, _float, _int
 from hub_worker.db import queue, results
 from hub_worker.db.queue import DEFAULT_RETRY_DELAYS_S, Batch, Job
@@ -76,6 +82,9 @@ from hub_worker.sync.poller import transcript_keys
 from hub_worker.text_fetch import AheadSettings, TextFetcher
 
 log = get_logger(__name__)
+
+# caption jobs while HUB_CAPTIONS_MODE is off wait this long, without an attempt counted
+CAPTIONS_OFF_DELAY_S = 86_400.0
 
 
 class Abortable(Protocol):
@@ -354,6 +363,18 @@ class JobRunner:
             return self._outcome(job, Outcome.FAILED, reason)
         return self._outcome(job, Outcome.RETRY, reason)
 
+    def _refused(self, job: Job, code: str) -> CallOutcome:
+        """The outcome of a caption text the reader refused: no text at all is no transcript; a
+        failure inside the conversion is retried; any other code is read but not analysed (skipped
+        with the code, call not_eligible; `--requeue` can put it back)."""
+        if code == CAPTIONS_EMPTY:
+            return self._outcome(job, Outcome.NO_TRANSCRIPT, code)
+        if code == CAPTIONS_ERROR:
+            return self._retry(job, code)
+        if code.startswith("captions_"):
+            return self._outcome(job, Outcome.NOT_ELIGIBLE, code)
+        return self._outcome(job, Outcome.FAILED, "transcript_refused")
+
     def _settle(
         self,
         conn: psycopg.Connection,
@@ -467,10 +488,19 @@ class JobRunner:
                 return actions
 
         to_analyse: list[CallToAnalyse] = []
+        waiting: list[Job] = []  # caption jobs while the captions are off: delayed, no attempt
         for job in fetchable:
             found = texts.get((job.call_id, job.transcript_id))
             if found is None:
                 settled[job.call_id] = self._retry(job, "transcript_text_missing")
+                continue
+            if found.refused is not None:
+                # a caption text the reader would not hand on (hub_worker.captions): settled here,
+                # before the pipeline; nothing of it was masked or sent
+                if found.refused == CAPTIONS_OFF:
+                    waiting.append(job)
+                else:
+                    settled[job.call_id] = self._refused(job, found.refused)
                 continue
             c = calls[job.call_id]
             to_analyse.append(
@@ -486,14 +516,23 @@ class JobRunner:
                     transcript_seen_at=c.transcript_seen_at,
                 )
             )
+        if waiting:
+            until = self._clock() + timedelta(seconds=CAPTIONS_OFF_DELAY_S)
+            results.delay_batch(conn, batch, waiting, until, CAPTIONS_OFF)
         if not to_analyse:
-            return self._settle(conn, batch, settled, lead_id)
+            actions = self._settle(conn, batch, settled, lead_id)
+            if waiting:
+                actions["captions_off"] += len(waiting)
+            return actions
 
         # ---- the model, with the leases kept alive
         state = results.load_lead_state(conn, lead_id, qualify_ms=self.settings.qualify_ms)
         deps = self._deps()
+        delayed = {j.call_id for j in waiting}
         held = Batch(
-            batch.batch_id, batch.worker_id, tuple(j for j in batch.jobs if j.call_id not in settled)
+            batch.batch_id,
+            batch.worker_id,
+            tuple(j for j in batch.jobs if j.call_id not in settled and j.call_id not in delayed),
         )
         with _Heartbeat(self._connect, held, self.settings.lease_s, self.settings.heartbeat_s, beat) as hb:
             try:

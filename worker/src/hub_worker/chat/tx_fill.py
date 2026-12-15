@@ -9,7 +9,8 @@ per IST day, whatever happens. The filler then, for those calls only:
    `HUB_CHAT_TX_QUERY_MAX_BYTES`: while one is over, the older half of the calls is dropped
    (`over_query_cap`), at most 4 dry runs. The query itself is dry-run again by the runner;
 3. masks each text, newest call first, with the full masker and the masking gate
-   (`StoredCall.from_masked`); a refused call is left out (`masking_refused`). At most
+   (`StoredCall.from_masked`); a refused call is left out (`masking_refused`), and so is a
+   caption text the caption reader refused (hub_worker.captions: the source is the reader). At most
    `HUB_CHAT_TX_FILL_MAX_CHARS` raw characters are masked: older calls past it stay missing
    (`over_fill_cap`). Each raw text is dropped as soon as it is masked;
 4. stores the calls through `worker.chat_tx_put`, at most 10 per call (each its own transaction);
@@ -330,6 +331,10 @@ class TxFiller:
         for k in keys:
             t = texts.pop((k.call_id, k.transcript_id), None)
             if t is None:
+                continue
+            if t.refused is not None:
+                # a caption text the caption reader would not hand on: nothing to mask or store
+                misses.append(_miss(k, "masking_refused"))
                 continue
             self._left(deadline)
             size = len(t.text)

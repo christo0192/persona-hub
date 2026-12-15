@@ -78,6 +78,8 @@ from hub_worker.app_export import AppTableExport
 from hub_worker.archive.mirror import run_archive_mirror
 from hub_worker.archive.restore import restore_pending
 from hub_worker.archive.writer import ArchiveTables
+from hub_worker.captions.reader import CaptionReader, DbPeople
+from hub_worker.captions.settings import load_caption_settings
 from hub_worker.chat.handoff import TxHandoff
 from hub_worker.chat.prompt import ChatPrompt
 from hub_worker.chat.runner import ChatRunner
@@ -145,6 +147,17 @@ SCHEDULE_LANE = "facts"
 SCHEDULE_SOURCE = "schedule"
 # the archive mirror runs once a night: two nights and a little without one is overdue
 MIRROR_OVERDUE_S = 50 * 3600
+# the caption counts the sweep keeps for /healthz (sync_state lane analysis)
+CAPTIONS_SOURCE = "captions"
+
+# caption jobs finished in the last 7 days, and those ended by a caption refusal (counts only)
+_CAPTIONS_REFUSED_SQL = """
+select count(*) filter (where j.last_error like %s), count(*)
+  from worker.analysis_job j
+ where j.transcript_id like %s
+   and j.state in ('done', 'skipped', 'failed')
+   and j.finished_at >= now() - interval '7 days'
+"""
 
 
 # What the monitor loop reads, through the worker's views: counts and times only.
@@ -326,6 +339,13 @@ class Service:
             nlp_loader(settings.spacy_model) if settings.mask_require_ner else (None, "name model off")
         )
         self.maskers = MaskerCache(settings, self.connect, nlp, note)
+        # the caption transcripts (hub_worker.captions, HUB_CAPTIONS_MODE): every consumer of
+        # transcript text (the job runner, the chat's fills, the quality audit) reads through the
+        # caption reader; the detect poll and the sweep read the source itself (no text)
+        self.caption_settings = load_caption_settings(env)
+        self._mask_keep: frozenset[str] | None = None
+        self.people = DbPeople(self.connect, self._keep_words)
+        self.captions = self.caption_reader(sources.transcripts)
         # the lead chat's call transcripts (HUB_CHAT and HUB_CHAT_TX on): the store's functions and
         # the analysis hand-off; off, the job runner runs exactly as before (no hand-off)
         chat_settings = settings.chat or ChatSettings()
@@ -340,7 +360,7 @@ class Service:
             )
         self.runner = JobRunner(
             self.connect,
-            sources.transcripts,
+            self.captions,
             self.deps,
             load_runner_settings(
                 settings, lease_s=db.job_lease_s, qualify_ms=self.poller_settings.qualify_ms, env=env
@@ -381,6 +401,7 @@ class Service:
             quote_pass_min=settings.health_quote_pass_min,
             quote_min_calls=settings.health_quote_min_calls,
             db_size=self.facts_settings.size_watch,
+            captions_unread_warn=self.caption_settings.unread_warn,
         )
         self._clock = clock  # the monitor reading's time, on the same clock as /healthz
         # set by the process: is the single-instance lock still held, and how to stop when not
@@ -390,6 +411,16 @@ class Service:
     # ------------------------------------------------------------ plumbing
     def connect(self) -> psycopg.Connection:
         return connect_from(self.db)
+
+    def caption_reader(self, source: Any) -> CaptionReader:
+        """`source` as the consumers of transcript text read it (hub_worker.captions)."""
+        return CaptionReader(source, self.caption_settings, self.people, self._keep_words)
+
+    def _keep_words(self) -> frozenset[str]:
+        """The private keep words (never a name), read once: the caption reader's roles and scrub."""
+        if self._mask_keep is None:
+            self._mask_keep = MaskWords.load(self.settings.private_dir).keep
+        return self._mask_keep
 
     def _build_chat(self, env: Mapping[str, str], chat_model: Any | None) -> ChatRunner:
         """The chat runner: its own model runner (the chat's timeout and attempts; same model,
@@ -408,7 +439,7 @@ class Service:
             prompt_v2 = ChatPrompt.load_v2(self.settings.private_dir)
             if self.sources.chat_transcripts is not None:
                 filler = TxFiller(
-                    self.sources.chat_transcripts,
+                    self.caption_reader(self.sources.chat_transcripts),
                     self.maskers.get,
                     require_ner=self.settings.mask_require_ner,
                     query_max_bytes=c.tx_query_max_bytes,
@@ -502,7 +533,9 @@ class Service:
         if not paused:
             try:
                 with self.connect() as conn:
-                    poller.poll(conn, self.sources.transcripts, self.poller_settings)
+                    poller.poll(
+                        conn, self.sources.transcripts, self.poller_settings, captions=self.caption_settings
+                    )
             except TotalBytesCapExceeded as exc:
                 if exc.resets_at is None:
                     raise
@@ -616,6 +649,7 @@ class Service:
                 finally:
                     self._facts_lock.release()
                 self.maskers.invalidate()
+                self.people.invalidate()  # the caption reader's roster, like the masker's
                 return
             except Exception as exc:
                 # design 4.7: database connection errors and BigQuery 5xx / network errors are
@@ -734,6 +768,7 @@ class Service:
             db_size_age_s=age(size_at, from_start=False),
             **self._chat_reading(in_window),
             **self._retention_reading(now),
+            **self._captions_reading(),
         )
         self.monitor = reading
         if stored is None or stored[0] != self.facts_schedule():
@@ -765,6 +800,33 @@ class Service:
                                "chat_reason": reason}  # fmt: skip
         if tx_invalid:  # HUB_CHAT_TX=on and prompt v2 cannot be used: chat runs on v1
             out["chat_prompt_invalid"] = True
+        return out
+
+    def _captions_reading(self) -> dict[str, Any]:
+        """The caption transcripts for the monitor (hub_worker.captions): the rows the last sweep
+        left unread (sync_state lane analysis, source captions; nothing before a sweep counted them)
+        and, with the mode on, the caption jobs of the last 7 days and those a caption refusal
+        ended. Counts only; a failed read is logged and reads as nothing."""
+        out: dict[str, Any] = {}
+        try:
+            with self.connect() as conn, transaction(conn):
+                row = conn.execute(
+                    "select detail from worker.sync_state where lane = 'analysis' and source = %s",
+                    [CAPTIONS_SOURCE],
+                ).fetchone()
+                refused = None
+                if self.caption_settings.on:
+                    refused = conn.execute(_CAPTIONS_REFUSED_SQL, ["captions\\_%", "vtt-%"]).fetchone()
+        except psycopg.Error:
+            log.warning("monitor: the caption figures could not be read")
+            return out
+        detail = row[0] if row is not None and isinstance(row[0], dict) else None
+        if detail is not None and isinstance(detail.get("unread"), int):
+            out["captions_unread"] = int(detail["unread"])
+            out["captions_mode"] = self.caption_settings.mode
+        if refused is not None:
+            out["captions_refused_7d"] = int(refused[0] or 0)
+            out["captions_finished_7d"] = int(refused[1] or 0)
         return out
 
     def _retention_reading(self, now: datetime) -> dict[str, Any]:
@@ -870,7 +932,13 @@ class Service:
         account cannot be read or saved, it skips and says so (not a failed step)."""
         try:
             with self.connect() as conn:
-                r = poller.poll(conn, self.sources.transcripts, self.poller_settings, sweep=True)
+                r = poller.poll(
+                    conn,
+                    self.sources.transcripts,
+                    self.poller_settings,
+                    sweep=True,
+                    captions=self.caption_settings,
+                )
         except TotalBytesCapExceeded:
             log.warning("late transcript sweep: skipped, the day's BigQuery transcript allowance is used up")
             return {"skipped": "bq_day_spent"}
@@ -880,7 +948,31 @@ class Service:
         return {"detected": r.detected, "new_rows": r.new_rows, "jobs_created": r.jobs_created,
                 "still_open": r.still_open, "waiting_for_call": r.waiting_for_call,
                 "closed_call_not_loaded": r.closed_call_not_loaded,
-                "skipped": {reason: r.skipped.get(reason, 0) for reason in poller.SKIP_REASONS}}  # fmt: skip
+                "skipped": {reason: r.skipped.get(reason, 0) for reason in poller.SKIP_REASONS},
+                "captions": self._caption_counts(r)}  # fmt: skip
+
+    def _caption_counts(self, r: poller.PollReport) -> dict[str, Any]:
+        """The sweep's caption counts (hub_worker.captions), also kept in sync_state (lane analysis,
+        source captions) for /healthz: `unread` is the completed rows without an id not recorded,
+        all of them with the mode off or dry_run, the deferred ones with it on. Counts only; a
+        failed write is logged and never fails the sweep."""
+        mode = self.caption_settings.mode
+        unread = r.captions_deferred if self.caption_settings.on else r.captions_no_id
+        counts = {"mode": mode, "unread_no_id": r.captions_no_id, "detected": r.captions_detected,
+                  "recorded": r.captions_recorded, "deferred": r.captions_deferred,
+                  "already_seen": r.captions_already_seen}  # fmt: skip
+        try:
+            with self.connect() as conn, transaction(conn):
+                at = conn.execute("select now()").fetchone()[0]  # type: ignore[index]
+                detail = {
+                    "mode": mode, "unread": unread, "deferred": r.captions_deferred, "at": at.isoformat()
+                }  # fmt: skip
+                bookkeeping.put_state(conn, "analysis", CAPTIONS_SOURCE, watermark=None, detail=detail)
+        except psycopg.Error as exc:
+            log.warning(
+                "late transcript sweep: the caption counts could not be kept (%s)", type(exc).__name__
+            )
+        return counts
 
     def recheck(self) -> dict[str, int]:
         with self.connect() as conn:
@@ -922,7 +1014,7 @@ class Service:
 
         return run_weekly_audit(
             self.connect,
-            self.sources.transcripts,
+            self.captions,
             deps,
             s,
             window=WorkWindow(self.settings.work_start, self.settings.work_stop),

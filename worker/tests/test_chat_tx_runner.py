@@ -383,6 +383,27 @@ def test_masking_refused_calls_are_left_out_and_recorded() -> None:
     assert done["answer"]["transcripts"]["reason"] == "none_stored"
 
 
+def test_a_caption_text_the_reader_refused_is_left_out_as_masking_refused() -> None:
+    class Refusing(FakeChatSource):
+        """The caption reader's answer for a caption call it would not hand on: no text, a code."""
+
+        def fetch_text(self, keys, **kw):
+            got = super().fetch_text(keys, **kw)
+            for pair, t in list(got.items()):
+                if pair[0] == CALL_A:
+                    got[pair] = TranscriptText(t.call_id, t.transcript_id, t.hubspot_id, "",
+                                               refused="captions_lead_ambiguous")  # fmt: skip
+            return got
+
+    tx = FakeTxStore()
+    store = FakeStore([claim()])
+    source = Refusing({CALL_A: RAW_A, CALL_B: RAW_B})
+    make(store, FakeModel(ok_result(answer())), tx, filler=filler_for(source)).tick()
+    misses = tx.fill_done_results[0]["misses"]
+    assert [(m["call_id"], m["reason"]) for m in misses] == [(CALL_A, "masking_refused")]
+    assert CALL_B in tx.stored and CALL_A not in tx.stored
+
+
 def test_without_transcripts_chat_is_exactly_as_before() -> None:
     store, model = FakeStore([claim()]), FakeModel(ok_result(answer()))
     make(store, model, None, prompt_v2=None, settings=ChatSettings(on=True)).tick()

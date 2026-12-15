@@ -245,6 +245,72 @@ raise `db_stop_mb` with the flag (no deploy).
 - **High**: as above, before it is spent.
 - **Unsaved**: the database did not answer; see `monitor_stale` and Supabase status.
 
+### Caption transcripts (`captions_unread`, `captions_refused_high`)
+
+Some calls reach the transcript table as meeting captions (WebVTT, a display name on every line)
+with no transcript id. `HUB_CAPTIONS_MODE` decides what the worker does with them (README,
+settings): `off` (default) only counts them, `dry_run` counts them with their synthetic id, `on`
+records, queues and reads them. Every consumer of transcript text reads through the caption
+reader (`hub_worker.captions`), which converts a caption text to the internal turn format, replaces
+every speaker name by a role label (`Sales Rep - 1`, `Prospect - 1`, `Unknown`) and scrubs the
+same names from the speech before anything else sees it. When the advisor and the lead cannot be
+told apart for certain the call is not analysed: its job ends `skipped` with a `captions_*` code
+(call `not_eligible`), never guessed. A raw caption text that reaches the masker any other way is
+refused by every gate (`RAW_CAPTIONS`).
+
+The nightly sweep keeps its counts in `sync_state` (`analysis` / `captions`: `mode`, `unread`,
+`deferred`) and in the night's run row under `late_transcript_sweep.captions`.
+
+- **`captions_unread`**: the last sweep left more than `HUB_CAPTIONS_UNREAD_WARN` (50) rows without a
+  transcript id unread: with the mode off or `dry_run` all of them, with it on the ones the catch-up
+  cap (`HUB_CAPTIONS_CATCHUP_PER_NIGHT`) deferred to a later night. With the mode off this is
+  expected until the rollout below is done. With it on, it should fall night by night; if it does
+  not, see the sweep's `deferred` and raise the cap within what the weekly model limit allows.
+- **`captions_refused_high`** (mode on): more than a quarter of at least 10 caption jobs finished in
+  the last 7 days ended with a refusal. Count them by code (counts only, never text):
+
+  ```sql
+  select last_error, count(*) from worker.analysis_job
+   where transcript_id like 'vtt-%' and finished_at >= now() - interval '7 days'
+   group by 1 order by 2 desc;
+  ```
+
+  `captions_advisor_not_found` / `_weak` / `_ambiguous`: the advisor could not be found by name
+  (an unnamed device, another script, a first name shared with the lead); `captions_lead_ambiguous`:
+  more than one unmatched speaker; `captions_unlabelled`: over 20% of the speech has no speaker;
+  `captions_name_left`: the self-check found a name after the scrub (should never happen: report it).
+  These lose analyses, not privacy. Once the rules are improved, put the refused jobs back:
+  `hub-run python -m hub_worker.captions --requeue CODE` counts them, `--yes` puts back at most the
+  nightly cap per run, newest first, as fresh jobs.
+
+**Kill switch**: `HUB_CAPTIONS_MODE=off` and redeploy. New caption rows stop at once; queued caption
+jobs wait (`captions_off`, delayed a day at a time, no attempt counted); analyses already written
+stay (they are ordinary call analyses).
+
+#### The check command and the rollout
+
+`hub-run python -m hub_worker.captions --check --days 14 --limit 40` reads (one detect, dry run first,
+counted on the day account's transcripts allowance; one bounded fetch) the newest caption rows,
+converts and masks them in memory and prints counts only: formats, the outcome per code, fallbacks
+to another staff member, speakers per call, unlabelled-speech bands, converted sizes, turns, names
+scrubbed, masking gate passes and refusals. It works in any mode and records nothing.
+`--write-masked 5` also writes five masked converted texts to the private directory
+(`gate/captions-check/masked/`) for a person to read for names left; delete them afterwards.
+
+1. Deploy with the mode off. Expect `captions_unread` at once (it is the real backlog).
+2. Run the check over 14 days, then 60 days (`--days 60 --limit 80`). More than a third refused:
+   fix the rules first. Read the masked samples.
+3. `HUB_CAPTIONS_MODE=dry_run` for 2 to 3 days: the poll log and the sweep row show the counts; no row
+   is recorded.
+4. `HUB_CAPTIONS_MODE=on` with `HUB_CAPTIONS_CATCHUP_PER_NIGHT=40` and, for the catch-up fortnight,
+   `HUB_SWEEP_DAYS=75` so the oldest rows do not age out (check first with `--poll-dry-run` that the
+   sweep's detect still fits its byte cap). Each morning: the sweep row (`recorded`, `deferred`),
+   refusals by code, `queue_waiting`, the weekly limit floor, `quote_pass_low`. Caption calls are
+   long and run one per batch, at backlog priority.
+5. When `deferred` is 0 for two nights, put `HUB_SWEEP_DAYS` back.
+6. After a week, include caption calls in the quality and masking audits and compare them with
+   ordinary calls.
+
 ### Database size
 
 The production database starts on the hosted **free plan**: a 500 MB database limit, past which
