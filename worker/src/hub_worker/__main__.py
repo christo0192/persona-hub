@@ -22,6 +22,10 @@ Modes:
                    from the code's schema when they do not exist and HUB_BQ_ARCHIVE_CREDENTIALS may
                    create them (a no-op when they exist; a message, exit 1, when the key may not);
                    needs the `archive` object of the private sources file; never prints a name
+  --restore-lead ID  put back the archived analysis of one stored lead whose restore is pending or
+                   failed, from the warehouse archive (hub_worker.archive.restore); refused while the
+                   lead has any analysis; counts its archive bytes per process; prints codes and
+                   counts only; never reads a transcript and never runs a model
   --load-dials     (HUB_FACTS_DIALS=on only) take the lock and load every lead's dials without
                    a call row from the retention cutoff (HUB_FACTS_DIALS_KEEP_DAYS) into
                    lead_dial, one source query and one transaction per --chunk-leads leads
@@ -110,13 +114,16 @@ def startup_check(settings: Settings, *, spacy_loader: Callable[[str], tuple[Any
         raise ConfigError("; ".join(problems))
 
 
-def build_day_account(env: Mapping[str, str] | None, *, chat: bool = False) -> Any:
+def build_day_account(env: Mapping[str, str] | None, *, chat: bool = False, archive: bool = False) -> Any:
     """The long-running worker's BigQuery day account (sources.bq_day): the facts and the
     transcript allowances of one IST day, saved in sync_state after every query that used bytes
     and read back at start. With `chat` (the lead chat's transcripts on) it also holds chat's own
-    allowance (HUB_BQ_CHAT_DAY_MAX_BYTES). Nothing connects until it is first read or saved."""
+    allowance (HUB_BQ_CHAT_DAY_MAX_BYTES); with `archive` (the private sources file names the
+    archive) the archive read-back's (HUB_BQ_DAY_ARCHIVE_MAX_BYTES). Nothing connects until it is
+    first read or saved."""
     from hub_worker.db import connect_from, load_db_settings
-    from hub_worker.sources.bq_day import CHAT, DayAccount, SyncStateStore
+    from hub_worker.retention.settings import load_archive_read_limits
+    from hub_worker.sources.bq_day import ARCHIVE, CHAT, DayAccount, SyncStateStore
     from hub_worker.sources.settings import chat_day_max_bytes, load_day_limits
     from hub_worker.workdays import IST
 
@@ -124,6 +131,8 @@ def build_day_account(env: Mapping[str, str] | None, *, chat: bool = False) -> A
     limits = load_day_limits(env)
     if chat:
         limits[CHAT] = chat_day_max_bytes(env)
+    if archive:
+        limits[ARCHIVE] = load_archive_read_limits(env)[0]
     return DayAccount(limits, SyncStateStore(lambda: connect_from(db)), zone=IST)
 
 
@@ -215,9 +224,11 @@ def default_sources(settings: Settings, env: Mapping[str, str] | None) -> Source
     (`build_day_account`). Without `sources.json` the facts loop reports itself as not
     configured."""
     from hub_worker.app_export import build_export
+    from hub_worker.archive.config import load_archive_config
 
     tx = chat_tx_on(settings)
-    account = build_day_account(env, chat=tx)
+    archive_config = load_archive_config(settings.private_dir)
+    account = build_day_account(env, chat=tx, archive=archive_config is not None)
     return Sources(
         transcripts=build_transcript_source(env, account),
         facts=build_facts_source(settings, env, account),
@@ -225,7 +236,30 @@ def default_sources(settings: Settings, env: Mapping[str, str] | None) -> Source
         bq_day=account,
         chat_transcripts=build_chat_transcript_source(env, account, settings.chat) if tx else None,
         archive=build_archive(settings, env),
+        archive_reader=build_reader(archive_config, env, account),
     )
+
+
+def build_reader(config: Any | None, env: Mapping[str, str] | None, account: Any | None) -> Any | None:
+    """The archive's read-back queries (hub_worker.archive.reader) on the read key, counted against
+    `account`'s archive allowance, whenever the private sources file names the archive (whatever
+    HUB_ARCHIVE_MODE says: a lead removed with its analysis must still be restorable); else None.
+    With no account (a one-shot command) the reads count per process against the per-query cap.
+    Nothing connects until the first query."""
+    if config is None:
+        return None
+    from hub_worker.archive.reader import ArchiveReader, build_archive_reader
+    from hub_worker.retention.settings import load_archive_read_limits
+    from hub_worker.sources.bq_day import ARCHIVE
+    from hub_worker.sources.bq_runner import BigQueryRunner, LazyGoogleClient
+    from hub_worker.sources.settings import load_bq_connection
+
+    query = load_archive_read_limits(env)[1]
+    if account is not None:
+        return build_archive_reader(config.table, query, env, account)
+    conn = load_bq_connection(env)
+    client = LazyGoogleClient(conn.project, conn.credentials_path, conn.location)
+    return ArchiveReader(BigQueryRunner(client, conn.location, query, query, kind=ARCHIVE), config.table)
 
 
 def build_archive(settings: Settings, env: Mapping[str, str] | None, writer: Any | None = None) -> Any | None:
@@ -373,6 +407,12 @@ def _parser() -> argparse.ArgumentParser:
         help="create the warehouse archive's tables and view when missing (needs the archive key and object)",
     )
     mode.add_argument(
+        "--restore-lead",
+        metavar="LEAD_ID",
+        help="put back the archived analysis of one stored lead whose restore is pending or failed "
+        "(refused while the lead has any analysis); reads the archive, never a transcript or a model",
+    )
+    mode.add_argument(
         "--poll-dry-run",
         action="store_true",
         help="print the bytes one transcript detect poll (and the nightly sweep) would scan; dry runs only",
@@ -431,6 +471,56 @@ def describe_retention(env: Mapping[str, str] | None) -> str:
         return check_line(load_retention_settings(env))
     except ConfigError as e:
         return f"retention: settings invalid ({e})"
+
+
+def describe_restore(env: Mapping[str, str] | None, sources: Sources) -> str:
+    """`--check`: the restore's mode and limits and whether the archive can be read back. Read only."""
+    from hub_worker.retention.settings import load_restore_settings, restore_check_line
+
+    try:
+        return restore_check_line(load_restore_settings(env), sources.archive_reader is not None)
+    except ConfigError as e:
+        return f"restore: settings invalid ({e})"
+
+
+def restore_lead(
+    lead_id: str,
+    db: DbSettings,
+    sources: Sources,
+    *,
+    out: Callable[[str], None] = print,
+) -> int:
+    """`--restore-lead <id>`: the manual restore of one stored lead (hub_worker.archive.restore,
+    `restore_one`). Its own per-process count of archive bytes (the per-query cap), the database
+    function's advisory lock against the night's deletes. Exit 0 restored, 1 refused or failed, 2
+    when the archive is not configured. Prints codes and counts, never lead data."""
+    import re
+
+    from hub_worker.archive.restore import restore_one
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", lead_id or ""):
+        return _refuse("--restore-lead needs a lead id (letters, digits, - and _)", EXIT_CONFIG)
+    reader = sources.archive_reader
+    if reader is None:
+        return _refuse("the archive is not configured (no archive object in sources.json)", EXIT_CONFIG)
+    runner = getattr(reader, "runner", None)
+    if runner is not None:  # a one-shot command: its own count, never the running worker's day account
+        runner.use_process_cap(runner.max_bytes_per_query)
+    try:
+        with connect_from(db) as conn:
+            got = restore_one(conn, reader, lead_id)
+    except psycopg.Error as e:
+        return _refuse(f"the database cannot be reached ({type(e).__name__})", EXIT_UNREACHABLE)
+    result = got.get("result")
+    if result == "restored":
+        rows = ", ".join(f"{k} {got.get(k, 0)}" for k in ("lead_insight", "lead_persona", "call_analysis",
+                                                          "lead_item", "objection_exchange", "advisor_factor",
+                                                          "promise", "persona_events"))  # fmt: skip
+        out(f"restore: restored ({rows}; calls missing {got.get('calls_missing', 0)}; "
+            f"{'exact' if got.get('exact') else 'NOT exact'})")  # fmt: skip
+        return 0
+    out(f"restore: not restored ({result})")
+    return 1
 
 
 def describe_pod_mapping(sources: Sources, db: DbSettings) -> str:
@@ -792,6 +882,13 @@ def main(
         settings = load_settings(env)
         startup_check(settings, spacy_loader=spacy_loader)
         db = load_db_settings(env)
+        if not args.check:
+            # the retention and restore settings stop the start when wrong (HUB_RETENTION_ANALYSED_MODE=on
+            # needs HUB_RETENTION_MODE=on and HUB_ARCHIVE_MODE=on); `--check` reports them instead
+            from hub_worker.retention.settings import load_restore_settings, load_retention_settings
+
+            load_retention_settings(env)
+            load_restore_settings(env)
         sources = sources_factory(settings, env)
     except (ConfigError, PrivateContentError) as e:
         return _refuse(str(e), EXIT_CONFIG)
@@ -799,6 +896,8 @@ def main(
 
     if args.archive_init:
         return archive_init(settings, env)
+    if args.restore_lead is not None:
+        return restore_lead(args.restore_lead, db, sources)
 
     if args.check:
         try:
@@ -815,6 +914,7 @@ def main(
             print(describe_pod_mapping(sources, db))
         print(describe_retention(env))
         print(describe_archive(settings, env))
+        print(describe_restore(env, sources))
         line, readable = describe_bq_day(sources)
         print(line)
         print(describe_model_limit(settings, db))

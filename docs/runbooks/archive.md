@@ -26,8 +26,8 @@ account emails). Real names go only into the private files and secrets.
      (step 6); afterwards the grant can be narrowed again to the two append permissions above,
      because the nightly step needs no creation rights.
 3. **Read access for the read key**, only if its data access is granted per dataset: BigQuery
-   Data Viewer on `{archive_dataset}` for `{read_sa}` (the read-back queries run as it; nothing
-   reads the archive back yet).
+   Data Viewer on `{archive_dataset}` for `{read_sa}` (the read-back queries run as it: the proof
+   before an analysed lead is removed and the restore's fetch, section 6).
 4. **The key setting**, one of:
    - the read key: `HUB_BQ_ARCHIVE_CREDENTIALS=/run/hub/bq-key.json` (a plain setting, the file is
      already written by the entrypoint);
@@ -80,8 +80,10 @@ account emails). Real names go only into the private files and secrets.
    night's load (`bytes` in the run row) times the nights a query spans must stay under it. Lower
    `HUB_ARCHIVE_NIGHT_MAX` during the backfill if a night comes near it.
 
-To stop it, set `HUB_ARCHIVE_MODE=off`: nothing is read or sent from the next night. Nothing in the
-database depends on the archive yet.
+To stop it, set `HUB_ARCHIVE_MODE=off`: nothing is read or sent from the next night. Switch
+`HUB_RETENTION_ANALYSED_MODE` to `off` first (the worker refuses to start with it `on` and the mirror
+off). Leads already removed with their analysis are still restored when they come back: the restore
+reads the archive whenever `sources.json` names it, whatever `HUB_ARCHIVE_MODE` says.
 
 ## 3. When the step fails
 
@@ -123,4 +125,51 @@ WHERE s.lead_id IN (SELECT lead_id FROM `{project}.{archive_dataset}.{erased_tab
                    WHERE n.lead_id = s.lead_id AND n.archived_at > s.archived_at))
 ```
 
-It is not needed to start. The erased-ids table itself is kept: it is what keeps an id hidden.
+It is not needed to start. The erased-ids table itself is kept: it is what keeps an id hidden. It
+never deletes the snapshot a removed lead's restore needs: that snapshot is the lead's latest.
+
+## 6. Removing analysed leads, and their restore
+
+Needs the migration `20261224003100_retire_analysed`, the mirror `on` and having mirrored cleanly
+for a while (every analysed lead marked).
+
+**Removal** (the last part of the nightly `retire_leads`, `HUB_RETENTION_ANALYSED_MODE`):
+1. `dry_run` for one night. The run row's `retire_leads.analysed` shows `candidates`, `checked`,
+   `proven`, `changed` (the document changed since its mark: the next mirror sends it), `unmarked`
+   and `unproven`; `proof: not configured` when `sources.json` has no `archive` object. Nothing is
+   deleted. The proof query reads two narrow columns and the document of the marks' day partitions,
+   one query per batch, on the day account's `archive` allowance.
+2. `on` with `HUB_RETENTION_NIGHT_MAX_ANALYSED=200` for the first night. Take a screenshot of one
+   such lead's page first; the next day pull it back (`analysis_import pull-leads`), let the facts
+   run restore it and compare the page.
+3. Then the default 1500 a night.
+
+A lead is removed only when, in the same database call, a warehouse row written with its mark's
+digest hashes to that digest AND the mark's database digest is the digest of its document now
+(`worker.retire_analysed`, under the row lock, with the rule and every keep reason checked again).
+Anything else is counted and left. `retention_hold` stops these deletes like the others. Each removed
+lead keeps a removal record (the mark, the persona and enrolment for the nightly figures, text-free
+exchanges for the approach figures) until it is restored or erased.
+
+**Restore** (after every facts run, `HUB_RESTORE_MODE`): a removed lead the facts sync stores again
+is marked pending; its transcripts wait (`pending_lead`, `restore_pending`); one archive read per
+`HUB_RESTORE_BATCH` fetches its row, which is checked (digest, bytes, schema version) before
+`worker.restore_lead_analysis` puts every analysis row back in one transaction. Counts in
+`sync_state` `facts` / `restore` and the facts run's log. Not restored, on purpose: older versions
+of a call's analysis, the card history, CRM activity (it reloads from the source for the activity
+window). The restore never runs a model and never reads a transcript.
+
+| What you see | Cause and fix |
+|---|---|
+| `/healthz` `restore_pending_long` | a restore pending for over 6 hours: `HUB_RESTORE_MODE=hold`, the archive allowance used up (`bq_day_spent`), the warehouse not answering (`restore_error: read_error`, `restore_tries` rising) or the archive not configured. It is retried after every facts run; after `HUB_RESTORE_WAIT_HOURS` it fails as `wait_expired` and the lead's new calls are analysed without it |
+| `/healthz` `restore_row_missing` | the archive no longer holds the snapshot the removal was proven against (a table recreated, rows deleted by hand). Find out why before removing more (`HUB_RETENTION_ANALYSED_MODE=dry_run`). If the row comes back, `--restore-lead` restores it |
+| `failed` `digest_mismatch` / `corrupt` / `schema_unknown` | the row is not the one proven, its bytes changed, or it is of a newer schema than this code (a rollback): deploy the right code, then `--restore-lead` |
+| `failed` `conflict` | the lead already had analysis (a new call was analysed after the wait ran out); nothing was written. Merging is not supported: the old analysis stays in the archive |
+| `failed` `rejected` | the database refused a row of the document (a constraint changed since): fix and `--restore-lead` |
+
+`hub-run python -m hub_worker --restore-lead <id>` restores one stored lead whose restore is pending
+or failed, while it has no analysis row; it counts its archive bytes per process and prints codes
+and counts only.
+
+The down migration of `20261224003100_retire_analysed` refuses while any analysed removal record
+exists: those records are the only list of archived leads that need a restore.

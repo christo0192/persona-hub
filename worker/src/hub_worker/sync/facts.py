@@ -44,7 +44,9 @@ Rules applied here (design 4.1, 4.5):
   stored. India ids are written only for stored leads; only transcripts of calls in the quiet
   window pull a lead in. dry_run counts all of this (`*_dry` counts) and writes exactly what off
   writes. In every mode, off included, a lead with a removal record is written only with its whole
-  call history and its record is cleared then (no records: nothing changes);
+  call history and its record is cleared then (no records: nothing changes); a lead removed WITH its
+  analysis keeps its record, marked pending (`worker.restore_mark_pending`), and the restore that
+  runs right after the facts run (hub_worker.archive.restore) puts its analysis back;
 - people absent from HR, or marked inactive there, are set inactive (leavers);
 - a change of lead status or owner on a lead that already exists writes an `activity_event`;
 - the pod mapping (optional, `sync.pods`): read after HR, outside any transaction; a failed,
@@ -317,10 +319,21 @@ def _retired_among(conn: psycopg.Connection, ids: set[str]) -> set[str]:
 
 
 def _clear_retired(conn: psycopg.Connection, ids: set[str]) -> int:
-    """Deletes the removal records of the given lead ids (worker.clear_retired); returns how many."""
+    """Deletes the removal records WITHOUT analysis of the given lead ids (worker.clear_retired);
+    returns how many. An analysed record is resolved by the restore, never here."""
     n = 0
     for chunk in _chunks(sorted(ids), _RETIRED_CHUNK):
         n += int(conn.execute("select worker.clear_retired(%s)", [list(chunk)]).fetchone()[0])  # type: ignore[index]
+    return n
+
+
+def _mark_restore_pending(conn: psycopg.Connection, ids: set[str]) -> int:
+    """The given stored leads that were removed WITH their analysis: their restore becomes pending
+    (worker.restore_mark_pending; hub_worker.archive.restore runs it after this run). Returns how
+    many."""
+    n = 0
+    for chunk in _chunks(sorted(ids), _RETIRED_CHUNK):
+        n += int(conn.execute("select worker.restore_mark_pending(%s)", [list(chunk)]).fetchone()[0])  # type: ignore[index]
     return n
 
 
@@ -963,8 +976,14 @@ def run_facts_sync(
                 conn, india_ids & lead_ids_now if retention.on else india_ids, working, now, settings, report
             )
             # a lead stored again has its whole call history now: its removal record goes (with
-            # the mode on every newly stored lead is cleared; otherwise only those with a record)
+            # the mode on every newly stored lead is cleared; otherwise only those with a record);
+            # a lead removed WITH its analysis keeps its record, marked pending: the restore after
+            # this run puts the analysis back and resolves the record
             back = (lead_ids_now - existing_ids) if retention.on else (retired & lead_ids_now)
+            if back & retired:
+                pending_restores = _mark_restore_pending(conn, back & retired)
+                if pending_restores:
+                    report.counts["restore_marked_pending"] = pending_restores
             if retention.on or back:
                 report.counts["retired_cleared"] = _clear_retired(conn, back)
             _write_calls(

@@ -16,6 +16,23 @@ HUB_RETENTION_MINUTES           1..120    default 20   time budget of the nightl
 HUB_RETENTION_RETURN_RUN_MAX    1..5000   default 500  leads coming back a facts run at most (each
     one needs its whole call history looked up first; named leads first, then the most recently
     active; the rest come back in a later run)
+HUB_RETENTION_ANALYSED_MODE     off | dry_run | on   default off
+    The quiet leads that WERE analysed (hub_worker.retention.step). off: never touched. dry_run:
+    the night step counts how many are proven, changed or unproven (it runs the read-only proof
+    query when the archive is configured) and deletes nothing. on: a lead whose current document
+    the warehouse archive provably holds is removed, with a removal record its restore needs. `on`
+    is refused at start unless HUB_RETENTION_MODE=on and HUB_ARCHIVE_MODE=on.
+HUB_RETENTION_NIGHT_MAX_ANALYSED  0..10000  default 1500  analysed leads removed a night at most
+
+The restore of a lead that comes back after being removed with its analysis (hub_worker.archive.restore):
+
+HUB_RESTORE_MODE                on | hold   default on   (there is no off: a returning lead must never
+    silently lose its analysis) hold: no archive read; the lead's transcripts wait until the wait
+    below runs out
+HUB_RESTORE_BATCH               1..1000     default 200    leads one archive read fetches
+HUB_RESTORE_DAY_MAX             1..20000    default 1000   restores an IST day at most
+HUB_RESTORE_WAIT_HOURS          1..168      default 48     after this long a pending restore fails
+    (wait_expired) and the lead's new transcripts go on to be analysed without it
 
 The nightly mirror of finished analysis to the warehouse archive (hub_worker.archive):
 
@@ -63,10 +80,14 @@ class RetentionSettings:
     batch: int = 500
     minutes: int = 20
     return_run_max: int = 500
+    analysed_mode: str = "off"
+    night_max_analysed: int = 1_500
 
     def __post_init__(self) -> None:
         if self.mode not in RETENTION_MODES:
             raise ValueError(f"retention mode must be one of {', '.join(RETENTION_MODES)}")
+        if self.analysed_mode not in RETENTION_MODES:
+            raise ValueError(f"analysed retention mode must be one of {', '.join(RETENTION_MODES)}")
 
     @property
     def on(self) -> bool:
@@ -80,6 +101,15 @@ class RetentionSettings:
     def counting(self) -> bool:
         """dry_run or on: the facts sync works out what the rule decides."""
         return self.mode != "off"
+
+    @property
+    def analysed_on(self) -> bool:
+        return self.analysed_mode == "on"
+
+    @property
+    def analysed_counting(self) -> bool:
+        """The night step looks at the quiet analysed leads (dry_run or on)."""
+        return self.analysed_mode != "off"
 
     def opts(self) -> dict[str, Any]:
         """The options the database functions take (`private.retention_opts`)."""
@@ -100,8 +130,19 @@ def _choice(env: Mapping[str, str], name: str, default: str, choices: tuple[str,
 
 def load_retention_settings(env: Mapping[str, str] | None = None) -> RetentionSettings:
     env = os.environ if env is None else env
+    mode = _choice(env, "HUB_RETENTION_MODE", "off", RETENTION_MODES)
+    analysed = _choice(env, "HUB_RETENTION_ANALYSED_MODE", "off", RETENTION_MODES)
+    if analysed == "on":
+        archive = _choice(env, "HUB_ARCHIVE_MODE", "off", ARCHIVE_MODES)
+        if mode != "on" or archive != "on":
+            raise ConfigError(
+                "HUB_RETENTION_ANALYSED_MODE=on needs HUB_RETENTION_MODE=on and HUB_ARCHIVE_MODE=on "
+                "(an analysed lead is removed only while its analysis is mirrored to the archive)"
+            )
     return RetentionSettings(
-        mode=_choice(env, "HUB_RETENTION_MODE", "off", RETENTION_MODES),
+        mode=mode,
+        analysed_mode=analysed,
+        night_max_analysed=_int(env, "HUB_RETENTION_NIGHT_MAX_ANALYSED", 1_500, 0, 10_000),
         months_back=_int(env, "HUB_RETENTION_MONTHS_BACK", 2, 2, 6),
         quiet_days=_int(env, "HUB_RETENTION_QUIET_DAYS", 60, 30, 180),
         grace_days=_int(env, "HUB_RETENTION_GRACE_DAYS", 7, 0, 31),
@@ -115,14 +156,72 @@ def load_retention_settings(env: Mapping[str, str] | None = None) -> RetentionSe
 
 def check_line(settings: RetentionSettings) -> str:
     """`--check`: the retention mode and its settings (no lead id, no count)."""
-    if not settings.counting:
-        return "retention: off"
     s = settings
+    analysed = (
+        f"; analysed leads: {s.analysed_mode}, night max {s.night_max_analysed}"
+        if s.analysed_counting
+        else "; analysed leads: off"
+    )
+    if not s.counting:
+        return "retention: off" + (analysed if s.analysed_counting else "")
     return (
         f"retention: {s.mode}; months back {s.months_back}, quiet {s.quiet_days} days, grace "
         f"{s.grace_days} days, keep enrolled {'on' if s.keep_enrolled else 'off'}; night max "
         f"{s.night_max}, batch {s.batch}, {s.minutes} min; returning leads a facts run {s.return_run_max}"
+        f"{analysed}"
     )
+
+
+RESTORE_MODES = ("on", "hold")
+
+
+@dataclass(frozen=True)
+class RestoreSettings:
+    mode: str = "on"
+    batch: int = 200
+    day_max: int = 1_000
+    wait_hours: int = 48
+
+    def __post_init__(self) -> None:
+        if self.mode not in RESTORE_MODES:
+            raise ValueError(f"restore mode must be one of {', '.join(RESTORE_MODES)}")
+
+    @property
+    def hold(self) -> bool:
+        return self.mode == "hold"
+
+
+def load_restore_settings(env: Mapping[str, str] | None = None) -> RestoreSettings:
+    env = os.environ if env is None else env
+    return RestoreSettings(
+        mode=_choice(env, "HUB_RESTORE_MODE", "on", RESTORE_MODES),
+        batch=_int(env, "HUB_RESTORE_BATCH", 200, 1, 1000),
+        day_max=_int(env, "HUB_RESTORE_DAY_MAX", 1_000, 1, 20_000),
+        wait_hours=_int(env, "HUB_RESTORE_WAIT_HOURS", 48, 1, 168),
+    )
+
+
+def restore_check_line(settings: RestoreSettings, reader_configured: bool) -> str:
+    """`--check`: the restore's mode and limits, and whether the archive can be read back."""
+    s = settings
+    where = "archive readable"
+    if not reader_configured:
+        where = "archive NOT configured (pending restores wait, then fail)"
+    return f"restore: {s.mode}; batch {s.batch}, {s.day_max} a day, wait {s.wait_hours} h; {where}"
+
+
+def load_archive_read_limits(env: Mapping[str, str] | None = None) -> tuple[int, int]:
+    """(the day account's `archive` allowance, the cap of one read-back query): read whatever
+    HUB_ARCHIVE_MODE says, because a lead removed with its analysis is restored even after the
+    mirror is switched off."""
+    env = os.environ if env is None else env
+    day = _int(env, "HUB_BQ_DAY_ARCHIVE_MAX_BYTES", 5_000_000_000, 100_000_000, 50_000_000_000)
+    query = _int(env, "HUB_BQ_ARCHIVE_QUERY_MAX_BYTES", 2_000_000_000, 10_000_000, 10_000_000_000)
+    if query > day:
+        raise ConfigError(
+            f"HUB_BQ_ARCHIVE_QUERY_MAX_BYTES ({query}) must not be above HUB_BQ_DAY_ARCHIVE_MAX_BYTES ({day})"
+        )
+    return day, query
 
 
 @dataclass(frozen=True)

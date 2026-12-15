@@ -11,7 +11,10 @@ reads (`leads`, `enrolled`, `provisional`), plus the method split of design 7.11
                  the live per-call method keep their own label);
   - new_method / new_method_leads: the live per-call method (`HUB_ITEM_METHOD`) and how many of
                  the persona's leads it placed ("of which since launch, new method: n").
-  Removed leads (`removed_at`) and erased leads (`erasure_suppression`) are not counted. A rerun
+  Removed leads (`removed_at`) and erased leads (`erasure_suppression`) are not counted. Leads the
+  nightly retention step removed WITH their analysis still count, from their removal record
+  (persona, suggestion, method, enrolled and prior customer frozen at removal), until a restore
+  brings their live rows back, so the figures do not move when quiet leads leave. A rerun
   on the same day replaces that day's nightly rows; earlier days are never touched, and a row of
   the same day written by the importer (its `source` is not "nightly") is kept as it is.
 
@@ -37,6 +40,9 @@ reads (`leads`, `enrolled`, `provisional`), plus the method split of design 7.11
   approximation (Wald) gives intervals that leave [0, 1] and cover badly; Wilson's interval stays
   inside [0, 1] and covers close to 95% at these sizes, and Newcombe's difference interval is the
   standard companion for two independent proportions.
+  Leads removed with their analysis count through their text-free exchanges (theme, approach,
+  outcome, whether a reply was recorded, before the sale, when raised) and the persona and sale date
+  frozen at removal, the same way.
   When no exchange carries an approach code (the approach list is not approved yet), nothing is
   written and one log line says so.
 """
@@ -79,6 +85,11 @@ select lp.persona_code, lp.persona_suggested, coalesce(lp.method, 'unknown'),
    and not exists (select 1 from worker.erasure_suppression e where e.lead_id = lp.lead_id)
  group by 1, 2, 3
 """
+# the leads removed with their analysis, frozen at removal, in the same shape (counted until a
+# restore brings their live rows back; worker.retired_persona_counts)
+_RETIRED_PERSONA_COUNTS = (
+    "select persona_code, persona_suggested, method, leads, enrolled from worker.retired_persona_counts()"
+)
 _PIDS = "select pid from worker.persona order by pid"
 _SAME_DAY = "select pid, coalesce(stats ->> 'source', '') from worker.persona_stat where as_of = %s"
 _UPSERT_PERSONA_STAT = """
@@ -135,7 +146,7 @@ def write_persona_stats(
     with transaction(conn), conn.cursor() as cur:
         day = as_of or conn.execute(_TODAY).fetchone()[0]  # type: ignore[index]
         pids = [r[0] for r in conn.execute(_PIDS).fetchall()]
-        rows = conn.execute(_PERSONA_COUNTS).fetchall()
+        rows = conn.execute(_PERSONA_COUNTS).fetchall() + conn.execute(_RETIRED_PERSONA_COUNTS).fetchall()
         existing = dict(conn.execute(_SAME_DAY, [day]).fetchall())
         stats = persona_stats(rows, pids, new_method)
         for pid in pids:
@@ -156,7 +167,17 @@ def write_persona_stats(
 
 
 # ------------------------------------------------------------------------------ approach_stat
-_ANY_CODE = "select exists (select 1 from worker.objection_exchange where approach_code is not null)"
+_ANY_CODE = (
+    "select exists (select 1 from worker.objection_exchange where approach_code is not null)"
+    " or exists (select 1 from worker.retired_units('infinity'::date))"
+)
+# the first raises of leads removed with their analysis (worker.retired_units), the same columns as
+# _UNITS: their text-free exchanges and the persona and sale date frozen at removal
+_RETIRED_UNITS = """
+select lead_id, persona_code, objection_theme, approach_code, exchange_id, raised_on, sale_date, outcome,
+       has_reply
+  from worker.retired_units(%s)
+"""
 
 # The first raise of each (lead, objection theme) before the sale, with the lead's current
 # persona and sale date; only mature units (the 60 days after the raise have passed).
@@ -348,7 +369,8 @@ def write_approach_stats(conn: psycopg.Connection, *, as_of: date | None = None)
             log.info("approach_stat: no exchange carries an approach code yet; nothing written")
             return report
         mature = date.fromordinal(day.toordinal() - OUTCOME_DAYS)
-        units = [_unit(r) for r in conn.execute(_UNITS, [mature]).fetchall()]
+        live = conn.execute(_UNITS, [mature]).fetchall()
+        units = [_unit(r) for r in live + conn.execute(_RETIRED_UNITS, [mature]).fetchall()]
         rows, decisions = approach_rows(units)
         cur.execute(_DELETE_DAY, [day])
         for r in rows:

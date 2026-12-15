@@ -334,6 +334,19 @@ Then, **in this order** (each step is cheaper to undo than the next):
    which undoes the space saved. Apply the migration `20261222002900_lead_retention` before
    deploying this worker version, whatever the mode: the facts run reads the removal records every
    run. Run `vacuum full` afterwards as below.
+   **Analysed quiet leads** (`HUB_RETENTION_ANALYSED_MODE`, default `off`; `on` needs the mode
+   above `on` and the archive mirror `on`) go too, once the warehouse archive provably holds their
+   current analysis: see [archive.md](archive.md) section 6 for the rollout (a dry-run night, then a
+   small first night), the proof and the restore when such a lead comes back. The nightly persona
+   and approach figures keep counting them from their removal records, so the figures do not move.
+   `/healthz` warns `restore_pending_long` (a returning lead's restore pending for over 6 hours: its
+   new transcripts wait), `restore_row_missing` (a restore found no archive row: stop removing
+   analysed leads and find out why), `archive_mirror_overdue` (the mirror is on but has not run for
+   two nights) and `archive_key_missing` (the mirror is on without `HUB_BQ_ARCHIVE_CREDENTIALS`).
+   The night's `retire_leads` counts (and sync_state `housekeeping` / `retention`) add `analysed`
+   (proven, changed, unproven, retired), `records` (pending and failed restores, failed today by
+   reason) and the mirror lag (`records.mirror_lag`: analysed leads without a mark, and marked
+   leads changed since).
 3. **Remove unanswered dials, if `HUB_FACTS_CALLS_KEEP=all` was ever used.** With the default
    `talked` they are never stored, and switching `all` back to `talked` deletes nothing by
    itself. To remove them (one statement, as the administrator, outside working hours; it keeps

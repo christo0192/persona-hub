@@ -7,7 +7,11 @@ States of a seen row (the five the schema allows):
   `call_not_loaded`). With HUB_FACTS_CALLS_KEEP=talked an unanswered dial has no call row, so a
   transcript of one waits here as `call_not_loaded` and closes after the 48 hours: no job, no
   query to the source (the re-check reads the database only), at most one retry counted per facts
-  run. `PollReport.waiting_for_call` and `closed_call_not_loaded` count them.
+  run. `PollReport.waiting_for_call` and `closed_call_not_loaded` count them. A row of a lead
+  that was removed with its analysis and stored again waits as `restore_pending` while its
+  restore is pending (hub_worker.archive.restore), never closed by the 48 hours meanwhile: the
+  restore resolves it (at the latest after HUB_RESTORE_WAIT_HOURS), so a new call is never
+  analysed against an empty state while the restore is still possible.
 - waiting_qualification: the lead has no call over 5 minutes yet. When one arrives, every waiting
   row of that lead is queued in the same pass. Closed after 60 days (`never_qualified`).
 - not_eligible: final, with a reason (`after_sale`, `erasure_suppressed`, `lead_removed`,
@@ -121,6 +125,9 @@ class Facts:
     qualified: set[str] = field(default_factory=set)
     # call id -> the (call_id, transcript_id) of its newest completed transcript
     current: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # leads removed with their analysis and stored again, whose restore is pending: their
+    # transcripts wait (hub_worker.archive.restore)
+    restoring: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -179,6 +186,10 @@ def decide(row: SeenRow, facts: Facts, now: datetime, settings: PollerSettings) 
         )
     if lead.removed:
         return Decision("not_eligible", "lead_removed")
+    if lead_id in facts.restoring:
+        # never closed while the restore is pending: the restore resolves it (restored, or failed,
+        # at the latest when HUB_RESTORE_WAIT_HOURS have passed), then the row is decided again
+        return Decision("pending_lead", "restore_pending")
     call = facts.calls.get(row.call_id)
     if call is None:
         return (
@@ -270,6 +281,10 @@ select l.lead_id
 
 _KNOWN_CALLS = "select c.call_id from worker.call c where c.call_id = any(%s)"
 
+# the stored leads whose restore is pending (at most 10000 ids a call)
+_RESTORING = "select worker.restore_pending_among(%s)"
+_RESTORING_BATCH = 10_000
+
 _CALL_NO_TRANSCRIPT = """
 update worker.call
    set analysis_state = 'no_transcript', state_changed_at = now()
@@ -307,6 +322,11 @@ def _load_facts(conn: psycopg.Connection, rows: Sequence[SeenRow], settings: Pol
         ).fetchall()
     }
     facts.qualified = {r[0] for r in conn.execute(_QUALIFIED, [lead_ids, settings.qualify_ms]).fetchall()}
+    stored = sorted(facts.leads)
+    for i in range(0, len(stored), _RESTORING_BATCH):
+        facts.restoring.update(
+            r[0] for r in conn.execute(_RESTORING, [stored[i : i + _RESTORING_BATCH]]).fetchall()
+        )
     best: dict[str, tuple[datetime, str]] = {}
     for call_id, transcript_id, processed, status in conn.execute(
         "select call_id, transcript_id, processing_timestamp, transcript_status"

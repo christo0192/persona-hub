@@ -273,7 +273,7 @@ def test_the_hold_flag_stops_every_delete(su, wconn):
     assert retire(wconn, ["R1"]) == {"held": True, "asked": 1, "retired": 0}
     with transaction(wconn):
         assert wconn.execute("select worker.prune_india_ids()").fetchone()[0] == {
-            "held": True, "deleted": 0, "retired_erased": 0, "retired_stored": 0,
+            "held": True, "deleted": 0, "retired_erased": 0, "retired_stored": 0, "restore_marked": 0,
         }  # fmt: skip
     assert leads_now(su) == {"R1"}
     assert su.execute("select count(*) from private.india_lead_id").fetchone()[0] == 2
@@ -285,12 +285,13 @@ def test_india_ids_without_a_lead_are_pruned(su, wconn):
         "insert into private.india_lead_id (lead_id, in_working_set, seen_at)"
         " values ('ORPHAN1', true, now()), ('ORPHAN2', false, now())"
     )
-    # the record of an erased lead goes too: it never loads again
-    su.execute("insert into private.lead_retired (lead_id) values ('GONE1'), ('GONE2'), ('W1')")
+    # the record of an erased lead goes too: it never loads again (an erasure requested after the
+    # removal deletes the record at once, by trigger; this one was requested before it)
     su.execute("insert into private.erasure_suppression (lead_id, requested_by) values ('GONE2', 'ops')")
+    su.execute("insert into private.lead_retired (lead_id) values ('GONE1'), ('GONE2'), ('W1')")
     with transaction(wconn):
         assert wconn.execute("select worker.prune_india_ids()").fetchone()[0] == {
-            "held": False, "deleted": 2, "retired_erased": 1, "retired_stored": 1,
+            "held": False, "deleted": 2, "retired_erased": 1, "retired_stored": 1, "restore_marked": 0,
         }  # fmt: skip
     assert [r[0] for r in su.execute("select lead_id from private.india_lead_id").fetchall()] == ["W1"]
     assert [r[0] for r in su.execute("select lead_id from private.lead_retired").fetchall()] == ["GONE1"]
@@ -311,6 +312,7 @@ def test_the_records_are_read_and_cleared_only_through_the_worker_functions(su, 
 
 
 MIGRATION = "20261222002900_lead_retention.sql"
+LATER = "20261224003100_retire_analysed.sql"
 SUPABASE = Path(__file__).resolve().parents[3] / "supabase"
 NEW_FUNCTIONS = (
     "lead_is_working", "retention_opts", "retention_held", "retention_scan",
@@ -336,9 +338,13 @@ def test_the_down_file_removes_everything_and_the_up_file_puts_it_back(su):
     up = (10, 1, "private.call_list_done_lead_id_idx", "private.lead_retired")
     assert present() == up
     with su.transaction(force_rollback=True):
+        # the later migration that extends the removal records goes down first, and up again last
+        su.execute((SUPABASE / "migrations_down" / LATER).read_text(encoding="utf-8"))
         su.execute((SUPABASE / "migrations_down" / MIGRATION).read_text(encoding="utf-8"))
         assert present() == (0, 0, None, None)
         su.execute((SUPABASE / "migrations" / MIGRATION).read_text(encoding="utf-8"))
+        assert present() == up
+        su.execute((SUPABASE / "migrations" / LATER).read_text(encoding="utf-8"))
         assert present() == up
 
 
@@ -387,6 +393,7 @@ def test_the_step_on_deletes_in_capped_batches_then_prunes_india_ids(su, worker_
         "held": False,
         "asked": 4, "missing": 0, "locked_elsewhere": 0, "kept": 0, "refused_analysed": 0, "retired": 4,
         "india_ids_deleted": 4, "orphan_india_ids_deleted": 1, "retired_erased": 0, "retired_stored": 0,
+        "restore_marked": 0,
     }  # fmt: skip
     assert leads_now(su) == {"R4", "W1"}  # the oldest entry first, then lead id; one left for the next night
     assert _state(su)["retired"] == 4
