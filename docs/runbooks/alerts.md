@@ -374,7 +374,35 @@ rows for new rows, so growth stops, but the files (and `pg_database_size`) only 
 after `vacuum full <table>;` of the table, run on its own (not inside a transaction), outside
 working hours: it locks the table for its duration and needs free space for the table's new copy.
 For example `vacuum full private.access_log;` after step 1, or `vacuum full private.call;` after
-step 3.
+step 3. For the worker's tables, use the tool below instead.
+
+**Giving the space back: `tools/deploy/reclaim.py`.** It rewrites tables of `private` one at a
+time with `VACUUM (FULL, ANALYZE)`, each only when there is room for its copy. Run it by hand, at
+night, never from a workflow:
+
+1. Hold the worker (`fly ssh console --app <FLY_APP> -C "touch /data/HOLD"`, then
+   `fly machine restart <machine id> --app <FLY_APP>`): a table being rewritten blocks every read
+   and write of it.
+2. `.venv\Scripts\python tools/deploy/reclaim.py --env-file .env.deploy --check` prints, per
+   table, its total size, the estimated copy, the room (`--limit-mb`, default 490, minus the
+   database size) and the decision, and changes nothing. `--tables a,b` limits it to some tables
+   of `private` (an unknown or badly written name refuses the whole run); the default list runs
+   the smallest copies first, so each rewrite makes room for the next.
+3. `... reclaim.py --env-file .env.deploy --yes` does the work: per table a plain
+   `VACUUM (ANALYZE)` (fresh statistics), the gate again on those statistics, then the rewrite,
+   with the size after it and, at the end, the database size before and after.
+4. Release the worker (`rm /data/HOLD`, restart the machine).
+
+What the lines mean:
+
+- `REWRITE`: the database size plus the copy times `--margin` (default 1.1) is under the limit.
+- `STOP`: not enough room for this table's copy; it is skipped and the next table still runs.
+  Free space elsewhere first (a smaller table, steps 1 to 5 above), or move to the paid plan.
+- `SKIP`: the estimated gain is under `--min-gain-mb` (default 1); the estimate counts indexes at
+  their full size, so the real gain is usually larger.
+- `BUSY`: something held the table for more than 10 s (is the worker really on hold?); run again.
+- `ERROR`: the statement failed (shown by error type only); the exit code is 1. Each statement is
+  stopped after 15 minutes.
 
 **Already read-only?** Writes fail, so the app cannot even log a read. The hosted platform's
 documentation describes how to lift read-only for one session so that data can be deleted;
