@@ -22,6 +22,7 @@ from hub_worker.archive.writer import (
     UPLOAD_TIMEOUT_S,
     ArchiveCallFailed,
     ArchiveError,
+    ArchiveExpiring,
     ArchiveForbidden,
     ArchiveLoadFailed,
     ArchiveNotReady,
@@ -376,3 +377,49 @@ def test_the_init_command_exit_codes(settings, tmp_path):
     lines.clear()
     assert archive_init(settings, env, writer=Boom(), out=lines.append) == 1
     assert lines == ["archive init FAILED (RuntimeError); nothing else was changed"]
+
+
+# ------------------------------------------------------------------ table and partition expiration
+@pytest.mark.parametrize("found", ["table expiration", "partition expiration"])
+def test_an_expiring_snapshot_table_stops_the_mirror_and_init_says_so(found):
+    fake = FakeArchiveWriter(tables={CONFIG.table: shape_of(TABLE), CONFIG.erased: shape_of(ERASED)})
+    tables = ArchiveTables(CONFIG, fake)
+    assert tables.expiry_problem() is None
+    tables.ready()
+    fake.expiring[CONFIG.table] = found
+    assert found in tables.expiry_problem() and "snap_v1" not in tables.expiry_problem()
+    with pytest.raises(ArchiveExpiring, match=found):
+        ArchiveTables(CONFIG, fake).ready()
+    with _spool(b"{}\n") as f, pytest.raises(ArchiveExpiring):
+        ArchiveTables(CONFIG, fake).append_snapshots(f)
+    assert fake.loads == []
+    lines: list[str] = []
+    assert init_archive(CONFIG, fake, lines.append) == 1
+    assert found in lines[-1] and "refuse to run" in lines[-1]
+
+
+def test_the_google_writer_reads_both_expirations_from_the_table():
+    class _Partitioning:
+        def __init__(self, ms):
+            self.expiration_ms = ms
+
+    class _Table:
+        def __init__(self, expires=None, ms=None):
+            self.schema = []
+            self.expires = expires
+            self.time_partitioning = _Partitioning(ms)
+
+    class _Tables:
+        def __init__(self, table):
+            self.table = table
+
+        def get_table(self, name, timeout=None):
+            return self.table
+
+    w = GoogleArchiveWriter("p-proj1", None, "US")
+    both = "table expiration and a partition expiration"
+    for table, want in ((_Table(), None), (_Table(ms=86_400_000), "partition expiration"),
+                        (_Table(expires="2027-01-01"), "table expiration"),
+                        (_Table(expires="2027-01-01", ms=1), both)):  # fmt: skip
+        w._client = _Tables(table)
+        assert w.expiry(CONFIG.table) == want

@@ -64,6 +64,18 @@ class ArchiveNotReady(ArchiveError):
     """A table is missing or does not hold this code's columns: nothing is sent."""
 
 
+class ArchiveExpiring(ArchiveNotReady):
+    """The snapshot table expires (a table expiration) or drops old partitions (a partition
+    expiration): rows a removed lead's restore needs could vanish, so nothing is sent and no
+    analysed lead is removed until the owner clears it."""
+
+
+EXPIRY_FIX = (
+    "the owner removes it (ALTER TABLE ... SET OPTIONS (expiration_timestamp = NULL, "
+    "partition_expiration_days = NULL)) and checks the dataset's defaults"
+)
+
+
 class ArchiveLoadFailed(ArchiveError):
     """A load job failed, timed out or reported row errors: nothing of its chunk is marked. It
     carries the job's id and the errors' reason codes (never a table name or row text)."""
@@ -140,6 +152,11 @@ class ArchiveWriter(Protocol):
         """The table's columns (tables.get), or None when it does not exist."""
         ...
 
+    def expiry(self, table: str) -> str | None:
+        """What would make the table lose rows on its own: "table expiration" or "partition
+        expiration" (both: joined), or None when neither is set (from the same tables.get)."""
+        ...
+
     def append(self, table: str, fields: Sequence[Field], ndjson: IO[bytes]) -> str:
         """Append newline-delimited JSON to an existing table; returns the load job's id."""
         ...
@@ -181,7 +198,17 @@ class ArchiveTables:
                     f"the archive's {what} table lacks {len(lacking)} of this code's columns or holds them "
                     f"with another type ({', '.join(lacking[:5])}); compare it with {TEMPLATE}"
                 )
+        problem = self.expiry_problem()
+        if problem is not None:
+            raise ArchiveExpiring(problem)
         self._ready = True
+
+    def expiry_problem(self) -> str | None:
+        """One line when the snapshot table has a table or partition expiration, else None."""
+        found = self.writer.expiry(self.config.table)
+        if not found:
+            return None
+        return f"the archive's snapshot table has a {found}: rows a restore needs could vanish; {EXPIRY_FIX}"
 
     def append_snapshots(self, ndjson: IO[bytes]) -> str:
         self.ready()
@@ -225,6 +252,11 @@ def init_archive(config: ArchiveConfig, writer: ArchiveWriter, out: Callable[[st
                 "location) and runs this again.")  # fmt: skip
             return 1
         out(f"archive init: the {what} was created")
+    found = writer.expiry(config.table)
+    if found:
+        out(f"archive init: the snapshot table has a {found}: rows a restore needs could vanish, so the "
+            f"mirror and the removal of analysed leads refuse to run; {EXPIRY_FIX}")  # fmt: skip
+        return 1
     return 0
 
 
@@ -277,14 +309,29 @@ class GoogleArchiveWriter:
             return ArchiveMissing(f"{what}: not found")
         return ArchiveCallFailed(f"{what}: {type(exc).__name__}")
 
-    def describe(self, table: str) -> list[TableShape] | None:
+    def _table(self, table: str) -> Any | None:
         try:
-            got = self._get().get_table(table, timeout=REQUEST_TIMEOUT_S)
-            return _shape(got.schema)
+            return self._get().get_table(table, timeout=REQUEST_TIMEOUT_S)
         except Exception as exc:
             if _code(exc) == 404:
                 return None
             raise self._wrap(exc, "reading a table") from None
+
+    def describe(self, table: str) -> list[TableShape] | None:
+        got = self._table(table)
+        return None if got is None else _shape(got.schema)
+
+    def expiry(self, table: str) -> str | None:
+        got = self._table(table)
+        if got is None:
+            return None
+        found = []
+        if getattr(got, "expires", None) is not None:
+            found.append("table expiration")
+        partitioning = getattr(got, "time_partitioning", None)
+        if partitioning is not None and getattr(partitioning, "expiration_ms", None):
+            found.append("partition expiration")
+        return " and a ".join(found) or None
 
     def append(self, table: str, fields: Sequence[Field], ndjson: IO[bytes]) -> str:
         try:

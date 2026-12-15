@@ -1,20 +1,28 @@
 """Reading the archive back: the proof and fetch queries pass the read-only guard, carry typed
-parameters, always name the day partitions, count against the day account's `archive`
-allowance only; and the archive settings and their `--check` line. A fake BigQuery client; no
-network. Every name and value is invented."""
+parameters, read one day partition by a scalar time range, fetch exactly the (lead, digest) a
+record points to, go in queries of at most 1000 ids, never split a read refused for size, count
+against the day account's `archive` allowance only and leave half of it when proving; and the
+archive settings and their `--check` line. A fake BigQuery client; no network. Every name and
+value is invented."""
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from fakes.fake_bigquery import FakeBigQuery
 
-from hub_worker.archive.reader import FETCH_SQL, PROOF_SQL, ArchiveReader, build_archive_reader
+from hub_worker.archive.reader import FETCH_SQL, PROOF_SQL, ArchiveReader, build_archive_reader, id_groups
 from hub_worker.config import ConfigError
 from hub_worker.retention.settings import ArchiveSettings, archive_check_line, load_archive_settings
 from hub_worker.sources.bq_day import ARCHIVE, DayAccount, describe
-from hub_worker.sources.bq_runner import BigQueryRunner, TotalBytesCapExceeded, check_read_only
+from hub_worker.sources.bq_runner import (
+    BigQueryRunner,
+    BytesCapExceeded,
+    PollReserveRefusal,
+    TotalBytesCapExceeded,
+    check_read_only,
+)
 from hub_worker.workdays import IST
 
 TABLE = "p-proj1.arch.snap_v1"
@@ -35,13 +43,15 @@ def reader(fake: FakeBigQuery, acct: DayAccount | None = None, per_query: int = 
     return ArchiveReader(runner, TABLE)
 
 
-def test_both_queries_are_read_only_and_always_name_the_day_partitions():
+def test_both_queries_are_read_only_and_read_one_day_partition():
     for sql in (PROOF_SQL, FETCH_SQL):
         text = sql.format(table=TABLE)
         assert check_read_only(text) == text
-        assert "WHERE DATE(archived_at) IN UNNEST(@days)" in text and "lead_id IN UNNEST(@ids)" in text
+        assert "WHERE archived_at >= @day_start AND archived_at < @day_end" in text
+        assert "lead_id IN UNNEST(@ids)" in text and "DATE(" not in text and "@days" not in text
     assert "TO_HEX(SHA256(doc_json)) AS stored_digest" in PROOF_SQL
     assert "doc_json" in FETCH_SQL and "*" not in FETCH_SQL  # the typed columns are never read back
+    assert "CONCAT(lead_id, ':', content_digest) IN UNNEST(@keys)" in FETCH_SQL and "QUALIFY" not in FETCH_SQL
 
 
 def test_the_proof_query_returns_both_digests_per_snapshot_row():
@@ -51,56 +61,82 @@ def test_the_proof_query_returns_both_digests_per_snapshot_row():
         {"lead_id": "T-AR-0002", "content_digest": "d" * 64, "stored_digest": "d" * 64},
     ]
     fake = FakeBigQuery(respond=lambda sql, p: rows, dry_bytes=12_000_000)
-    got = reader(fake).proofs(["T-AR-0002", "T-AR-0001", "T-AR-0001"], [D2, D1])
+    got = reader(fake).proofs(["T-AR-0002", "T-AR-0001", "T-AR-0001"], D2)
     assert [p.intact for p in got["T-AR-0001"]] == [True, False] and got["T-AR-0002"][0].intact
     dry, run = fake.calls
     assert dry.kind == "dry" and run.kind == "run" and f"`{TABLE}`" in run.sql
-    assert run.params == {"days": [D1, D2], "ids": ["T-AR-0001", "T-AR-0002"]}  # sorted, distinct
+    assert run.params == {
+        "day_start": datetime(2026, 11, 5, tzinfo=UTC), "day_end": datetime(2026, 11, 6, tzinfo=UTC),
+        "ids": ["T-AR-0001", "T-AR-0002"],
+    }  # one UTC day as a scalar range; ids sorted, distinct
     assert run.maximum_bytes_billed == 2 * GB
 
 
-def test_parameters_are_typed_arrays():
-    fake = FakeBigQuery()
-    r = reader(fake)
-    r.fetch(["T-AR-0001"], [D1])
-    # the runner hands the client Param objects; the fake keeps their values, the runner's guard the types
+def test_parameters_are_typed_scalars_and_arrays():
     from hub_worker.archive.reader import _params
 
-    days, ids = _params(["T-AR-0001"], [D1])
-    assert (days.type, days.array, ids.type, ids.array) == ("DATE", True, "STRING", True)
+    start, end, ids, keys = _params(D1, ["T-AR-0001"], ["T-AR-0001:" + "a" * 64])
+    assert [(p.name, p.type, p.array) for p in (start, end, ids, keys)] == [
+        ("day_start", "TIMESTAMP", False), ("day_end", "TIMESTAMP", False), ("ids", "STRING", True),
+        ("keys", "STRING", True),
+    ]  # fmt: skip
+    assert end.value - start.value == timedelta(days=1) and start.value.tzinfo is UTC
 
 
-def test_the_fetch_query_gives_the_latest_row_of_each_lead():
+def test_the_fetch_gives_exactly_the_row_each_record_points_to():
     at = datetime(2026, 11, 5, 1, 0, tzinfo=UTC)
-    fake = FakeBigQuery(respond=lambda sql, p: [{
-        "lead_id": "T-AR-0001", "archived_at": at, "snapshot_id": "e" * 64, "schema_version": 1,
-        "content_digest": "f" * 64, "doc_json": '{"lead_id":"T-AR-0001"}',
-    }])  # fmt: skip
-    got = reader(fake).fetch(["T-AR-0001", "T-AR-0009"], [D2])
-    assert set(got) == {"T-AR-0001"} and got["T-AR-0001"].doc_json == '{"lead_id":"T-AR-0001"}'
-    assert "QUALIFY ROW_NUMBER()" in fake.runs()[0].sql
+
+    def row(lead: str, digest: str, snap: str) -> dict:
+        return {"lead_id": lead, "archived_at": at, "snapshot_id": snap, "schema_version": 1,
+                "content_digest": digest, "doc_json": f'{{"lead_id":"{lead}"}}'}  # fmt: skip
+
+    # the warehouse answers the pairs asked for; a later row of another digest is never taken
+    fake = FakeBigQuery(respond=lambda sql, p: [row("T-AR-0001", "f" * 64, "e" * 64),
+                                                row("T-AR-0001", "f" * 64, "d" * 64),
+                                                row("T-AR-0002", "9" * 64, "c" * 64)])  # fmt: skip
+    got = reader(fake).fetch({"T-AR-0001": "f" * 64, "T-AR-0002": "a" * 64, "T-AR-0009": "b" * 64}, D2)
+    assert set(got) == {"T-AR-0001"} and got["T-AR-0001"].snapshot_id == "d" * 64  # duplicates: one
+    assert fake.runs()[0].params["keys"] == ["T-AR-0001:" + "f" * 64, "T-AR-0002:" + "a" * 64,
+                                             "T-AR-0009:" + "b" * 64]  # fmt: skip
 
 
-def test_reads_count_only_against_the_archive_allowance():
-    acct = account(archive_limit=30_000_000)
-    fake = FakeBigQuery(dry_bytes=20_000_000)
+def test_reads_count_only_against_the_archive_allowance_and_proofs_leave_half_of_it():
+    acct = account(archive_limit=100_000_000)
+    fake = FakeBigQuery(dry_bytes=30_000_000)
     r = reader(fake, acct)
-    r.proofs(["T-AR-0001"], [D1])
+    r.proofs(["T-AR-0001"], D1)  # 30 of 100 used: 70 left, half is 50
     snap = acct.snapshot()
-    assert snap.used[ARCHIVE] == 20_000_000 and snap.used["facts"] == snap.used["transcripts"] == 0
+    assert snap.used[ARCHIVE] == 30_000_000 and snap.used["facts"] == snap.used["transcripts"] == 0
+    with pytest.raises(PollReserveRefusal):
+        r.proofs(["T-AR-0001"], D1)  # would leave 40, under the half kept for restores
+    assert not acct.snapshot().spent[ARCHIVE]  # the restores still have their half
+    r.fetch({"T-AR-0001": "a" * 64}, D1)
+    r.fetch({"T-AR-0001": "a" * 64}, D1)  # restores may use it: 90 of 100
     with pytest.raises(TotalBytesCapExceeded):
-        r.proofs(["T-AR-0001"], [D1])  # would pass the archive allowance
-    assert "archive 0.020 GB of 0.030 GB (HUB_BQ_DAY_ARCHIVE_MAX_BYTES) SPENT" in describe(acct.snapshot())
+        r.fetch({"T-AR-0001": "a" * 64}, D1)  # would pass the archive allowance
+    assert "archive 0.090 GB of 0.100 GB (HUB_BQ_DAY_ARCHIVE_MAX_BYTES) SPENT" in describe(acct.snapshot())
+
+
+def test_one_days_ids_go_in_queries_of_at_most_a_thousand_and_a_size_refusal_is_not_split():
+    ids = [f"T-AR-{i:04d}" for i in range(2500)]
+    groups = id_groups(ids)
+    assert [len(g) for g in groups] == [1000, 1000, 500] and [i for g in groups for i in g] == ids
+    assert id_groups([]) == []
+    # the estimate covers the whole day partition: a refusal reaches the caller as it is
+    fake = FakeBigQuery(dry_bytes=3 * GB)
+    with pytest.raises(BytesCapExceeded):
+        reader(fake).proofs(["T-AR-0001", "T-AR-0002"], D1)
+    assert [c.kind for c in fake.calls] == ["dry"]  # one dry run, nothing else tried
 
 
 def test_bad_arguments_and_runners_are_refused():
     fake = FakeBigQuery()
     r = reader(fake)
-    for ids, days in (([], [D1]), (["T-AR-0001"], []), ([f"T-{i}" for i in range(1001)], [D1])):
+    for ids in ([], [f"T-{i}" for i in range(1001)]):
         with pytest.raises(ValueError):
-            r.proofs(ids, days)
+            r.proofs(ids, D1)
     with pytest.raises(ValueError):
-        r.proofs(["T-AR-0001"], [datetime(2026, 11, 2, tzinfo=UTC)])  # a datetime is not a day
+        r.proofs(["T-AR-0001"], datetime(2026, 11, 2, tzinfo=UTC))  # a datetime is not a day
     assert fake.calls == []
     with pytest.raises(ValueError, match="archive allowance"):
         ArchiveReader(BigQueryRunner(fake, "US", GB, GB), TABLE)  # a facts runner

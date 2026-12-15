@@ -42,6 +42,14 @@ night's prunes and before the export and the removal of quiet leads. With HUB_AR
   page's marks (`worker.mark_archived`: both digests) and the positions (sync_state housekeeping
   / archive_mirror) are written in one transaction.
 
+The documents sent in one UTC day (one day partition of the archive) are kept under a quarter of
+HUB_BQ_ARCHIVE_QUERY_MAX_BYTES, so one read-back query of that day always fits its cap: of a page
+that would pass that sum, the leads that still fit go, in order, the night stops sending
+(`stopped: day_bytes`) and the position stays just behind the last lead sent, so the rest goes the
+next night. When nothing was sent yet in the UTC day, at least one document goes, even one above
+the limit (`oversize`), so the mirror never stalls. The sum is kept in
+the state row (`day_bytes`), so a second run on the same UTC day continues it.
+
 A lead whose document cannot be built, read or turned into a row is skipped and counted
 (`invalid`, by reason code; one log line per code, the first unexpected error with its
 traceback); the rest of its page goes on and the position moves. The night then records
@@ -65,7 +73,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from hub_worker.archive.doc import DocError, archive_time, canonical, ndjson_line, snapshot_from_text, to_row
-from hub_worker.archive.writer import ArchiveLoadFailed, ArchiveTables
+from hub_worker.archive.writer import ArchiveExpiring, ArchiveLoadFailed, ArchiveTables
 from hub_worker.db import bookkeeping
 from hub_worker.db.connection import Timeouts, transaction
 from hub_worker.logs import get_logger
@@ -97,7 +105,7 @@ _EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
 
 _COUNTS = (
     "pages", "considered", "docs_read", "sent", "backfill", "mirror", "sweep", "unchanged", "vanished",
-    "invalid", "bytes", "sweep_checked", "sweep_stale",
+    "invalid", "bytes", "sweep_checked", "sweep_stale", "oversize",
 )  # fmt: skip
 # what a lead whose document could not be built, read or turned into a row raises
 _BAD_DOC = (DocError, ValueError, TypeError)
@@ -204,6 +212,11 @@ class _Night:
         self.overdue = 0
         self.sweep: dict[str, Any] = {}  # the full check's progress (kept in the state row)
         self.counted: set[str] = set()  # dry run only: leads counted already tonight (nothing is marked)
+        # the documents sent in the current UTC day, kept in the state row so a second run of the
+        # same UTC day continues the sum; at most a quarter of the read-back query cap a day
+        self.day_cap = settings.query_max_bytes // 4
+        self.day_bytes: dict[str, Any] = {}
+        self.day_stopped = False
 
     # ------------------------------------------------------------------ the counts
     def summary(self) -> dict[str, Any]:
@@ -211,9 +224,12 @@ class _Night:
             "mode": self.settings.mode, **self.counts, "finished": self.finished,
             "sweep_slice": self.slice, "sweep_slices": self.slices, "sweep_finished": self.sweep_finished,
             "sweep_overdue": self.overdue, "out_of_time": self.out_of_time,
+            "day_bytes": int(self.day_bytes.get("bytes", 0) or 0),
         }  # fmt: skip
         if self.invalid_codes:
             out["invalid_codes"] = dict(sorted(self.invalid_codes.items()))
+        if self.day_stopped:
+            out["stopped"] = "day_bytes"
         if self.settings.on:
             out["load_jobs"] = list(self.jobs)
             out["erased_sent"] = self.erased
@@ -223,6 +239,8 @@ class _Night:
         return out
 
     def _room(self) -> int:
+        if self.day_stopped:
+            return 0
         return self.settings.night_max - self.counts["sent"]
 
     def _over(self) -> bool:
@@ -237,12 +255,17 @@ class _Night:
                 state = bookkeeping.get_state(conn, LANE, STATE_SOURCE)
                 erased_state = bookkeeping.get_state(conn, LANE, ERASED_SOURCE)
             self.sweep = dict(state.detail.get("sweep") or {})
+            self.day_bytes = dict(state.detail.get("day_bytes") or {})
             if self.sweep.get("slices") != self.slices:  # another number of slices: start the check clean
                 self.sweep = {"slices": self.slices, "since": self.today.isoformat()}
             sweep_failed: Exception | None = None
             try:
                 if self.tables is not None:
-                    self.tables.ready()
+                    try:
+                        self.tables.ready()
+                    except ArchiveExpiring as exc:  # rows could vanish: nothing is sent
+                        log.error("archive: refused: %s", exc)
+                        raise
                 self._erased(conn, erased_state.detail)
                 try:
                     self._full_check(conn)
@@ -363,7 +386,16 @@ class _Night:
             moved = {**resume, key: after}
             self.counts["sweep_stale"] += len(send)
             # the resume point moves only with the page's marks, after its load job is done
-            self._page(conn, send, path="sweep", position={"sweep": {**self.sweep, "resume": moved}})
+            complete, last = self._page(
+                conn, send, path="sweep", position={"sweep": {**self.sweep, "resume": moved}},
+                position_at=lambda lead, resume=resume: {
+                    "sweep": {**self.sweep, "resume": {**resume, key: lead}}},
+            )  # fmt: skip
+            if not complete:  # the day's byte limit: just behind the last lead sent, if any
+                if last is not None:
+                    resume = {**resume, key: last}
+                    self.sweep["resume"] = resume
+                break
             resume = moved
             self.sweep["resume"] = resume
             if cut:
@@ -396,7 +428,14 @@ class _Night:
             stale = [(lead, digest is not None) for lead, _at, digest, is_stale in page if is_stale]
             self.counts["unchanged"] += len(page) - len(stale)
             position = {"after": after.isoformat(), "after_lead": after_lead}
-            self._page(conn, stale, path="mirror", position=position, listed=len(page))
+            changed_of = {lead: at for lead, at, _digest, _stale in page}
+            complete, _last = self._page(
+                conn, stale, path="mirror", position=position, listed=len(page),
+                position_at=lambda lead, changed_of=changed_of: {
+                    "after": changed_of[lead].isoformat(), "after_lead": lead},
+            )  # fmt: skip
+            if not complete:
+                return
 
     # ------------------------------------------------------------------ one page
     def _page(
@@ -406,48 +445,96 @@ class _Night:
         *,
         path: str,
         position: dict[str, Any],
+        position_at: Callable[[str], dict[str, Any]],
         listed: int | None = None,
-    ) -> None:
-        """Read, build and send the documents of `leads` ((lead id, has a mark)), then write their
-        marks and `position` (merged into the state row) together."""
+    ) -> tuple[bool, str | None]:
+        """Read, build and send the documents of `leads` ((lead id, has a mark), in the page's
+        order), then write their marks and `position` (merged into the state row) together.
+
+        The UTC day's byte limit: the leads that still fit are sent, in order, and the page stops
+        at the first that would pass it; its position is then `position_at(last lead sent)`, just
+        behind it, and the night stops sending. When nothing was sent yet this UTC day, at least one
+        document goes, even one above the limit (`oversize`). Returns (the whole page went, the last
+        lead sent when it did not)."""
         self.counts["pages"] += 1
         self.counts["considered"] += len(leads) if listed is None else listed
         marked = {lead: has_mark for lead, has_mark in leads if lead not in self.counted}
+        order = {lead: i for i, (lead, _m) in enumerate(leads)}
         archived_at = self.now()
-        marks: list[dict[str, Any]] = []
+        built: list[tuple[int, str, bytes, dict[str, Any], str, int]] = []
+        invalid: list[tuple[int, BaseException]] = []
         ids = list(marked)
+        for start in range(0, len(ids), DOCS_AT_ONCE):
+            chunk = ids[start : start + DOCS_AT_ONCE]
+            with transaction(conn, TIMEOUTS):
+                rows = conn.execute(_DOCS, [chunk]).fetchall()
+            self.counts["docs_read"] += len(rows)
+            self.counts["vanished"] += len(chunk) - len(rows)
+            for lead_id, text in rows:
+                reason = path if marked[lead_id] else "backfill"
+                try:
+                    snap = snapshot_from_text(text)
+                    if snap.lead_id != lead_id:
+                        raise DocError("corrupt", "the document names another lead")
+                    line = ndjson_line(to_row(snap, archived_at, reason))
+                except _BAD_DOC as exc:
+                    invalid.append((order[lead_id], exc))
+                    continue
+                mark = {
+                    "lead_id": lead_id, "archived_at": archive_time(archived_at),
+                    "analysed_at": snap.analysed_at, "digest": snap.content_digest,
+                    "db_digest": db_digest(text),
+                }  # fmt: skip
+                built.append((order[lead_id], lead_id, line, mark, reason, len(snap.doc_json)))
+        built.sort()
+        day = archived_at.astimezone(UTC).date().isoformat()
+        used = int(self.day_bytes.get("bytes", 0) or 0) if self.day_bytes.get("day") == day else 0
+        take = built
+        if self.tables is not None:  # the day's byte limit (a dry run sends nothing, so has none)
+            take, total = [], used
+            for item in built:
+                size = item[5]
+                if total + size > self.day_cap:
+                    if take or total > 0:
+                        break
+                    self.counts["oversize"] += 1  # the first document of the day, alone above the limit
+                    log.warning("archive: one document is larger than a quarter of "
+                                "HUB_BQ_ARCHIVE_QUERY_MAX_BYTES; sent alone (oversize)")  # fmt: skip
+                take.append(item)
+                total += size
+                if total > self.day_cap:
+                    break
+        complete = len(take) == len(built)
+        last = take[-1][1] if take and not complete else None
+        if not complete:
+            self.day_stopped = True
+            log.warning("archive: the documents sent this UTC day reach a quarter of "
+                        "HUB_BQ_ARCHIVE_QUERY_MAX_BYTES; the rest goes the next night "
+                        "(stopped: day_bytes)")  # fmt: skip
+            if not take:  # nothing of this page fits today: nothing sent, no position moved
+                return False, None
+            position = position_at(last)  # type: ignore[arg-type]
+        cut = take[-1][0] if not complete else len(leads)
+        for at, exc in invalid:
+            if at <= cut:  # those behind the cut are tried again with the rest
+                self._invalid(exc)
+        marks = [item[3] for item in take]
+        doc_bytes = sum(item[5] for item in take)
+        for item in take:
+            self.counts[item[4]] += 1
         with open_spool() as spool:
-            for start in range(0, len(ids), DOCS_AT_ONCE):
-                chunk = ids[start : start + DOCS_AT_ONCE]
-                with transaction(conn, TIMEOUTS):
-                    rows = conn.execute(_DOCS, [chunk]).fetchall()
-                self.counts["docs_read"] += len(rows)
-                self.counts["vanished"] += len(chunk) - len(rows)
-                for lead_id, text in rows:
-                    reason = path if marked[lead_id] else "backfill"
-                    try:
-                        snap = snapshot_from_text(text)
-                        if snap.lead_id != lead_id:
-                            raise DocError("corrupt", "the document names another lead")
-                        line = ndjson_line(to_row(snap, archived_at, reason))
-                    except _BAD_DOC as exc:
-                        self._invalid(exc)
-                        continue
-                    spool.write(line)
-                    self.counts["bytes"] += len(line)
-                    self.counts[reason] += 1
-                    marks.append({
-                        "lead_id": lead_id, "archived_at": archive_time(archived_at),
-                        "analysed_at": snap.analysed_at, "digest": snap.content_digest,
-                        "db_digest": db_digest(text),
-                    })  # fmt: skip
+            for item in take:
+                spool.write(item[2])
+            self.counts["bytes"] += spool.tell()
             if self.tables is None:  # dry run: counted, nothing sent or marked
                 self.counts["sent"] += len(marks)
                 self.counted.update(m["lead_id"] for m in marks)
-                return
+                return True, None
             if marks:
                 spool.seek(0)
                 self.jobs.append(self.tables.append_snapshots(spool))
+                self.day_bytes = {"day": day, "bytes": used + doc_bytes}
+                position = {**position, "day_bytes": self.day_bytes}
         # the load job is DONE: the marks and the position, together
         with transaction(conn, TIMEOUTS):
             if marks:
@@ -459,6 +546,7 @@ class _Night:
             bookkeeping.put_state(conn, LANE, STATE_SOURCE, watermark=watermark,
                                   detail={**current.detail, **position})  # fmt: skip
         self.counts["sent"] += len(marks)
+        return complete, last
 
     def _invalid(self, exc: BaseException) -> None:
         code = exc.code if isinstance(exc, DocError) else type(exc).__name__

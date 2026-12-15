@@ -15,6 +15,15 @@ The statements that create them are in [archive/lead_analysis_v1.sql.template](a
 rendered from the worker's one definition (`hub_worker/archive/schema.py`); a test keeps the two
 equal.
 
+The worker itself reads the table back in two places only, and only `lead_id`, `content_digest`,
+`archived_at`, `snapshot_id`, `schema_version` and `doc_json`: the proof that a quiet analysed lead's
+current document is held (its `doc_json` hashes to its digest) before the lead is removed from the
+database, and the restore of such a lead's analysis from `doc_json` when it comes back. A row a
+removed lead's restore needs must therefore never be changed or deleted by hand; the monthly purge
+(see the runbook) only removes erased leads' rows. Both reads read one day partition at a time
+(`archived_at` in one UTC day), and the restore fetches exactly the row a removal record points to
+(its lead id and `content_digest`). The table must have no table or partition expiration.
+
 ## What a row is
 
 A **snapshot** of one lead's analysis as the database held it when the night's load job was

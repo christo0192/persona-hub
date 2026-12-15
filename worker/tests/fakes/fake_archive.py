@@ -28,6 +28,13 @@ class FakeArchiveWriter:
     forbid_read: bool = False
     no_dataset: bool = False
     described: list[str] = field(default_factory=list)
+    # table -> what would make it lose rows ("table expiration", "partition expiration")
+    expiring: dict[str, str] = field(default_factory=dict)
+
+    def expiry(self, table: str) -> str | None:
+        if self.forbid_read:
+            raise ArchiveForbidden("Forbidden")
+        return self.expiring.get(table)
 
     def describe(self, table: str) -> list[TableShape] | None:
         self.described.append(table)

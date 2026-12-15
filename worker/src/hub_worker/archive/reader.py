@@ -3,23 +3,37 @@
 Both go through the read-only query runner (`sources.bq_runner`): one SELECT, dry run first, the
 per-query cap HUB_BQ_ARCHIVE_QUERY_MAX_BYTES and, in the long-running worker, the day account's
 `archive` allowance (HUB_BQ_DAY_ARCHIVE_MAX_BYTES). The table name comes from the private sources
-file and is checked before it is placed in the text; every value is a query parameter. Both
-queries always carry `DATE(archived_at) IN UNNEST(@days)`, so they read only the day partitions
-the caller names (the days of the marks), and `lead_id IN UNNEST(@ids)`, which the clustering
-narrows further.
+file and is checked before it is placed in the text; every value is a query parameter.
 
-- proof: for each snapshot row of the given leads on the given days, the digest the row was
-  written with and the SHA-256 of the `doc_json` the warehouse holds now. A lead is proven only
-  when the stored digest equals the digest of its current database document (the caller's test).
-- fetch: the latest snapshot of each given lead on the given days, with the columns a restore
-  needs (`doc_json` and its keys); the typed columns are never read back.
+Every query reads ONE day partition: `archived_at >= @day_start AND archived_at < @day_end`, two
+scalar TIMESTAMP parameters on the partition column (the UTC day of the marks it is asked about),
+so partition pruning is certain and a query's size never grows with the number of days a batch
+spans; `lead_id IN UNNEST(@ids)` narrows it further (the table is clustered on lead_id). Callers
+group their leads by day.
+
+- proof: for each snapshot row of the given leads on that day, the digest the row was written with
+  and the SHA-256 of the `doc_json` the warehouse holds now. A lead is proven only when the stored
+  digest equals the digest of its current database document (the caller's test).
+- fetch: exactly the row each record points to, by the pair (lead id, content digest), with the
+  columns a restore needs (`doc_json` and its keys); never "the latest". The typed columns are
+  never read back.
+
+The night's proofs must leave half of the day's archive allowance (`PROOF_KEEP_SHARE`), so the
+restores of the day always have room; a proof that would not is refused (`PollReserveRefusal`)
+without marking the allowance spent.
+
+A read the runner refuses for size (`BytesCapExceeded`) is not split: the dry run estimates the
+whole day partition whatever the ids, so fewer ids would not help. The mirror keeps each day's
+partition small instead (a quarter of HUB_BQ_ARCHIVE_QUERY_MAX_BYTES of documents a UTC day), and
+a caller that still meets the refusal counts that day's leads and says the per-query cap is too
+low for that day. `id_groups` cuts one day's ids into queries of at most MAX_IDS.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 from hub_worker.config import ConfigError
@@ -28,22 +42,21 @@ from hub_worker.sources.bq_runner import BigQueryRunner, Param
 from hub_worker.sources.settings import checked_table
 
 MAX_IDS = 1000  # lead ids in one query
-MAX_DAYS = 400  # day partitions in one query
+PROOF_KEEP_SHARE = 0.5  # of the day's archive allowance the night's proofs must leave
 
 PROOF_SQL = (
     "SELECT lead_id, content_digest, TO_HEX(SHA256(doc_json)) AS stored_digest\n"
     "FROM `{table}`\n"
-    "WHERE DATE(archived_at) IN UNNEST(@days)\n"
+    "WHERE archived_at >= @day_start AND archived_at < @day_end\n"
     "  AND lead_id IN UNNEST(@ids)"
 )
 FETCH_SQL = (
     "SELECT lead_id, archived_at, snapshot_id, schema_version, content_digest, doc_json\n"
     "FROM `{table}`\n"
-    "WHERE DATE(archived_at) IN UNNEST(@days)\n"
+    "WHERE archived_at >= @day_start AND archived_at < @day_end\n"
     "  AND lead_id IN UNNEST(@ids)\n"
-    "QUALIFY ROW_NUMBER() OVER (PARTITION BY lead_id ORDER BY archived_at DESC, snapshot_id) = 1"
+    "  AND CONCAT(lead_id, ':', content_digest) IN UNNEST(@keys)"
 )
-
 
 @dataclass(frozen=True)
 class Proof:
@@ -67,21 +80,39 @@ class ArchivedRow:
     doc_json: str
 
 
-def _args(ids: Iterable[str], days: Iterable[date]) -> tuple[list[str], list[date]]:
+def day_bounds(day: date) -> tuple[datetime, datetime]:
+    """The UTC start of `day` and of the next day: the partition's scalar range."""
+    if not isinstance(day, date) or isinstance(day, datetime):
+        raise ValueError("an archive day must be a date (the partition day), not a time")
+    start = datetime.combine(day, time(0), tzinfo=UTC)
+    return start, start + timedelta(days=1)
+
+
+def _ids(ids: Iterable[str]) -> list[str]:
     id_list = sorted({str(i) for i in ids})
-    given = list(days)
-    if any(not isinstance(d, date) or isinstance(d, datetime) for d in given):
-        raise ValueError("archive days must be dates (the partition days), not times")
-    day_list = sorted(set(given))
-    if not id_list or not day_list:
-        raise ValueError("an archive read needs at least one lead id and one day")
-    if len(id_list) > MAX_IDS or len(day_list) > MAX_DAYS:
-        raise ValueError(f"an archive read takes at most {MAX_IDS} lead ids and {MAX_DAYS} days")
-    return id_list, day_list
+    if not id_list:
+        raise ValueError("an archive read needs at least one lead id")
+    if len(id_list) > MAX_IDS:
+        raise ValueError(f"an archive read takes at most {MAX_IDS} lead ids")
+    return id_list
 
 
-def _params(ids: Sequence[str], days: Sequence[date]) -> list[Param]:
-    return [Param("days", "DATE", list(days), array=True), Param("ids", "STRING", list(ids), array=True)]
+def _params(day: date, ids: Sequence[str], keys: Sequence[str] | None = None) -> list[Param]:
+    start, end = day_bounds(day)
+    out = [
+        Param("day_start", "TIMESTAMP", start),
+        Param("day_end", "TIMESTAMP", end),
+        Param("ids", "STRING", list(ids), array=True),
+    ]
+    if keys is not None:
+        out.append(Param("keys", "STRING", list(keys), array=True))
+    return out
+
+
+def id_groups(ids: Sequence[str]) -> list[list[str]]:
+    """The ids of one day in queries of at most MAX_IDS."""
+    ids = list(ids)
+    return [ids[i : i + MAX_IDS] for i in range(0, len(ids), MAX_IDS)]
 
 
 class ArchiveReader:
@@ -96,11 +127,17 @@ class ArchiveReader:
         self.proof_sql = PROOF_SQL.format(table=self.table)
         self.fetch_sql = FETCH_SQL.format(table=self.table)
 
-    def proofs(self, ids: Iterable[str], days: Iterable[date]) -> dict[str, list[Proof]]:
-        """Every snapshot row of the given leads on the given days, by lead (leads without a row
-        are absent)."""
-        id_list, day_list = _args(ids, days)
-        rows = self.runner.query("archive_proof", self.proof_sql, _params(id_list, day_list))
+    def proof_keep(self) -> int:
+        """Bytes of the day's archive allowance a proof must leave (half of it)."""
+        return int(self.runner.cap_bytes() * PROOF_KEEP_SHARE)
+
+    def proofs(self, ids: Iterable[str], day: date) -> dict[str, list[Proof]]:
+        """Every snapshot row of the given leads on one day partition, by lead (leads without a
+        row are absent). Leaves half of the day's archive allowance."""
+        id_list = _ids(ids)
+        rows = self.runner.query(
+            "archive_proof", self.proof_sql, _params(day, id_list), keep=self.proof_keep()
+        )
         out: dict[str, list[Proof]] = {}
         for r in rows:
             out.setdefault(str(r["lead_id"]), []).append(
@@ -108,11 +145,18 @@ class ArchiveReader:
             )
         return out
 
-    def fetch(self, ids: Iterable[str], days: Iterable[date]) -> dict[str, ArchivedRow]:
-        """The latest snapshot of each given lead on the given days (leads without one are absent)."""
-        id_list, day_list = _args(ids, days)
-        rows = self.runner.query("archive_fetch", self.fetch_sql, _params(id_list, day_list))
-        return {str(r["lead_id"]): _row(r) for r in rows}
+    def fetch(self, wanted: Mapping[str, str], day: date) -> dict[str, ArchivedRow]:
+        """The row each lead's record points to, by (lead id, content digest), on one day
+        partition (leads without that row are absent)."""
+        id_list = _ids(wanted)
+        keys = [f"{lead}:{wanted[lead]}" for lead in id_list]
+        rows = self.runner.query("archive_fetch", self.fetch_sql, _params(day, id_list, keys))
+        out: dict[str, ArchivedRow] = {}
+        for r in sorted(rows, key=lambda r: str(r["snapshot_id"])):  # duplicates of one row: one kept
+            row = _row(r)
+            if wanted.get(row.lead_id) == row.content_digest:
+                out.setdefault(row.lead_id, row)
+        return out
 
 
 def _row(r: Mapping[str, Any]) -> ArchivedRow:
