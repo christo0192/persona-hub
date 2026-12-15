@@ -65,7 +65,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from hub_worker.archive.doc import DocError, archive_time, canonical, ndjson_line, snapshot_from_text, to_row
-from hub_worker.archive.writer import ArchiveLoadFailed, ArchiveTables
+from hub_worker.archive.writer import ArchiveExpiring, ArchiveLoadFailed, ArchiveTables
 from hub_worker.db import bookkeeping
 from hub_worker.db.connection import Timeouts, transaction
 from hub_worker.logs import get_logger
@@ -242,7 +242,11 @@ class _Night:
             sweep_failed: Exception | None = None
             try:
                 if self.tables is not None:
-                    self.tables.ready()
+                    try:
+                        self.tables.ready()
+                    except ArchiveExpiring as exc:  # rows could vanish: nothing is sent
+                        log.error("archive: refused: %s", exc)
+                        raise
                 self._erased(conn, erased_state.detail)
                 try:
                     self._full_check(conn)

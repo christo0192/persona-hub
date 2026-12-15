@@ -23,19 +23,25 @@ under the same hold flag, at most HUB_RETENTION_NIGHT_MAX_ANALYSED a night:
   HUB_RETENTION_BATCH (at most 1000, one warehouse query each). For each batch the database says
   which leads have an archive mark that is their current document (`worker.retire_check`: the
   mark's database digest equals the digest of the document now); only those are asked about.
-  The proof query (`archive.reader`, read only, on the day account's `archive` allowance) lists the
-  warehouse rows of those leads on the marks' day partitions; a lead is PROVEN when a row was
-  written with the mark's content digest and the bytes it holds now hash to that same digest. A
-  lead with a mark that is not its current document is `changed` (the next night's mirror sends it
-  again); one without a mark, or not proven, is `unproven`. dry_run counts and deletes nothing (it
-  runs the proof query when the archive is configured and says so when it is not). on hands the
-  proven leads with their digests to `worker.retire_analysed`, which checks the rule, every keep
-  reason, the proof against the mark and the mark against the document again under the row locks,
-  in that one call, and only then removes a lead (with a removal record its restore needs). When
-  the archive's day allowance is used up or cannot be read, the analysed part stops for the night
-  (`analysed.stopped`); any other read error is recorded and fails the step. Nothing unproven is
-  ever deleted.
-Then, with HUB_RETENTION_MODE on, `worker.prune_india_ids`.
+  The proof query (`archive.reader`, read only, on the day account's `archive` allowance, leaving
+  half of it for the day's restores) lists the warehouse rows of those leads, one query per mark
+  day (split in halves while refused for size; a single lead still refused is `unproven`, counted
+  `too_large`); a lead is PROVEN when a row was written with the mark's content digest and the
+  bytes it holds now hash to that same digest. A lead with a mark that is not its current
+  document is `changed` (the next night's mirror sends it again); one without a mark, or not
+  proven, is `unproven`. dry_run counts and deletes nothing (it runs the proof query when the
+  archive is configured and says so when it is not). on hands the proven leads with their digests
+  to `worker.retire_analysed`, which locks the leads and every row their documents are built
+  from, then checks the rule, every keep reason, the proof against the mark and the mark against
+  the document again, in that one call, and only then removes a lead (with a removal record its
+  restore needs). When the archive's day allowance (or the half left for restores) is used up or
+  cannot be read, the analysed part stops for the night (`analysed.stopped`); any other proof read
+  error is caught per day, its leads counted unproven (`proof_errors` by error class), and the
+  rest goes on. With `on`, before anything, the archive table must report no table or partition
+  expiration (`archive_check`): otherwise nothing analysed is deleted that night (`stopped:
+  archive_expiring`, one error line). Nothing unproven is ever deleted.
+Then, with HUB_RETENTION_MODE on, `worker.prune_india_ids`, whether or not the analysed part ran
+or failed.
 
 The counts go to the night's sync_run row (the step's return value) and to sync_state
 (housekeeping, retention), with the restore counts and the mirror lag (`worker.retired_counts`).
@@ -56,11 +62,12 @@ import psycopg
 from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
+from hub_worker.archive.reader import by_halves
 from hub_worker.db import bookkeeping
 from hub_worker.db.connection import Timeouts, transaction
 from hub_worker.logs import get_logger
 from hub_worker.retention.settings import RetentionSettings
-from hub_worker.sources.bq_runner import DayAccountUnavailable, TotalBytesCapExceeded
+from hub_worker.sources.bq_runner import DayAccountUnavailable, PollReserveRefusal, TotalBytesCapExceeded
 
 log = get_logger(__name__)
 
@@ -108,7 +115,7 @@ _ANALYSED_DELETE_KEYS = {
 class ProofReader(Protocol):
     """The warehouse proof query (hub_worker.archive.reader.ArchiveReader.proofs)."""
 
-    def proofs(self, ids: Any, days: Any) -> dict[str, list[Any]]: ...
+    def proofs(self, ids: Any, day: Any) -> dict[str, list[Any]]: ...
 
 
 def run_retention(
@@ -116,12 +123,15 @@ def run_retention(
     settings: RetentionSettings,
     *,
     reader: ProofReader | None = None,
+    archive_check: Callable[[], str | None] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """The step. Returns its counts (for sync_run); raises when the database cannot be read, a
-    batch fails other than by a timeout, or the archive cannot be read for a reason other than its
-    allowance (the step then shows as failed in the night's run). `reader`: the archive's proof
-    query, None when the archive is not configured (no analysed lead is then proven)."""
+    """The step. Returns its counts (for sync_run); raises when the database cannot be read or a
+    batch fails other than by a timeout (the step then shows as failed in the night's run).
+    `reader`: the archive's proof query, None when the archive is not configured (no analysed lead
+    is then proven). `archive_check`: says why the archive table cannot be trusted to keep its rows
+    (a table or partition expiration), None when it can; without it (the archive's writer is not
+    configured) analysed leads are not deleted."""
     if not settings.counting and not settings.analysed_counting:
         log.info("retention: off; nothing read or deleted")
         return {"mode": "off"}
@@ -138,10 +148,14 @@ def run_retention(
             )
         else:
             out = {"mode": "off"}
-        if settings.analysed_counting:
-            out["analysed"] = _Analysed(conn, opts, settings, reader, clock, deadline, out).run()
-        if settings.on:
-            _prune(conn, out)
+        try:
+            if settings.analysed_counting:
+                analysed = _Analysed(conn, opts, settings, reader, clock, deadline, out)
+                out["analysed"] = analysed.run(archive_check)
+        finally:
+            # the India ids and the stored leads' records, whether the analysed part ran or failed
+            if settings.on:
+                _prune(conn, out)
         _figures(conn, out)
         _record(conn, out)
     return out
@@ -314,12 +328,13 @@ class _Analysed:
         self.deadline = deadline
         self.night = night
         self.counts: Counter[str] = Counter()
+        self.proof_errors: Counter[str] = Counter()
         self.state: dict[str, Any] = {"held": False, "out_of_time": False, "stopped": None}
         self.candidates = 0
 
     def summary(self) -> dict[str, Any]:
-        keys = ("checked", "changed", "unmarked", "unproven", "proven", "batches", "batches_timed_out",
-                *_ANALYSED_DELETE_KEYS.values())  # fmt: skip
+        keys = ("checked", "changed", "unmarked", "unproven", "too_large", "proven", "batches",
+                "batches_timed_out", "batches_changed", *_ANALYSED_DELETE_KEYS.values())  # fmt: skip
         out: dict[str, Any] = {
             "mode": self.settings.analysed_mode,
             "candidates": self.candidates,
@@ -327,10 +342,14 @@ class _Analysed:
             **{k: self.counts.get(k, 0) for k in dict.fromkeys(keys)},
             **self.state,
         }
+        if self.proof_errors:
+            out["proof_errors"] = dict(sorted(self.proof_errors.items()))
         return out
 
-    def run(self) -> dict[str, Any]:
+    def run(self, archive_check: Callable[[], str | None] | None = None) -> dict[str, Any]:
         try:
+            if self.settings.analysed_on and not self._archive_kept(archive_check):
+                return self.summary()
             self._run()
         except Exception as exc:
             _fail(self.conn, {**self.night, "analysed": self.summary()}, exc)
@@ -346,6 +365,22 @@ class _Analysed:
             f", stopped ({out['stopped']})" if out["stopped"] else "",
         )  # fmt: skip
         return out
+
+    def _archive_kept(self, archive_check: Callable[[], str | None] | None) -> bool:
+        """With `on`: the archive table keeps every row (no table or partition expiration), or no
+        analysed lead is deleted tonight."""
+        if archive_check is None:
+            problem = "the archive table cannot be checked (no archive writer configured)"
+        else:
+            try:
+                problem = archive_check()
+            except Exception as exc:  # the table could not be read: not trusted tonight
+                problem = f"the archive table could not be read ({type(exc).__name__})"
+        if problem is None:
+            return True
+        self.state["stopped"] = "archive_expiring" if "expir" in problem else "archive_unchecked"
+        log.error("retention (analysed): no analysed lead is removed tonight: %s", problem)
+        return False
 
     def _run(self) -> None:
         s = self.settings
@@ -381,27 +416,54 @@ class _Analysed:
         if self.reader is None:
             self.counts["unproven"] += len(current)
             return True
-        try:
-            proofs = self.reader.proofs(list(current), {mark_day(at) for at, _ in current.values()})
-        except TotalBytesCapExceeded:
-            self.state["stopped"] = "bq_day_spent"
-            self.counts["unproven"] += len(current)
-            return False
-        except DayAccountUnavailable:
-            self.state["stopped"] = "bq_day_unsaved"
-            self.counts["unproven"] += len(current)
-            return False
+        reader = self.reader
+        by_day: dict[Any, list[str]] = {}
+        for lead_id, (at, _digest) in current.items():
+            by_day.setdefault(mark_day(at), []).append(lead_id)
+        proofs: dict[str, list[Any]] = {}
+        answered: set[str] = set()
+        go_on = True
+        for day, ids in sorted(by_day.items()):
+            if not go_on:
+                self.counts["unproven"] += len(ids)
+                continue
+            try:
+                got, too_large = by_halves(lambda part, day=day: reader.proofs(part, day), ids)
+            except PollReserveRefusal:  # half of the day's allowance is kept for the restores
+                self.state["stopped"], go_on = "restore_reserve", False
+                self.counts["unproven"] += len(ids)
+                continue
+            except TotalBytesCapExceeded:
+                self.state["stopped"], go_on = "bq_day_spent", False
+                self.counts["unproven"] += len(ids)
+                continue
+            except DayAccountUnavailable:
+                self.state["stopped"], go_on = "bq_day_unsaved", False
+                self.counts["unproven"] += len(ids)
+                continue
+            except Exception as exc:  # this day's leads are not proven tonight; the rest goes on
+                self.proof_errors[type(exc).__name__] += len(ids)
+                self.counts["unproven"] += len(ids)
+                log.warning("retention (analysed): a proof read of %d leads failed (%s); they stay",
+                            len(ids), type(exc).__name__)  # fmt: skip
+                continue
+            self.counts["too_large"] += len(too_large)
+            self.counts["unproven"] += len(too_large)
+            answered.update(set(ids) - set(too_large))
+            proofs.update(got)
         proven: dict[str, str] = {}
         for lead_id, (_at, digest) in current.items():
+            if lead_id not in answered:  # counted above: its read was refused, failed or not made
+                continue
             rows = proofs.get(lead_id, [])
             if any(p.content_digest == digest and p.stored_digest == digest for p in rows):
                 proven[lead_id] = digest
             else:
                 self.counts["unproven"] += 1
         self.counts["proven"] += len(proven)
-        if not self.settings.analysed_on or not proven:
-            return True
-        return self._delete(proven)
+        if self.settings.analysed_on and proven and not self._delete(proven):
+            return False
+        return go_on
 
     def _delete(self, proven: dict[str, str]) -> bool:
         proofs = Jsonb([{"lead_id": lead_id, "digest": digest} for lead_id, digest in sorted(proven.items())])
@@ -412,6 +474,12 @@ class _Analysed:
             self.counts["batches_timed_out"] += 1
             log.warning("retention (analysed): a batch of %d leads gave up (%s); the next batch runs",
                         len(proven), type(exc).__name__)  # fmt: skip
+            return True
+        except pg_errors.SerializationFailure:
+            # a document changed between its check and its delete: nothing of the batch was kept
+            self.counts["batches_changed"] += 1
+            log.warning("retention (analysed): a batch of %d leads changed during its delete; nothing of it "
+                        "was removed", len(proven))  # fmt: skip
             return True
         got = dict(got or {})
         if got.get("held"):

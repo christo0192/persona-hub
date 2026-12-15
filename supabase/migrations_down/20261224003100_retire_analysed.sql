@@ -1,7 +1,7 @@
 -- Down for 20261224003100_retire_analysed: refuses while any lead removed WITH its analysis has a
 -- removal record (those records are the only list of archived leads that need a restore when they
 -- come back). Otherwise drops the new worker functions, the erasure trigger, the text-free exchanges
--- and the new columns of private.lead_retired, and puts back the earlier worker.retire_leads,
+-- and the new columns of private.lead_retired, and puts back the earlier private.retention_scan,
 -- worker.clear_retired and worker.prune_india_ids. Switch HUB_RETENTION_ANALYSED_MODE to off first.
 
 set role hub_api;
@@ -18,7 +18,7 @@ $$;
 drop function worker.retired_counts(boolean);
 drop function worker.retired_units(date);
 drop function worker.retired_persona_counts();
-drop function worker.restore_lead_analysis(text, jsonb, text);
+drop function worker.restore_lead_analysis(text, text);
 drop function worker.restore_expire(integer);
 drop function worker.restore_result(text, text, text);
 drop function worker.restore_pending_among(text[]);
@@ -37,6 +37,8 @@ drop index private.lead_retired_restore_idx;
 alter table private.lead_retired
   drop constraint lead_retired_pending_asked,
   drop constraint lead_retired_analysed_whole,
+  drop column restore_events_skipped,
+  drop column restore_calls_missing,
   drop column restore_failed_at,
   drop column restore_error,
   drop column restore_tries,
@@ -59,67 +61,78 @@ comment on table private.lead_retired is
   'stored only with its whole call history; its row is deleted then. Reached only through '
   'worker.retired_among, worker.clear_retired, worker.retire_leads and worker.prune_india_ids.';
 
-create or replace function worker.retire_leads(p_ids text[], p_opts jsonb)
-returns jsonb
-language plpgsql
-volatile
-security definer
+create or replace function private.retention_scan(
+  p_ids text[], p_at date, p_months integer, p_quiet integer, p_grace integer, p_keep_enrolled boolean)
+returns table (lead_id text, entry_date date, analysed boolean, analysed_at timestamptz, keep_reason text)
+language sql
+stable
 set search_path = ''
 as $$
-declare
-  v         record;
-  v_ids     text[];
-  v_present bigint;
-  v_locked  text[];
-  v_retire  text[];
-  v_refused bigint;
-  v_kept    bigint;
-  v_india   bigint;
-  v_retired bigint;
-begin
-  -- read at every lock wait, so it bounds the waits below; the running statement's time limit
-  -- is the caller's statement_timeout (setting one here would not apply to this statement)
-  perform pg_catalog.set_config('lock_timeout', '5s', true);
-  select * into v from private.retention_opts(p_opts);
-  if p_ids is null or cardinality(p_ids) > 2000
-     or exists (select 1 from unnest(p_ids) as u (id) where u.id is null or u.id !~ '^[A-Za-z0-9_-]{1,64}$') then
-    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_ids';
-  end if;
-  v_ids := array(select distinct u.id from unnest(p_ids) as u (id));
-
-  -- one retention writer at a time
-  perform pg_catalog.pg_advisory_xact_lock(18499, 31);
-  if private.retention_held() then
-    return jsonb_build_object('held', true, 'asked', cardinality(v_ids), 'retired', 0);
-  end if;
-
-  select count(*) into v_present from private.lead l where l.lead_id = any(v_ids);
-  v_locked := array(select l.lead_id from private.lead l where l.lead_id = any(v_ids)
-                     order by l.lead_id for update of l skip locked);
-
-  -- the rule again, now, on the rows this transaction holds
-  select coalesce(array_agg(s.lead_id) filter (where s.keep_reason is null and not s.analysed), '{}'),
-         count(*) filter (where s.keep_reason is null and s.analysed),
-         count(*) filter (where s.keep_reason is not null)
-    into v_retire, v_refused, v_kept
-    from private.retention_scan(v_locked, private.today_ist(), v.months, v.quiet, v.grace, v.keep_enrolled) s;
-
-  insert into private.lead_retired (lead_id) select unnest(v_retire) on conflict (lead_id) do nothing;
-  delete from private.india_lead_id i where i.lead_id = any(v_retire);
-  get diagnostics v_india = row_count;
-  delete from private.lead l where l.lead_id = any(v_retire);
-  get diagnostics v_retired = row_count;
-
-  return jsonb_build_object(
-    'held', false,
-    'asked', cardinality(v_ids),
-    'missing', cardinality(v_ids) - v_present,
-    'locked_elsewhere', v_present - cardinality(v_locked),
-    'kept', v_kept,
-    'refused_analysed', v_refused,
-    'retired', v_retired,
-    'india_ids_deleted', v_india);
-end
+  with ids as (
+    select distinct u.id as lead_id from unnest(p_ids) as u (id) where u.id is not null
+  ),
+  last_call as (
+    select c.lead_id, max(c.started_at) as at
+      from private.call c join ids on ids.lead_id = c.lead_id
+     group by c.lead_id
+  ),
+  jobs as (
+    select distinct j.lead_id
+      from private.analysis_job j join ids on ids.lead_id = j.lead_id
+     where j.state in ('queued', 'delayed', 'running')
+        or j.created_at >= now() - make_interval(days => p_quiet)
+  ),
+  open_seen as (
+    select distinct t.hubspot_id as lead_id
+      from private.transcript_seen t join ids on ids.lead_id = t.hubspot_id
+     where t.state in ('pending_lead', 'waiting_qualification')
+  ),
+  entered as (
+              select x.lead_id from private.chat_request x   join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.call_list_done x join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.promise_mark x   join ids on ids.lead_id = x.lead_id
+  ),
+  audits as (
+    select distinct a.lead_id
+      from private.quality_audit a join ids on ids.lead_id = a.lead_id
+     where a.audited_at >= now() - interval '90 days'
+  ),
+  analysed as (
+              select x.lead_id from private.lead_insight x       join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.call_analysis x      join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.lead_item x          join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.lead_persona x       join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.promise x            join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.objection_exchange x join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.advisor_factor x     join ids on ids.lead_id = x.lead_id
+  )
+  select l.lead_id,
+         l.entry_date,
+         an.lead_id is not null,
+         li.analysed_at,
+         case
+           when l.entry_date is null then 'null_entry'
+           when private.lead_is_working(l.entry_date, d.last_day, p_at, p_months, p_quiet) then 'working'
+           when private.lead_is_working(l.entry_date, d.last_day, p_at - p_grace, p_months, p_quiet) then 'grace'
+           when p_keep_enrolled and (l.enrolled or l.stage = 'enrolled') then 'enrolled'
+           when u.lead_id is not null then 'user'
+           when j.lead_id is not null then 'job'
+           when t.lead_id is not null then 'open_transcript'
+           when a.lead_id is not null then 'audit'
+         end
+    from ids
+    join private.lead l on l.lead_id = ids.lead_id
+    left join last_call lc on lc.lead_id = l.lead_id
+    left join entered u on u.lead_id = l.lead_id
+    left join jobs j on j.lead_id = l.lead_id
+    left join open_seen t on t.lead_id = l.lead_id
+    left join audits a on a.lead_id = l.lead_id
+    left join analysed an on an.lead_id = l.lead_id
+    left join private.lead_insight li on li.lead_id = l.lead_id
+    cross join lateral (
+      select greatest((l.last_attempt_at at time zone 'Asia/Kolkata')::date,
+                      (lc.at at time zone 'Asia/Kolkata')::date,
+                      l.sale_date) as last_day) d
 $$;
 
 create or replace function worker.clear_retired(p_ids text[])

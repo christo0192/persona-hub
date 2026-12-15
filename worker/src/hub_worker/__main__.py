@@ -285,16 +285,34 @@ def build_archive(settings: Settings, env: Mapping[str, str] | None, writer: Any
     return ArchiveTables(config, writer)
 
 
-def describe_archive(settings: Settings, env: Mapping[str, str] | None) -> str:
-    """`--check`: whether the archive is configured, its mode and limits (no table name). Read only."""
+def describe_archive(settings: Settings, env: Mapping[str, str] | None, db: DbSettings | None = None) -> str:
+    """`--check`: whether the archive is configured, its mode and limits (no table name), and, read
+    from the last mirror night in sync_state (no BigQuery call), whether the snapshot table was
+    found with a table or partition expiration. Read only."""
     from hub_worker.archive.config import load_archive_config
     from hub_worker.retention.settings import archive_check_line, load_archive_settings
 
     try:
         has_object = load_archive_config(settings.private_dir) is not None
-        return archive_check_line(load_archive_settings(env, check_all=True), has_object)
+        line = archive_check_line(load_archive_settings(env, check_all=True), has_object)
     except (ConfigError, PrivateContentError) as e:
         return f"archive: settings invalid ({e})"
+    if db is None:
+        return line
+    try:
+        with connect_from(db) as conn, transaction(conn):
+            row = conn.execute(
+                "select detail -> 'night' ->> 'failed' from worker.sync_state"
+                " where lane = 'housekeeping' and source = 'archive_mirror'"
+            ).fetchone()
+    except psycopg.Error:
+        return line
+    if row is not None and row[0] == "ArchiveExpiring":
+        line += (
+            "; the last night found a table or partition EXPIRATION on the snapshot table: the mirror "
+            "and the removal of analysed leads refuse to run until the owner removes it"
+        )
+    return line
 
 
 def archive_init(
@@ -518,6 +536,10 @@ def restore_lead(
                                                           "promise", "persona_events"))  # fmt: skip
         out(f"restore: restored ({rows}; calls missing {got.get('calls_missing', 0)}; "
             f"{'exact' if got.get('exact') else 'NOT exact'})")  # fmt: skip
+        return 0
+    if result == "partial":
+        out("restore: nothing to do: the lead was restored partly before (its rows are in place; the record "
+            "stays as partial and is replaced when the lead is removed again)")  # fmt: skip
         return 0
     out(f"restore: not restored ({result})")
     return 1
@@ -913,7 +935,7 @@ def main(
             print(describe_dials(env, db))
             print(describe_pod_mapping(sources, db))
         print(describe_retention(env))
-        print(describe_archive(settings, env))
+        print(describe_archive(settings, env, db))
         print(describe_restore(env, sources))
         line, readable = describe_bq_day(sources)
         print(line)

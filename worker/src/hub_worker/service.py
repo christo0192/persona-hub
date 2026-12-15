@@ -1076,7 +1076,13 @@ class Service:
         HUB_RETENTION_ANALYSED_MODE on, then the quiet analysed leads whose current analysis the
         archive provably holds; then the India ids with no lead; dry_run only counts; off does
         nothing."""
-        return run_retention(self.connect, self.facts_settings.retention, reader=self.sources.archive_reader)
+        tables = self.sources.archive
+        return run_retention(
+            self.connect,
+            self.facts_settings.retention,
+            reader=self.sources.archive_reader,
+            archive_check=None if tables is None else tables.expiry_problem,
+        )
 
     def record_housekeeping(
         self, steps: list[tuple[str, Callable[[], object]]]

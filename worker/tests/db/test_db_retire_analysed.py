@@ -8,6 +8,7 @@ and the migration's down file. Every id, code and text is invented."""
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -35,6 +36,7 @@ from hub_worker.sync.facts import run_facts_sync
 from hub_worker.sync.settings import FactsSettings
 from hub_worker.workdays import IST
 
+KEPT = lambda: None  # noqa: E731  # the archive table keeps its rows
 CONFIG = ArchiveConfig("p-proj1.arch.snap_v1", "p-proj1.arch.snap_erased", "p-proj1.arch.snap_latest")
 OPTS = {"months": 2, "quiet": 60, "grace": 7, "keep_enrolled": True}
 ON = RetentionSettings(mode="on", analysed_mode="on")
@@ -254,10 +256,14 @@ def ready_writer() -> FakeArchiveWriter:
     return FakeArchiveWriter(tables={CONFIG.table: shape_of(TABLE), CONFIG.erased: shape_of(ERASED)})
 
 
-def mirror(su, worker_url, reads: FakeArchiveReads | None = None) -> FakeArchiveReads:
-    """The nightly mirror against a fake writer; what it loaded becomes the fake warehouse."""
+def mirror(
+    su, worker_url, reads: FakeArchiveReads | None = None, *, every_lead: bool = False
+) -> FakeArchiveReads:
+    """The nightly mirror against a fake writer; what it loaded becomes the fake warehouse.
+    `every_lead`: the full check visits every analysed lead tonight."""
     writer = ready_writer()
-    run_archive_mirror(_connect(worker_url), MIRROR, ArchiveTables(CONFIG, writer))
+    settings = ArchiveSettings(mode="on", batch=100, sweep_days=1) if every_lead else MIRROR
+    run_archive_mirror(_connect(worker_url), settings, ArchiveTables(CONFIG, writer))
     reads = reads or FakeArchiveReads()
     reads.load(writer.rows(CONFIG.table))
     return reads
@@ -324,9 +330,9 @@ def test_the_round_trip_puts_every_analysis_row_back_exactly(su, wconn, worker_u
     digest, archived_at = mark_of(su)
 
     # the night: proven, removed with its removal record and its text-free exchanges
-    got = run_retention(_connect(worker_url), ON, reader=reads)
+    got = run_retention(_connect(worker_url), ON, reader=reads, archive_check=KEPT)
     assert got["analysed"]["retired"] == 1 and got["analysed"]["proven"] == 1 and got["retired"] == 0
-    assert reads.proof_calls == [([LEAD], [archived_at.astimezone(UTC).date()])]
+    assert reads.proof_calls == [([LEAD], archived_at.astimezone(UTC).date())]  # one day partition
     assert not stored(su)
     kept = record(su)
     assert (
@@ -425,7 +431,9 @@ def test_only_the_latest_version_of_a_call_and_present_calls_are_restored(su, wc
         [f"{LEAD}-C2", LEAD, call_start(LEAD, 2) + timedelta(hours=3)],
     )
     reads = mirror(su, worker_url)
-    assert run_retention(_connect(worker_url), ON, reader=reads)["analysed"]["retired"] == 1
+    assert (
+        run_retention(_connect(worker_url), ON, reader=reads, archive_check=KEPT)["analysed"]["retired"] == 1
+    )
     # it comes back without one of its old calls
     su.execute(
         "insert into private.lead (lead_id, status_bucket, stage, entry_date) values (%s, 'fu',"
@@ -441,15 +449,63 @@ def test_only_the_latest_version_of_a_call_and_present_calls_are_restored(su, wc
     with transaction(wconn):
         assert wconn.execute("select worker.restore_mark_pending(%s)", [[LEAD]]).fetchone()[0] == 1
     out = restore_pending(wconn, reads, RestoreSettings())
-    assert (out["restored"], out["inexact"], out["calls_missing"]) == (1, 1, 1)
+    assert (out["restored"], out["partial"], out["calls_missing"]) == (1, 1, 1)
     versions = su.execute(
         "select call_id, version from private.call_analysis where lead_id = %s order by 1", [LEAD]
     ).fetchall()
     assert versions == [(f"{LEAD}-C1", 1), (f"{LEAD}-C2", 2)]
+    # not exact: the record stays, partial, with what was left out; never re-tried, not counted twice
+    kept = record(su)
+    assert (kept["restore_state"], kept["restore_calls_missing"], kept["restore_events_skipped"]) == (
+        "partial",
+        1,
+        0,
+    )
+    assert restore_pending(wconn, reads, RestoreSettings())["asked"] == 0
+    assert restore_one(wconn, reads, LEAD) == {"result": "partial"}
+    with transaction(wconn):
+        counts = wconn.execute("select worker.retired_counts(false)").fetchone()[0]
+        listed = wconn.execute("select count(*) from worker.retired_persona_counts()").fetchone()[0]
+    assert counts["partial"] == 1 and listed == 0  # a stored lead counts from its live rows only
     # the mark is the archived one, so the next mirror sends the lead again (its document changed)
     with transaction(wconn):
         stale = wconn.execute("select current from worker.retire_check(%s)", [[LEAD]]).fetchone()[0]
     assert stale is False
+    # removed again later with a new proof: the partial record is replaced normally
+    su.execute(
+        "update private.lead set entry_date = %s, last_attempt_at = %s where lead_id = %s",
+        [TODAY - 400 * DAY, T0 - 300 * DAY, LEAD],
+    )
+    reads = mirror(su, worker_url, reads, every_lead=True)
+    got = run_retention(_connect(worker_url), ON, reader=reads, archive_check=KEPT)["analysed"]
+    assert got["retired"] == 1 and record(su)["restore_state"] is None
+    assert (
+        record(su)["restore_calls_missing"] is None
+        and record(su)["content_digest"] == reads.rows[-1]["content_digest"]
+    )
+
+
+def test_a_call_moved_on_by_a_newer_transcript_is_left_and_the_restore_is_partial(su, wconn, worker_url):
+    reads = _retired(su, worker_url)
+    _back(su, wconn)
+    # before the restore, a newer transcript of call 2 was queued (as the poller or a job would)
+    su.execute(
+        "update private.call set transcript_id = 'T-RA-NEWER', transcript_source = 'bq_transcript',"
+        " analysis_state = 'analysing' where call_id = %s",
+        [f"{LEAD}-C2"],
+    )
+    out = restore_pending(wconn, reads, RestoreSettings())
+    assert (out["restored"], out["partial"], out["calls_kept"]) == (1, 1, 1)
+    calls = su.execute(
+        "select call_id, transcript_id, analysis_state from private.call where lead_id = %s order by 1",
+        [LEAD],
+    ).fetchall()
+    assert calls == [
+        (f"{LEAD}-C1", f"{LEAD}-TX1", "ready"),
+        (f"{LEAD}-C2", "T-RA-NEWER", "analysing"),
+        (f"{LEAD}-C3", f"{LEAD}-TX3", "ready"),
+    ]
+    assert record(su)["restore_state"] == "partial"
 
 
 # ------------------------------------------------------------------ guards on the delete
@@ -465,7 +521,7 @@ def test_a_changed_document_a_bad_proof_or_no_mark_is_never_deleted(su, wconn, w
             r["doc_json"] = r["doc_json"].replace("I feel stuck", "I feel fine")
     # never mirrored
     su.execute("delete from private.lead_archive_mark where lead_id = 'T-RA-0004'")
-    got = run_retention(_connect(worker_url), ON, reader=reads)["analysed"]
+    got = run_retention(_connect(worker_url), ON, reader=reads, archive_check=KEPT)["analysed"]
     assert (got["retired"], got["proven"], got["changed"], got["unproven"], got["unmarked"]) == (
         1,
         1,
@@ -561,12 +617,12 @@ def test_the_modes_and_the_hold_flag(su, wconn, worker_url):
     assert (blind["analysed"]["proof"], blind["analysed"]["unproven"]) == ("not configured", 1)
     # an allowance used up stops the analysed part for the night, nothing deleted
     reads.fail = TotalBytesCapExceeded("archive allowance used up")
-    got = run_retention(_connect(worker_url), ON, reader=reads)["analysed"]
+    got = run_retention(_connect(worker_url), ON, reader=reads, archive_check=KEPT)["analysed"]
     assert (got["stopped"], got["retired"]) == ("bq_day_spent", 0) and stored(su)
     su.execute("update private.app_flag set value = 'true' where name = 'retention_hold'")
     got = retire_analysed(wconn, [LEAD], [{"lead_id": LEAD, "digest": mark_of(su)[0]}])
     assert got == {"held": True, "asked": 1, "retired": 0} and stored(su)
-    got = run_retention(_connect(worker_url), ON, reader=reads)
+    got = run_retention(_connect(worker_url), ON, reader=reads, archive_check=KEPT)
     assert got["held"] is True and got["analysed"]["retired"] == 0 and stored(su)
     row = su.execute(
         "select detail from private.sync_state where lane = 'housekeeping' and source = 'retention'"
@@ -578,7 +634,9 @@ def test_the_modes_and_the_hold_flag(su, wconn, worker_url):
 def _retired(su, worker_url, lead_id: str = LEAD) -> FakeArchiveReads:
     analysed_lead(su, lead_id)
     reads = mirror(su, worker_url)
-    assert run_retention(_connect(worker_url), ON, reader=reads)["analysed"]["retired"] == 1
+    assert (
+        run_retention(_connect(worker_url), ON, reader=reads, archive_check=KEPT)["analysed"]["retired"] == 1
+    )
     return reads
 
 
@@ -655,41 +713,44 @@ def test_a_tampered_row_and_a_newer_schema_fail_before_anything_is_written(su, w
     su.execute("update private.lead_retired set restore_state = 'pending', restore_error = null")
     reads.rows[0]["doc_json"] = original
     reads.rows[0]["content_digest"] = "f" * 64
-    assert restore_pending(wconn, reads, RestoreSettings())["failed"] == {"digest_mismatch": 1}
+    # the fetch asks for exactly the (lead, digest) the record points to: a row of another digest is
+    # not that row
+    assert restore_pending(wconn, reads, RestoreSettings())["failed"] == {"archive_row_missing": 1}
     assert su.execute("select count(*) from private.lead_item where lead_id = %s", [LEAD]).fetchone()[0] == 0
 
 
-def test_the_database_refuses_a_document_that_is_not_the_records(su, wconn, worker_url):
-    _retired(su, worker_url)
+def test_the_database_checks_the_texts_digest_before_it_parses_it(su, wconn, worker_url):
+    reads = _retired(su, worker_url)
     _back(su, wconn)
-    digest = record(su)["content_digest"]
+    text = reads.rows[0]["doc_json"]
 
-    def call(doc, dig=digest):
+    def call(lead_id, doc_text):
         with transaction(wconn):
             return wconn.execute(
-                "select worker.restore_lead_analysis(%s, %s, %s)", [LEAD, Jsonb(doc), dig]
+                "select worker.restore_lead_analysis(%s, %s)", [lead_id, doc_text]
             ).fetchone()[0]
 
-    base = {
-        "lead_id": LEAD,
-        "schema_version": 1,
-        "calls": [],
-        "items": [],
-        "exchanges": [],
-        "factors": [],
-        "promises": [],
-        "persona_events": [],
+    # the text must hash to the record's digest: one changed character is refused, nothing parsed
+    assert call(LEAD, text.replace("I feel stuck", "I feel great")) == {
+        "restored": False,
+        "error": "digest_mismatch",
     }
-    assert call({**base, "lead_id": "T-RA-OTHER"}) == {"restored": False, "error": "bad_doc"}
-    assert call({**base, "schema_version": 2}) == {"restored": False, "error": "bad_doc"}
-    assert call(base, "a" * 64) == {"restored": False, "error": "digest_mismatch"}
-    su.execute("update private.lead_retired set restore_state = null, restore_asked_at = null")
-    assert call(base) == {"restored": False, "error": "not_pending"}
-    with transaction(wconn):
-        assert wconn.execute(
-            "select worker.restore_lead_analysis('T-RA-NONE', %s, %s)",
-            [Jsonb({**base, "lead_id": "T-RA-NONE"}), digest],
-        ).fetchone()[0] == {"restored": False, "error": "no_record"}
+    assert call(LEAD, "not json at all") == {"restored": False, "error": "digest_mismatch"}
+    # a text that does hash to the record's digest but is not this lead's document
+    other = text.replace(LEAD, "T-RA-OTHER")
+    su.execute(
+        "update private.lead_retired set content_digest = %s where lead_id = %s",
+        [hashlib.sha256(other.encode()).hexdigest(), LEAD],
+    )
+    assert call(LEAD, other) == {"restored": False, "error": "bad_doc"}
+    su.execute(
+        "update private.lead_retired set content_digest = %s, restore_state = null,"
+        " restore_asked_at = null where lead_id = %s",
+        [hashlib.sha256(text.encode()).hexdigest(), LEAD],
+    )
+    assert call(LEAD, text) == {"restored": False, "error": "not_pending"}
+    assert call("T-RA-NONE", text) == {"restored": False, "error": "no_record"}
+    assert su.execute("select count(*) from private.lead_item where lead_id = %s", [LEAD]).fetchone()[0] == 0
 
 
 def test_the_wait_expires_and_releases_the_transcripts(su, wconn, worker_url):
@@ -755,7 +816,7 @@ def test_the_prune_asks_for_the_restore_of_a_lead_stored_by_another_path(su, wco
     assert record(su)["restore_state"] == "pending"
 
 
-def test_a_lead_removed_again_before_its_restore_keeps_its_analysed_record(su, wconn, worker_url):
+def test_a_pending_or_failed_record_keeps_its_lead_and_is_never_overwritten(su, wconn, worker_url):
     _retired(su, worker_url)
     su.execute(
         "insert into private.lead (lead_id, status_bucket, stage, entry_date, last_attempt_at)"
@@ -764,11 +825,33 @@ def test_a_lead_removed_again_before_its_restore_keeps_its_analysed_record(su, w
     )
     with transaction(wconn):
         wconn.execute("select worker.restore_mark_pending(%s)", [[LEAD]])
-    with transaction(wconn):
-        got = wconn.execute("select worker.retire_leads(%s, %s)", [[LEAD], Jsonb(OPTS)]).fetchone()[0]
-    assert got["retired"] == 1 and not stored(su)
-    kept = record(su)
-    assert kept["content_digest"] is not None and kept["restore_state"] is None and kept["restore_tries"] == 0
+    before = record(su)
+    for state in ("pending", "failed"):
+        su.execute(
+            "update private.lead_retired set restore_state = %s, restore_error = %s where lead_id = %s",
+            [state, None if state == "pending" else "wait_expired", LEAD],
+        )
+        with transaction(wconn):
+            got = wconn.execute("select worker.retire_leads(%s, %s)", [[LEAD], Jsonb(OPTS)]).fetchone()[0]
+            preview = wconn.execute("select worker.retention_preview(%s, %s)", [[], Jsonb(OPTS)]).fetchone()[
+                0
+            ]
+            listed = wconn.execute(
+                "select count(*) from worker.retention_candidates(false, 10, %s)", [Jsonb(OPTS)]
+            ).fetchone()[0]
+        assert (got["retired"], got["kept"], listed) == (0, 1, 0) and stored(su)
+        assert preview["kept"] == {"restore": 1}
+        assert (
+            record(su)["content_digest"] == before["content_digest"] and record(su)["restore_state"] == state
+        )
+    # the analysed path keeps it too, even with a proof for its digest
+    su.execute(
+        "insert into private.lead_item (item_id, lead_id, kind, method) values ('T-RA-NEW', %s,"
+        " 'question', 'read')",
+        [LEAD],
+    )
+    got = retire_analysed(wconn, [LEAD], [{"lead_id": LEAD, "digest": before["content_digest"]}])
+    assert (got["retired"], got["kept"]) == (0, 1) and record(su)["restore_state"] == "failed"
 
 
 # ------------------------------------------------------------------ erasure, reach, the down file
@@ -815,7 +898,7 @@ def test_the_down_file_refuses_while_analysed_records_exist_and_round_trips(su, 
         )
 
     up = present()
-    assert up == ("private.retired_exchange", 3, 18)
+    assert up == ("private.retired_exchange", 3, 20)
     down = (SUPABASE / "migrations_down" / MIGRATION).read_text(encoding="utf-8")
     with su.transaction(force_rollback=True):
         su.execute(down)
@@ -826,3 +909,217 @@ def test_the_down_file_refuses_while_analysed_records_exist_and_round_trips(su, 
     with pytest.raises(errors.ObjectNotInPrerequisiteState), su.transaction(force_rollback=True):
         su.execute(down)
     assert present() == up
+
+
+# ------------------------------------------------------------------ writes racing the delete
+PAUSE_S = 2
+
+
+def _pause_inside_the_delete(su) -> None:
+    """A pause between the checks and the delete of `worker.retire_analysed`: it fires when the
+    removal record is written, after every lock and check of the call."""
+    su.execute(
+        "create or replace function public.t_retire_pause() returns trigger language plpgsql as"
+        f" $$ begin perform pg_sleep({PAUSE_S}); return new; end $$"
+    )
+    su.execute(
+        "create trigger t_retire_pause before insert on private.lead_retired"
+        " for each row execute function public.t_retire_pause()"
+    )
+
+
+def _no_pause(su) -> None:
+    su.execute("drop trigger if exists t_retire_pause on private.lead_retired")
+    su.execute("drop function if exists public.t_retire_pause()")
+
+
+WRITES = {
+    # a user marks a promise (as api.mark_promise does: no lock on the lead)
+    "promise_mark": (
+        "insert into private.promise_mark (lead_id, promise_key, marked_by, mark)"
+        " values ('T-RA-0001', 'K1', '00000000-0000-0000-0000-00000000000d', 'sent')"
+    ),
+    # the card is rewritten (as an analysis or an import does)
+    "card": 'update private.lead_insight set card = \'{"summary": "rewritten"}\' where lead_id ='
+    " 'T-RA-0001'",
+    # a call gets a new transcript (as the queue does)
+    "transcript": "update private.call set transcript_id = 'T-RA-TXN' where call_id = 'T-RA-0001-C1'",
+}
+
+
+def test_a_write_racing_the_delete_waits_and_then_fails_cleanly(su, wconn, worker_url, hub_db):
+    import threading
+    import time
+
+    import psycopg
+
+    analysed_lead(su, LEAD)
+    mirror(su, worker_url)
+    digest = mark_of(su)[0]
+    outcome: dict[str, object] = {}
+    _pause_inside_the_delete(su)
+    try:
+
+        def retire() -> None:
+            outcome["retire"] = retire_analysed(wconn, [LEAD], [{"lead_id": LEAD, "digest": digest}])
+
+        def write(name: str, sql: str) -> None:
+            with psycopg.connect(hub_db[0], autocommit=True) as other:
+                other.execute("set statement_timeout = '20s'")
+                started = time.monotonic()
+                try:
+                    cur = other.execute(sql)
+                    outcome[name] = ("rows", cur.rowcount, time.monotonic() - started)
+                except psycopg.Error as exc:
+                    outcome[name] = (type(exc).__name__, None, time.monotonic() - started)
+
+        deleting = threading.Thread(target=retire)
+        deleting.start()
+        time.sleep(PAUSE_S / 3)  # inside the pause: every lock is held, every check done
+        writers = [threading.Thread(target=write, args=item) for item in WRITES.items()]
+        for w in writers:
+            w.start()
+        for t in (deleting, *writers):
+            t.join(30)
+    finally:
+        _no_pause(su)
+    assert outcome["retire"]["retired"] == 1 and not stored(su)
+    # each write waited for the delete, then found nothing to change: nothing unarchived was lost
+    kind, _, waited = outcome["promise_mark"]
+    assert kind == "ForeignKeyViolation" and waited >= PAUSE_S / 3
+    for name in ("card", "transcript"):
+        assert outcome[name][:2] == ("rows", 0) and outcome[name][2] >= PAUSE_S / 3, name
+    assert su.execute("select count(*) from private.promise_mark").fetchone()[0] == 0
+
+
+def test_a_row_another_transaction_holds_keeps_the_lead(su, wconn, worker_url, hub_db):
+    import psycopg
+
+    analysed_lead(su, LEAD)
+    mirror(su, worker_url)
+    digest = mark_of(su)[0]
+    for name, sql in WRITES.items():
+        other = psycopg.connect(hub_db[0])  # a write in flight: its row is locked until it ends
+        try:
+            other.execute(sql)
+            got = retire_analysed(wconn, [LEAD], [{"lead_id": LEAD, "digest": digest}])
+            assert (got["retired"], got["locked_elsewhere"]) == (0, 1), name
+        finally:
+            other.rollback()
+            other.close()
+    assert stored(su)
+    assert retire_analysed(wconn, [LEAD], [{"lead_id": LEAD, "digest": digest}])["retired"] == 1
+
+
+# ------------------------------------------------------------------ archive reads at scale
+def _many_retired(su, worker_url, leads: list[str]) -> FakeArchiveReads:
+    for lead in leads:
+        analysed_lead(su, lead)
+    reads = mirror(su, worker_url)
+    assert run_retention(_connect(worker_url), ON, reader=reads, archive_check=KEPT)["analysed"][
+        "retired"
+    ] == len(leads)
+    return reads
+
+
+def _back_many(su, wconn, leads: list[str]) -> None:
+    for lead in leads:
+        _back(su, wconn, lead)
+
+
+def test_restore_reads_one_day_at_a_time_and_splits_a_read_too_large(su, wconn, worker_url):
+    leads = ["T-RA-0001", "T-RA-0002", "T-RA-0003", "T-RA-0004"]
+    reads = _many_retired(su, worker_url, leads)
+    _back_many(su, wconn, leads)
+    # their marks on two different days
+    for r in reads.rows:
+        if r["lead_id"] in ("T-RA-0003", "T-RA-0004"):
+            r["archived_at"] -= timedelta(days=40)
+    su.execute(
+        "update private.lead_retired set archived_at = archived_at - interval '40 days'"
+        " where lead_id in ('T-RA-0003', 'T-RA-0004')"
+    )
+    reads.max_ids = 1  # every read of more than one lead is refused for size
+    out = restore_pending(wconn, reads, RestoreSettings())
+    assert out["restored"] == 4 and out["failed"] == {}
+    days = {day for _ids, day in reads.fetch_calls}
+    assert len(days) == 2 and all(len(ids) <= 2 for ids, _ in reads.fetch_calls)
+    assert all(day in days for _ids, day in reads.fetch_calls)  # one partition per read
+
+
+def test_a_lead_whose_own_read_is_too_large_is_set_aside(su, wconn, worker_url):
+    reads = _retired(su, worker_url)
+    _back(su, wconn)
+    reads.max_ids = 0
+    out = restore_pending(wconn, reads, RestoreSettings())
+    assert out["failed"] == {"read_too_large": 1} and record(su)["restore_error"] == "read_too_large"
+
+
+def test_read_errors_are_bounded_and_a_failing_lead_never_blocks_the_others(su, wconn, worker_url):
+    from hub_worker.archive.restore import READ_TRIES
+
+    leads = ["T-RA-0001", "T-RA-0002"]
+    reads = _many_retired(su, worker_url, leads)
+    _back_many(su, wconn, leads)
+    su.execute("update private.lead_retired set restore_tries = 3 where lead_id = 'T-RA-0001'")
+    # the queue: fewest tries first, then oldest asked
+    with transaction(wconn):
+        first = wconn.execute("select lead_id from worker.restore_pending_list(1)").fetchone()[0]
+    assert first == "T-RA-0002"
+    # the allowance: the leads wait, no try is counted
+    reads.fail = TotalBytesCapExceeded("archive allowance used up (invented)")
+    out = restore_pending(wconn, reads, RestoreSettings())
+    assert out["stopped"] == "bq_day_spent" and record(su, "T-RA-0002")["restore_tries"] == 0
+    # any other read error: one try each, and a lead fails after READ_TRIES of them
+    reads.fail_always = RuntimeError("the warehouse did not answer (invented)")
+    for _ in range(READ_TRIES):
+        restore_pending(wconn, reads, RestoreSettings())
+    assert record(su, "T-RA-0001")["restore_state"] == "failed"
+    assert record(su, "T-RA-0001")["restore_error"] == "read_error"
+    assert record(su, "T-RA-0002")["restore_state"] == "failed"
+    assert record(su, "T-RA-0002")["restore_tries"] == READ_TRIES - 1
+
+
+# ------------------------------------------------------------------ the night keeps going
+def test_a_proof_read_error_does_not_fail_the_night_and_the_prune_still_runs(su, wconn, worker_url):
+    analysed_lead(su, LEAD)
+    reads = mirror(su, worker_url)
+    su.execute(
+        "insert into private.india_lead_id (lead_id, in_working_set, seen_at) values ('T-RA-ORPHAN',"
+        " false, now())"
+    )
+    reads.fail = RuntimeError("a query error (invented)")
+    got = run_retention(_connect(worker_url), ON, reader=reads, archive_check=KEPT)
+    assert got["analysed"]["proof_errors"] == {"RuntimeError": 1} and got["analysed"]["unproven"] == 1
+    assert got["orphan_india_ids_deleted"] == 1 and stored(su)
+    # the next night it goes
+    assert (
+        run_retention(_connect(worker_url), ON, reader=reads, archive_check=KEPT)["analysed"]["retired"] == 1
+    )
+
+
+def test_an_expiring_archive_table_stops_the_analysed_removal(su, wconn, worker_url):
+    analysed_lead(su, LEAD)
+    reads = mirror(su, worker_url)
+    writer = ready_writer()
+    writer.expiring[CONFIG.table] = "partition expiration"
+    tables = ArchiveTables(CONFIG, writer)
+    got = run_retention(_connect(worker_url), ON, reader=reads, archive_check=tables.expiry_problem)
+    assert (got["analysed"]["stopped"], got["analysed"]["retired"]) == ("archive_expiring", 0)
+    assert reads.proof_calls == [] and stored(su)
+    got = run_retention(_connect(worker_url), ON, reader=reads)  # no way to check: nothing removed either
+    assert (got["analysed"]["stopped"], got["analysed"]["retired"]) == ("archive_unchecked", 0)
+    # the dry run still counts
+    dry = run_retention(
+        _connect(worker_url),
+        RetentionSettings(analysed_mode="dry_run"),
+        reader=reads,
+        archive_check=tables.expiry_problem,
+    )
+    assert dry["analysed"]["proven"] == 1
+    # and the mirror refuses to send
+    from hub_worker.archive.writer import ArchiveExpiring
+
+    with pytest.raises(ArchiveExpiring):
+        run_archive_mirror(_connect(worker_url), MIRROR, tables)
+    assert writer.loads == []

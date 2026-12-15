@@ -1,7 +1,8 @@
 """The nightly persona and approach figures count leads removed with their analysis through their
-removal records, so the figures are the same before and after removing an invented cohort, and the
-same again after one of them comes back and is restored (never counted twice). Real Postgres, role
-hub_worker, a fake warehouse; every id, code and text is invented."""
+removal records while their leads are not stored, so the figures are the same before and after
+removing an invented cohort, and the same again after one of them comes back and is restored (a
+lead that is back counts from its live rows only: never twice, never from a frozen record). Real
+Postgres, role hub_worker, a fake warehouse; every id, code and text is invented."""
 
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from hub_worker.retention.step import run_retention
 from hub_worker.stats import write_approach_stats, write_persona_stats
 from hub_worker.workdays import IST
 
+KEPT = lambda: None  # noqa: E731  # the archive table keeps its rows
 CONFIG = ArchiveConfig("p-proj1.arch.snap_v1", "p-proj1.arch.snap_erased", "p-proj1.arch.snap_latest")
 PIDS = ("P71", "P72")
 NEW = "per_call_test"
@@ -219,7 +221,7 @@ def test_the_figures_are_the_same_before_and_after_a_cohort_leaves_and_after_one
     reads = FakeArchiveReads()
     reads.load(writer.rows(CONFIG.table))
     settings = RetentionSettings(mode="on", analysed_mode="on", keep_enrolled=False)
-    got = run_retention(_connect(worker_url), settings, reader=reads)
+    got = run_retention(_connect(worker_url), settings, reader=reads, archive_check=KEPT)
     assert got["analysed"]["retired"] == len(COHORT)
     assert su.execute("select count(*) from private.lead where lead_id like 'T-ST-0%'").fetchone()[0] == 0
     assert figures(su, wconn) == before
@@ -237,7 +239,9 @@ def test_the_figures_are_the_same_before_and_after_a_cohort_leaves_and_after_one
     )
     with transaction(wconn):
         wconn.execute("select worker.restore_mark_pending(%s)", [["T-ST-02"]])
-    assert figures(su, wconn) == before  # pending: still counted from its record
+    # while it is back but not restored, it counts nowhere: never twice, never from a frozen record
+    pending = figures(su, wconn)[0]["P71"]
+    assert (pending["leads"], pending["enrolled"]) == (3, 0)
     assert restore_pending(wconn, reads, RestoreSettings())["restored"] == 1
     assert figures(su, wconn) == before
 
@@ -252,7 +256,12 @@ def test_erased_leads_leave_the_figures(su, wconn, worker_url):
     )
     reads = FakeArchiveReads()
     reads.load(writer.rows(CONFIG.table))
-    run_retention(_connect(worker_url), RetentionSettings(mode="on", analysed_mode="on"), reader=reads)
+    run_retention(
+        _connect(worker_url),
+        RetentionSettings(mode="on", analysed_mode="on"),
+        reader=reads,
+        archive_check=KEPT,
+    )
     assert figures(su, wconn)[0]["P71"]["leads"] == 1
     su.execute("insert into private.erasure_suppression (lead_id, requested_by) values ('T-ST-01', 'ops')")
     assert figures(su, wconn)[0]["P71"]["leads"] == 0  # the trigger deleted its record

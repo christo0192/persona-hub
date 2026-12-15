@@ -8,13 +8,20 @@
 --         document text the warehouse holds and the database's own digest of that document;
 --     removed, enrolled, prior_customer, sale_date, persona_code, persona_suggested, persona_method
 --         what the nightly persona and approach figures need, frozen at removal (no text);
---     restore_state (null, pending, failed), restore_asked_at, restore_tries, restore_error,
---     restore_failed_at   the restore of a lead that came back.
+--     restore_state (null, pending, failed, partial), restore_asked_at, restore_tries,
+--     restore_error, restore_failed_at, restore_calls_missing, restore_events_skipped   the restore
+--     of a lead that came back. partial: restored, but not exactly (calls missing, events skipped);
+--     the record is kept with what was left out, never re-tried, and replaced when the lead is
+--     removed again with a new proof. A lead whose record is pending or failed is kept by the
+--     retention rule (keep reason `restore`), so such a record is never overwritten or reset.
 --
---   private.retired_exchange (exchange_id, lead_id, objection_theme, approach_code, outcome,
+--   private.retired_exchange (lead_id, exchange_id, objection_theme, approach_code, outcome,
 --       has_reply, before_sale, raised_at)
 --       The removed lead's objection exchanges WITHOUT any text, for the approach figures. Cascades
 --       with its removal record. RLS on, no policy, no grant.
+--
+--   private.retention_scan gains the keep reason `restore` (first): the lead has a removal record
+--   whose restore is pending or failed.
 --
 --   worker.retire_check(p_ids text[]) returns table (lead_id, archived_at, content_digest, current)
 --       For each given stored lead (at most 2000): its archive mark (null when none) and whether the
@@ -24,14 +31,22 @@
 --   worker.retire_analysed(p_ids text[], p_proofs jsonb, p_opts jsonb) returns jsonb
 --       Deletes one batch (at most 2000) of quiet ANALYSED leads in the caller's transaction, the
 --       one path that deletes analysed rows: lock_timeout 5 s, the retention advisory lock, the hold
---       flag, the lead rows locked FOR UPDATE SKIP LOCKED, the rule and every keep reason checked
---       again on the locked rows, then, for each lead, all of: a proof entry
---       ({lead_id, digest}, the digest the warehouse row hashes to) equal to the mark's
---       content_digest, and the mark's database digest equal to the digest of the lead's document
---       NOW. Only a lead that passes both in this call is removed: its removal record (with the
---       mark and the figures), its text-free exchanges, its India id and the lead itself (its rows
---       cascade). Leads not proven, changed since their mark, kept, or without analysis are counted
---       and left. Counts only.
+--       flag, the lead rows locked FOR UPDATE SKIP LOCKED, then EVERY existing row of the tables the
+--       document is built from and of the archive mark (lead_insight, lead_persona, call,
+--       call_analysis, lead_item, objection_exchange, advisor_factor, promise, promise_mark, the
+--       persona-change activity_event rows, lead_archive_mark) locked FOR UPDATE SKIP LOCKED; a lead
+--       with any such row held by another transaction is left (locked_elsewhere). From then on no
+--       write can change the document before this transaction ends: an update or delete of a
+--       locked row waits and then finds it gone; an insert into a table keyed to the lead (and so
+--       a chat question or a call-list tick) waits on the lead row, and a promise mark on its
+--       promise row, and then fails its foreign key. Only after those locks are the rule and every
+--       keep reason checked again, and then, for each lead, all of: a proof entry ({lead_id,
+--       digest}, the digest the warehouse row hashes to) equal to the mark's content_digest, and the
+--       mark's database digest equal to the digest of the lead's document NOW. The statement that
+--       writes the removal record and the delete itself each assert that last equality again (a
+--       mismatch at the delete raises serialization_failure: nothing of the batch stays). Leads not
+--       proven, changed since their mark, kept, or without analysis are counted and left. Counts
+--       only.
 --
 --   worker.restore_mark_pending(p_ids text[]) returns integer
 --       The facts sync, in its write transaction, for the leads it stored again: an analysed removal
@@ -39,31 +54,37 @@
 --
 --   worker.restore_pending_list(p_limit integer) returns table (lead_id, archived_at,
 --       content_digest, restore_tries, restore_asked_at)
---       The pending restores of stored leads, oldest asked first, at most p_limit (1 to 1000).
+--       The pending restores of stored leads, fewest tries first, then oldest asked, at most p_limit
+--       (1 to 1000): a lead that keeps failing never blocks the others.
 --
 --   worker.restore_record(p_lead_id text) returns table (lead_id, archived_at, content_digest,
 --       restore_state)
---       The record of one stored lead whose restore is pending or failed (the manual command).
+--       The record of one stored lead whose restore is pending, failed or partial (the manual
+--       command; it does nothing for a partial one).
 --
 --   worker.restore_pending_among(p_ids text[]) returns setof text
 --       The given ids (at most 10000) with a pending restore: the poller holds their transcripts.
 --
---   worker.restore_lead_analysis(p_lead_id text, p_doc jsonb, p_digest text) returns jsonb
---       Puts one lead's archived analysis back, atomically, under the retention advisory lock. It
---       refuses, writing nothing ({restored: false, error}), when the lead has no analysed record
---       (no_record), its restore is neither pending nor failed (not_pending), the digest is not the
---       record's (digest_mismatch), the document is not this lead's version 1 document (bad_doc), the
---       lead is not stored (lead_missing) or under erasure (erased), or the lead already has any
---       analysis row (conflict). Otherwise it inserts lead_insight, lead_persona, the latest
---       call_analysis of each call that has a call row of this lead (the others are counted
---       calls_missing; the lead_signal trigger runs as for a new analysis), sets those calls'
---       transcript id (when archived), transcript source and ready state, inserts lead_item,
---       objection_exchange, advisor_factor, promise and the persona-change events, writes the
---       archive mark back (the record's), deletes the record with its text-free exchanges and
---       returns counts per table and `exact`: the restored document's database digest equals the
---       one at removal. Not restorable, on purpose: older call_analysis versions, the card history,
---       a promise mark (who marked it is not archived: counted marks_dropped; a lead with a mark is
---       never removed), and the event's actor (never set by the analysis).
+--   worker.restore_lead_analysis(p_lead_id text, p_text text) returns jsonb
+--       Puts one lead's archived analysis back, atomically, under the retention advisory lock, from
+--       the canonical document text: its SHA-256 must equal the record's content digest
+--       (digest_mismatch), checked before the text is parsed. It refuses, writing nothing
+--       ({restored: false, error}), when the lead has no analysed record (no_record), its restore is
+--       neither pending nor failed (not_pending), the document does not name this lead or lacks its
+--       arrays (bad_doc; the schema version is the worker's to check), the lead is not stored
+--       (lead_missing) or under erasure (erased), or the lead already has any analysis row
+--       (conflict). Otherwise it inserts lead_insight, lead_persona, the latest call_analysis of each
+--       call that has a call row of this lead (the others are counted calls_missing; the lead_signal
+--       trigger runs as for a new analysis), sets a call's transcript id, transcript source and ready
+--       state only when the call holds no other transcript and is still logged or waiting for one,
+--       or already holds the archived transcript (anything newer is left: calls_kept), inserts
+--       lead_item, objection_exchange, advisor_factor, promise and the persona-change events, writes
+--       the archive mark back (the record's) and returns counts per table and `exact`: the restored
+--       document's database digest equals the one at removal. Exact: the record and its text-free
+--       exchanges are deleted. Not exact: the record stays as `partial` with what was left out.
+--       Not restorable, on purpose: older call_analysis versions, the card history, a promise mark
+--       (who marked it is not archived: counted marks_dropped; a lead with a mark is never
+--       removed), and the event's actor (never set by the analysis).
 --
 --   worker.restore_result(p_lead_id text, p_state text, p_error text) returns boolean
 --       pending: one more try counted (a read error or no allowance; restore_error says why);
@@ -78,18 +99,20 @@
 --   worker.retired_units(p_mature date) returns table (lead_id, persona_code, objection_theme,
 --       approach_code, exchange_id, raised_on, sale_date, outcome, has_reply)
 --       The removed leads' share of the nightly persona and approach figures, in the shape the live
---       queries give (records not under erasure, not removed, and whose lead has no live persona row
---       or exchange rows respectively), so the figures are the same before and after a removal.
+--       queries give (records not under erasure, not removed, and only of leads not stored: a lead
+--       that is back counts from its live rows or not at all, never twice and never frozen), so the
+--       figures are the same before and after a removal.
 --
 --   worker.retired_counts(p_lag boolean) returns jsonb
 --       Counts for Ops and the monitor: records, analysed records, pending, pending for over 6 h,
---       failed, failed today (IST) by reason, failed for a missing archive row; with p_lag (the
---       nightly step only) also the mirror lag: analysed leads without an archive mark, and marked
---       leads changed since their mark.
+--       failed, partial, failed today (IST) by reason, failed for a missing archive row; with p_lag
+--       (the nightly step only) also the mirror lag: analysed leads without an archive mark, and
+--       marked leads changed since their mark.
 --
 --   Changed from 20261222002900_lead_retention:
---     worker.retire_leads   a lead removed again without analysis keeps its analysed record (the
---                           archive still holds that analysis), its restore state cleared;
+--     private.retention_scan  the keep reason `restore` (above); worker.retire_leads, unchanged,
+--                           therefore never touches a record whose restore is pending or failed,
+--                           and keeps any other record as it is (on conflict do nothing);
 --     worker.clear_retired  deletes only records without analysis: an analysed record is resolved
 --                           by the restore, never by the facts sync;
 --     worker.prune_india_ids  an analysed record of a stored lead is never deleted: one stored again
@@ -115,11 +138,13 @@ alter table private.lead_retired
   add column persona_code      text check (persona_code ~ '^(P[0-9]{2}|PROV|NCP|LOG|NMP|INSUF)$'),
   add column persona_suggested text check (persona_suggested ~ '^P[0-9]{2}$'),
   add column persona_method    text check (persona_method ~ '^[a-z0-9_]{1,64}$'),
-  add column restore_state     text check (restore_state in ('pending', 'failed')),
+  add column restore_state     text check (restore_state in ('pending', 'failed', 'partial')),
   add column restore_asked_at  timestamptz,
   add column restore_tries     integer not null default 0 check (restore_tries >= 0),
   add column restore_error     text check (restore_error ~ '^[a-z_]{1,40}$'),
   add column restore_failed_at timestamptz,
+  add column restore_calls_missing  integer check (restore_calls_missing >= 0),
+  add column restore_events_skipped integer check (restore_events_skipped >= 0),
   add constraint lead_retired_analysed_whole check (
     case when content_digest is null
          then archived_at is null and db_digest is null and removed is null and enrolled is null
@@ -138,16 +163,16 @@ comment on table private.lead_retired is
   'functions.';
 
 create table private.retired_exchange (
-  exchange_id     text primary key check (exchange_id ~ '^[A-Za-z0-9_.:-]{1,120}$'),
   lead_id         text not null references private.lead_retired (lead_id) on delete cascade,
+  exchange_id     text not null check (exchange_id ~ '^[A-Za-z0-9_.:-]{1,120}$'),
   objection_theme text not null check (objection_theme ~ '^[A-Z][A-Z0-9_]{1,31}$'),
   approach_code   text check (approach_code ~ '^[A-Z][A-Z0-9_]{1,31}$'),
   outcome         text check (outcome in ('advanced', 'pushback', 'neutral', 'unanswered')),
   has_reply       boolean not null,
   before_sale     boolean,
-  raised_at       timestamptz
+  raised_at       timestamptz,
+  primary key (lead_id, exchange_id)
 );
-create index retired_exchange_lead_id_idx on private.retired_exchange (lead_id);
 alter table private.retired_exchange enable row level security;
 revoke all on private.retired_exchange from public, anon, authenticated, service_role;
 
@@ -175,6 +200,90 @@ revoke all on function private.retired_erase() from public, anon, authenticated,
 create trigger lead_retired_erased
   after insert on private.erasure_suppression
   for each row execute function private.retired_erase();
+
+-- ---------------------------------------------------------------------------
+-- private.retention_scan: the keep reason `restore` added (first)
+-- ---------------------------------------------------------------------------
+create or replace function private.retention_scan(
+  p_ids text[], p_at date, p_months integer, p_quiet integer, p_grace integer, p_keep_enrolled boolean)
+returns table (lead_id text, entry_date date, analysed boolean, analysed_at timestamptz, keep_reason text)
+language sql
+stable
+set search_path = ''
+as $$
+  with ids as (
+    select distinct u.id as lead_id from unnest(p_ids) as u (id) where u.id is not null
+  ),
+  last_call as (
+    select c.lead_id, max(c.started_at) as at
+      from private.call c join ids on ids.lead_id = c.lead_id
+     group by c.lead_id
+  ),
+  jobs as (
+    select distinct j.lead_id
+      from private.analysis_job j join ids on ids.lead_id = j.lead_id
+     where j.state in ('queued', 'delayed', 'running')
+        or j.created_at >= now() - make_interval(days => p_quiet)
+  ),
+  open_seen as (
+    select distinct t.hubspot_id as lead_id
+      from private.transcript_seen t join ids on ids.lead_id = t.hubspot_id
+     where t.state in ('pending_lead', 'waiting_qualification')
+  ),
+  entered as (
+              select x.lead_id from private.chat_request x   join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.call_list_done x join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.promise_mark x   join ids on ids.lead_id = x.lead_id
+  ),
+  audits as (
+    select distinct a.lead_id
+      from private.quality_audit a join ids on ids.lead_id = a.lead_id
+     where a.audited_at >= now() - interval '90 days'
+  ),
+  restoring as (
+    select r.lead_id
+      from private.lead_retired r join ids on ids.lead_id = r.lead_id
+     where r.restore_state in ('pending', 'failed')
+  ),
+  analysed as (
+              select x.lead_id from private.lead_insight x       join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.call_analysis x      join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.lead_item x          join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.lead_persona x       join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.promise x            join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.objection_exchange x join ids on ids.lead_id = x.lead_id
+    union     select x.lead_id from private.advisor_factor x     join ids on ids.lead_id = x.lead_id
+  )
+  select l.lead_id,
+         l.entry_date,
+         an.lead_id is not null,
+         li.analysed_at,
+         case
+           when rs.lead_id is not null then 'restore'
+           when l.entry_date is null then 'null_entry'
+           when private.lead_is_working(l.entry_date, d.last_day, p_at, p_months, p_quiet) then 'working'
+           when private.lead_is_working(l.entry_date, d.last_day, p_at - p_grace, p_months, p_quiet) then 'grace'
+           when p_keep_enrolled and (l.enrolled or l.stage = 'enrolled') then 'enrolled'
+           when u.lead_id is not null then 'user'
+           when j.lead_id is not null then 'job'
+           when t.lead_id is not null then 'open_transcript'
+           when a.lead_id is not null then 'audit'
+         end
+    from ids
+    join private.lead l on l.lead_id = ids.lead_id
+    left join last_call lc on lc.lead_id = l.lead_id
+    left join entered u on u.lead_id = l.lead_id
+    left join jobs j on j.lead_id = l.lead_id
+    left join open_seen t on t.lead_id = l.lead_id
+    left join audits a on a.lead_id = l.lead_id
+    left join restoring rs on rs.lead_id = l.lead_id
+    left join analysed an on an.lead_id = l.lead_id
+    left join private.lead_insight li on li.lead_id = l.lead_id
+    cross join lateral (
+      select greatest((l.last_attempt_at at time zone 'Asia/Kolkata')::date,
+                      (lc.at at time zone 'Asia/Kolkata')::date,
+                      l.sale_date) as last_day) d
+$$;
 
 -- ---------------------------------------------------------------------------
 -- worker.retire_check
@@ -231,6 +340,8 @@ declare
   v_changed    bigint;
   v_india      bigint;
   v_retired    bigint;
+  v_got        tid[];
+  v_busy       text[] := '{}';
 begin
   perform pg_catalog.set_config('lock_timeout', '5s', true);
   select * into v from private.retention_opts(p_opts);
@@ -258,6 +369,48 @@ begin
   v_locked := array(select l.lead_id from private.lead l where l.lead_id = any(v_ids)
                      order by l.lead_id for update of l skip locked);
 
+  -- every existing row of the document's tables and of the archive mark, locked; a lead with a row
+  -- another transaction holds is left (it is being written now). After this no write can change
+  -- a document before this transaction ends (see the header).
+  v_got := array(select x.ctid from private.lead_insight x where x.lead_id = any(v_locked) for update skip locked);
+  v_busy := v_busy || array(select x.lead_id from private.lead_insight x
+                             where x.lead_id = any(v_locked) and x.ctid <> all(v_got));
+  v_got := array(select x.ctid from private.lead_persona x where x.lead_id = any(v_locked) for update skip locked);
+  v_busy := v_busy || array(select x.lead_id from private.lead_persona x
+                             where x.lead_id = any(v_locked) and x.ctid <> all(v_got));
+  v_got := array(select x.ctid from private.call x where x.lead_id = any(v_locked) for update skip locked);
+  v_busy := v_busy || array(select x.lead_id from private.call x
+                             where x.lead_id = any(v_locked) and x.ctid <> all(v_got));
+  v_got := array(select x.ctid from private.call_analysis x where x.lead_id = any(v_locked) for update skip locked);
+  v_busy := v_busy || array(select x.lead_id from private.call_analysis x
+                             where x.lead_id = any(v_locked) and x.ctid <> all(v_got));
+  v_got := array(select x.ctid from private.lead_item x where x.lead_id = any(v_locked) for update skip locked);
+  v_busy := v_busy || array(select x.lead_id from private.lead_item x
+                             where x.lead_id = any(v_locked) and x.ctid <> all(v_got));
+  v_got := array(select x.ctid from private.objection_exchange x where x.lead_id = any(v_locked)
+                  for update skip locked);
+  v_busy := v_busy || array(select x.lead_id from private.objection_exchange x
+                             where x.lead_id = any(v_locked) and x.ctid <> all(v_got));
+  v_got := array(select x.ctid from private.advisor_factor x where x.lead_id = any(v_locked) for update skip locked);
+  v_busy := v_busy || array(select x.lead_id from private.advisor_factor x
+                             where x.lead_id = any(v_locked) and x.ctid <> all(v_got));
+  v_got := array(select x.ctid from private.promise x where x.lead_id = any(v_locked) for update skip locked);
+  v_busy := v_busy || array(select x.lead_id from private.promise x
+                             where x.lead_id = any(v_locked) and x.ctid <> all(v_got));
+  v_got := array(select x.ctid from private.promise_mark x where x.lead_id = any(v_locked) for update skip locked);
+  v_busy := v_busy || array(select x.lead_id from private.promise_mark x
+                             where x.lead_id = any(v_locked) and x.ctid <> all(v_got));
+  v_got := array(select x.ctid from private.activity_event x
+                  where x.lead_id = any(v_locked) and x.source = 'persona_hub' for update skip locked);
+  v_busy := v_busy || array(select x.lead_id from private.activity_event x
+                             where x.lead_id = any(v_locked) and x.source = 'persona_hub'
+                               and x.ctid <> all(v_got));
+  v_got := array(select x.ctid from private.lead_archive_mark x where x.lead_id = any(v_locked)
+                  for update skip locked);
+  v_busy := v_busy || array(select x.lead_id from private.lead_archive_mark x
+                             where x.lead_id = any(v_locked) and x.ctid <> all(v_got));
+  v_locked := array(select u.id from unnest(v_locked) as u (id) where u.id <> all(v_busy));
+
   -- the rule and every keep reason again, now, on the rows this transaction holds
   select coalesce(array_agg(s.lead_id) filter (where s.keep_reason is null and s.analysed), '{}'),
          count(*) filter (where s.keep_reason is not null),
@@ -283,30 +436,41 @@ begin
     into v_retire, v_unproven, v_changed
     from c;
 
-  insert into private.lead_retired as r
-         (lead_id, retired_at, archived_at, analysed_at, content_digest, db_digest, removed, enrolled,
-          prior_customer, sale_date, persona_code, persona_suggested, persona_method,
-          restore_state, restore_asked_at, restore_tries, restore_error, restore_failed_at)
-  select l.lead_id, now(), m.archived_at, m.analysed_at, m.content_digest, m.db_digest,
-         l.removed_at is not null, l.enrolled, l.prior_customer, l.sale_date,
-         p.persona_code, p.persona_suggested, p.method, null, null, 0, null, null
-    from private.lead l
-    join private.lead_archive_mark m on m.lead_id = l.lead_id
-    left join private.lead_persona p on p.lead_id = l.lead_id
-   where l.lead_id = any(v_retire)
-  on conflict (lead_id) do update
-     set retired_at = excluded.retired_at, archived_at = excluded.archived_at,
-         analysed_at = excluded.analysed_at, content_digest = excluded.content_digest,
-         db_digest = excluded.db_digest, removed = excluded.removed, enrolled = excluded.enrolled,
-         prior_customer = excluded.prior_customer, sale_date = excluded.sale_date,
-         persona_code = excluded.persona_code, persona_suggested = excluded.persona_suggested,
-         persona_method = excluded.persona_method, restore_state = null, restore_asked_at = null,
-         restore_tries = 0, restore_error = null, restore_failed_at = null;
+  -- the removal record, written only for a lead whose mark is still its document (asserted again
+  -- here), and never over a record whose restore is pending or failed (those leads are kept by the
+  -- rule; this is the second wall)
+  with w as (
+    insert into private.lead_retired as r
+           (lead_id, retired_at, archived_at, analysed_at, content_digest, db_digest, removed, enrolled,
+            prior_customer, sale_date, persona_code, persona_suggested, persona_method,
+            restore_state, restore_asked_at, restore_tries, restore_error, restore_failed_at,
+            restore_calls_missing, restore_events_skipped)
+    select l.lead_id, now(), m.archived_at, m.analysed_at, m.content_digest, m.db_digest,
+           l.removed_at is not null, l.enrolled, l.prior_customer, l.sale_date,
+           p.persona_code, p.persona_suggested, p.method, null, null, 0, null, null, null, null
+      from private.lead l
+      join private.lead_archive_mark m on m.lead_id = l.lead_id
+      left join private.lead_persona p on p.lead_id = l.lead_id
+     where l.lead_id = any(v_retire)
+       and m.db_digest = private.archive_db_digest(l.lead_id)
+    on conflict (lead_id) do update
+       set retired_at = excluded.retired_at, archived_at = excluded.archived_at,
+           analysed_at = excluded.analysed_at, content_digest = excluded.content_digest,
+           db_digest = excluded.db_digest, removed = excluded.removed, enrolled = excluded.enrolled,
+           prior_customer = excluded.prior_customer, sale_date = excluded.sale_date,
+           persona_code = excluded.persona_code, persona_suggested = excluded.persona_suggested,
+           persona_method = excluded.persona_method, restore_state = null, restore_asked_at = null,
+           restore_tries = 0, restore_error = null, restore_failed_at = null,
+           restore_calls_missing = null, restore_events_skipped = null
+     where r.restore_state is null or r.restore_state = 'partial'
+    returning r.lead_id
+  )
+  select coalesce(array_agg(w.lead_id), '{}') into v_retire from w;
 
   delete from private.retired_exchange x where x.lead_id = any(v_retire);
   insert into private.retired_exchange
-         (exchange_id, lead_id, objection_theme, approach_code, outcome, has_reply, before_sale, raised_at)
-  select x.exchange_id, x.lead_id, x.objection_theme, x.approach_code, x.outcome,
+         (lead_id, exchange_id, objection_theme, approach_code, outcome, has_reply, before_sale, raised_at)
+  select x.lead_id, x.exchange_id, x.objection_theme, x.approach_code, x.outcome,
          x.advisor_turn is not null or x.advisor_reply_summary is not null,
          x.before_sale, coalesce(c.started_at, i.call_started_at)
     from private.objection_exchange x
@@ -316,8 +480,16 @@ begin
 
   delete from private.india_lead_id i where i.lead_id = any(v_retire);
   get diagnostics v_india = row_count;
-  delete from private.lead l where l.lead_id = any(v_retire);
+  -- the delete asserts once more that each lead's mark is its document at this moment
+  delete from private.lead l
+   where l.lead_id = any(v_retire)
+     and exists (select 1 from private.lead_archive_mark m
+                  where m.lead_id = l.lead_id and m.db_digest = private.archive_db_digest(l.lead_id));
   get diagnostics v_retired = row_count;
+  if v_retired <> cardinality(v_retire) then
+    raise exception 'document_changed' using errcode = '40001',
+      detail = 'a document changed between its check and its delete; nothing of the batch is kept';
+  end if;
 
   return jsonb_build_object(
     'held', false,
@@ -394,13 +566,13 @@ begin
       from private.lead_retired r
      where r.restore_state = 'pending'
        and exists (select 1 from private.lead l where l.lead_id = r.lead_id)
-     order by r.restore_asked_at, r.lead_id
+     order by r.restore_tries, r.restore_asked_at, r.lead_id
      limit p_limit;
 end
 $$;
 
 comment on function worker.restore_pending_list(integer) is
-  'The pending restores of stored leads, oldest asked first (worker only).';
+  'The pending restores of stored leads, fewest tries first, then oldest asked (worker only).';
 
 revoke all on function worker.restore_pending_list(integer) from public, anon, authenticated, service_role;
 grant execute on function worker.restore_pending_list(integer) to hub_worker;
@@ -421,13 +593,13 @@ begin
     select r.lead_id, r.archived_at, r.content_digest, r.restore_state
       from private.lead_retired r
      where r.lead_id = p_lead_id
-       and r.restore_state in ('pending', 'failed')
+       and r.restore_state in ('pending', 'failed', 'partial')
        and exists (select 1 from private.lead l where l.lead_id = r.lead_id);
 end
 $$;
 
 comment on function worker.restore_record(text) is
-  'The removal record of one stored lead whose restore is pending or failed (worker only).';
+  'The removal record of one stored lead whose restore is pending, failed or partial (worker only).';
 
 revoke all on function worker.restore_record(text) from public, anon, authenticated, service_role;
 grant execute on function worker.restore_record(text) to hub_worker;
@@ -521,7 +693,7 @@ grant execute on function worker.restore_expire(integer) to hub_worker;
 -- ---------------------------------------------------------------------------
 -- worker.restore_lead_analysis
 -- ---------------------------------------------------------------------------
-create function worker.restore_lead_analysis(p_lead_id text, p_doc jsonb, p_digest text)
+create function worker.restore_lead_analysis(p_lead_id text, p_text text)
 returns jsonb
 language plpgsql
 volatile
@@ -530,6 +702,8 @@ set search_path = ''
 as $$
 declare
   r          record;
+  v_doc      jsonb;
+  v_kept     integer := 0;
   v_insight  integer := 0;
   v_persona  integer := 0;
   v_calls    integer := 0;
@@ -545,20 +719,8 @@ declare
   v_exact    boolean;
 begin
   perform pg_catalog.set_config('lock_timeout', '5s', true);
-  if p_lead_id is null or p_lead_id !~ '^[A-Za-z0-9_-]{1,64}$'
-     or p_digest is null or p_digest !~ '^[0-9a-f]{64}$' then
-    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_lead_id, p_digest';
-  end if;
-  if p_doc is null or jsonb_typeof(p_doc) is distinct from 'object'
-     or p_doc ->> 'lead_id' is distinct from p_lead_id
-     or p_doc -> 'schema_version' is distinct from '1'::jsonb
-     or jsonb_typeof(p_doc -> 'calls') is distinct from 'array'
-     or jsonb_typeof(p_doc -> 'items') is distinct from 'array'
-     or jsonb_typeof(p_doc -> 'exchanges') is distinct from 'array'
-     or jsonb_typeof(p_doc -> 'factors') is distinct from 'array'
-     or jsonb_typeof(p_doc -> 'promises') is distinct from 'array'
-     or jsonb_typeof(p_doc -> 'persona_events') is distinct from 'array' then
-    return jsonb_build_object('restored', false, 'error', 'bad_doc');
+  if p_lead_id is null or p_lead_id !~ '^[A-Za-z0-9_-]{1,64}$' or p_text is null then
+    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_lead_id, p_text';
   end if;
 
   perform pg_catalog.pg_advisory_xact_lock(18499, 31);
@@ -566,11 +728,23 @@ begin
   if not found or r.content_digest is null then
     return jsonb_build_object('restored', false, 'error', 'no_record');
   end if;
-  if r.restore_state is null then
+  if r.restore_state is null or r.restore_state not in ('pending', 'failed') then
     return jsonb_build_object('restored', false, 'error', 'not_pending');
   end if;
-  if r.content_digest <> p_digest then
+  -- the text is the archived document only when it hashes to the record's digest; parsed after
+  if pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p_text, 'UTF8')), 'hex') <> r.content_digest then
     return jsonb_build_object('restored', false, 'error', 'digest_mismatch');
+  end if;
+  v_doc := p_text::jsonb;
+  if jsonb_typeof(v_doc) is distinct from 'object'
+     or v_doc ->> 'lead_id' is distinct from p_lead_id
+     or jsonb_typeof(v_doc -> 'calls') is distinct from 'array'
+     or jsonb_typeof(v_doc -> 'items') is distinct from 'array'
+     or jsonb_typeof(v_doc -> 'exchanges') is distinct from 'array'
+     or jsonb_typeof(v_doc -> 'factors') is distinct from 'array'
+     or jsonb_typeof(v_doc -> 'promises') is distinct from 'array'
+     or jsonb_typeof(v_doc -> 'persona_events') is distinct from 'array' then
+    return jsonb_build_object('restored', false, 'error', 'bad_doc');
   end if;
   perform 1 from private.lead l where l.lead_id = p_lead_id for update;
   if not found then
@@ -590,27 +764,27 @@ begin
   end if;
 
   -- the card
-  if jsonb_typeof(p_doc -> 'card') = 'object' then
+  if jsonb_typeof(v_doc -> 'card') = 'object' then
     insert into private.lead_insight
            (lead_id, card, placement, model, prompt_version, taxonomy_version, rules_version, source_calls,
             analysed_through, analysed_at, not_enrolled)
-    values (p_lead_id, p_doc -> 'card', nullif(p_doc -> 'placement', 'null'::jsonb), p_doc ->> 'model',
-            p_doc ->> 'prompt_version', p_doc ->> 'taxonomy_version', p_doc ->> 'rules_version',
-            coalesce(array(select s.v from jsonb_array_elements_text(p_doc -> 'source_calls')
+    values (p_lead_id, v_doc -> 'card', nullif(v_doc -> 'placement', 'null'::jsonb), v_doc ->> 'model',
+            v_doc ->> 'prompt_version', v_doc ->> 'taxonomy_version', v_doc ->> 'rules_version',
+            coalesce(array(select s.v from jsonb_array_elements_text(v_doc -> 'source_calls')
                                              with ordinality as s (v, n) order by s.n), '{}'),
-            (p_doc ->> 'analysed_through')::timestamptz, (p_doc ->> 'analysed_at')::timestamptz,
-            nullif(p_doc -> 'not_enrolled', 'null'::jsonb));
+            (v_doc ->> 'analysed_through')::timestamptz, (v_doc ->> 'analysed_at')::timestamptz,
+            nullif(v_doc -> 'not_enrolled', 'null'::jsonb));
     v_insight := 1;
   end if;
 
   -- the persona
-  if jsonb_typeof(p_doc -> 'persona') = 'object' then
+  if jsonb_typeof(v_doc -> 'persona') = 'object' then
     insert into private.lead_persona
            (lead_id, persona_code, persona_suggested, placement, qualified_at, method, rules_version, changed_at)
-    values (p_lead_id, p_doc -> 'persona' ->> 'code', p_doc -> 'persona' ->> 'suggested',
-            coalesce(nullif(p_doc -> 'persona' -> 'placement', 'null'::jsonb), '{}'::jsonb),
-            (p_doc -> 'persona' ->> 'qualified_at')::timestamptz, p_doc -> 'persona' ->> 'method',
-            p_doc -> 'persona' ->> 'rules_version', (p_doc -> 'persona' ->> 'changed_at')::timestamptz);
+    values (p_lead_id, v_doc -> 'persona' ->> 'code', v_doc -> 'persona' ->> 'suggested',
+            coalesce(nullif(v_doc -> 'persona' -> 'placement', 'null'::jsonb), '{}'::jsonb),
+            (v_doc -> 'persona' ->> 'qualified_at')::timestamptz, v_doc -> 'persona' ->> 'method',
+            v_doc -> 'persona' ->> 'rules_version', (v_doc -> 'persona' ->> 'changed_at')::timestamptz);
     v_persona := 1;
   end if;
 
@@ -622,31 +796,38 @@ begin
   select c.call_id, c.version, p_lead_id, c.card, c.persona_before, c.persona_after, c.model,
          c.prompt_version, c.rules_version, c.transcript_source, c.timings, c.checks,
          c.created_at::timestamptz
-    from jsonb_to_recordset(p_doc -> 'calls')
+    from jsonb_to_recordset(v_doc -> 'calls')
            as c (call_id text, transcript_id text, started_at text, version integer, card jsonb,
                  persona_before text, persona_after text, model text, prompt_version text,
                  rules_version text, transcript_source text, timings jsonb, checks jsonb, created_at text)
     join private.call pc on pc.call_id = c.call_id and pc.lead_id = p_lead_id
    order by pc.started_at, c.created_at::timestamptz, c.version;
   get diagnostics v_calls = row_count;
-  v_missing := jsonb_array_length(p_doc -> 'calls') - v_calls;
+  v_missing := jsonb_array_length(v_doc -> 'calls') - v_calls;
 
+  -- a call is marked analysed with its archived transcript only when nothing newer is there: it
+  -- holds no transcript yet and is still logged or waiting for one (as the facts sync writes it),
+  -- or it already holds the archived transcript. A call another transcript or state moved on is
+  -- left as it is (calls_kept).
   update private.call pc
      set transcript_id = coalesce(c.transcript_id, pc.transcript_id),
          transcript_source = case when coalesce(c.transcript_id, pc.transcript_id) is not null
                                   then 'bq_transcript' else pc.transcript_source end,
          analysis_state = 'ready',
          state_changed_at = now()
-    from jsonb_to_recordset(p_doc -> 'calls') as c (call_id text, transcript_id text)
-   where pc.call_id = c.call_id and pc.lead_id = p_lead_id;
+    from jsonb_to_recordset(v_doc -> 'calls') as c (call_id text, transcript_id text)
+   where pc.call_id = c.call_id and pc.lead_id = p_lead_id
+     and ((pc.transcript_id is null and pc.analysis_state in ('logged', 'waiting_transcript'))
+          or pc.transcript_id = c.transcript_id);
   get diagnostics v_updated = row_count;
+  v_kept := v_calls - v_updated;
 
   insert into private.lead_item
          (item_id, lead_id, call_id, call_started_at, kind, category, quote, minute, is_primary, method,
           provisional, what, source, detail)
   select i.item_id, p_lead_id, i.call_id, i.call_started_at::timestamptz, i.kind, i.category, i.quote,
          i.minute, i.is_primary, i.method, i.provisional, i.what, i.source, coalesce(i.detail, '{}'::jsonb)
-    from jsonb_to_recordset(p_doc -> 'items')
+    from jsonb_to_recordset(v_doc -> 'items')
            as i (item_id text, call_id text, call_started_at text, kind text, category text, quote text,
                  minute numeric, is_primary boolean, method text, provisional boolean, what text,
                  source text, detail jsonb);
@@ -657,7 +838,7 @@ begin
           advisor_turn, outcome, approach_code, before_sale, lead_enrolled)
   select e.exchange_id, p_lead_id, e.call_id, e.persona_code, e.objection_theme, e.lead_quote,
          e.advisor_reply_summary, e.advisor_turn, e.outcome, e.approach_code, e.before_sale, e.lead_enrolled
-    from jsonb_to_recordset(p_doc -> 'exchanges')
+    from jsonb_to_recordset(v_doc -> 'exchanges')
            as e (exchange_id text, call_id text, persona_code text, objection_theme text, lead_quote text,
                  advisor_reply_summary text, advisor_turn text, outcome text, approach_code text,
                  before_sale boolean, lead_enrolled boolean);
@@ -667,7 +848,7 @@ begin
          (factor_id, lead_id, call_id, call_started_at, category, what, quote, quote_speaker, minute, is_primary)
   select f.factor_id, p_lead_id, f.call_id, f.call_started_at::timestamptz, f.category, f.what, f.quote,
          f.quote_speaker, f.minute, f.is_primary
-    from jsonb_to_recordset(p_doc -> 'factors')
+    from jsonb_to_recordset(v_doc -> 'factors')
            as f (factor_id text, call_id text, call_started_at text, category text, what text, quote text,
                  quote_speaker text, minute numeric, is_primary boolean);
   get diagnostics v_factors = row_count;
@@ -677,24 +858,24 @@ begin
           resolved_by_call_id, state)
   select p_lead_id, pr.promise_key, pr.made_by, pr.what, pr.quote, pr.call_id, pr.call_no, pr.minute,
          pr.made_on::date, pr.due_on::date, pr.due_source, pr.resolved_by_call_id, pr.state
-    from jsonb_to_recordset(p_doc -> 'promises')
+    from jsonb_to_recordset(v_doc -> 'promises')
            as pr (promise_key text, made_by text, what text, quote text, call_id text, call_no integer,
                   minute numeric, made_on text, due_on text, due_source text, resolved_by_call_id text,
                   state text);
   get diagnostics v_promises = row_count;
   -- who marked a promise is not archived, so a mark cannot be put back
   select count(*) into v_marks
-    from jsonb_array_elements(p_doc -> 'promises') as pr (x)
+    from jsonb_array_elements(v_doc -> 'promises') as pr (x)
    where jsonb_typeof(pr.x -> 'mark') = 'object';
 
   insert into private.activity_event (source, source_id, lead_id, occurred_at, kind, title, detail)
   select 'persona_hub', ev.source_id, p_lead_id, ev.occurred_at::timestamptz, 'persona_change', ev.title,
          coalesce(ev.detail, '{}'::jsonb)
-    from jsonb_to_recordset(p_doc -> 'persona_events')
+    from jsonb_to_recordset(v_doc -> 'persona_events')
            as ev (source_id text, occurred_at text, title text, detail jsonb)
   on conflict (source, source_id) do nothing;
   get diagnostics v_events = row_count;
-  v_skipped := jsonb_array_length(p_doc -> 'persona_events') - v_events;
+  v_skipped := jsonb_array_length(v_doc -> 'persona_events') - v_events;
 
   -- the warehouse still holds this snapshot: the lead is proven again if it goes quiet again
   insert into private.lead_archive_mark as m (lead_id, archived_at, analysed_at, content_digest, db_digest)
@@ -703,12 +884,22 @@ begin
      set archived_at = excluded.archived_at, analysed_at = excluded.analysed_at,
          content_digest = excluded.content_digest, db_digest = excluded.db_digest;
 
-  v_exact := private.archive_db_digest(p_lead_id) = r.db_digest;
-  delete from private.lead_retired x where x.lead_id = p_lead_id;
+  v_exact := private.archive_db_digest(p_lead_id) = r.db_digest
+             and v_missing = 0 and v_skipped = 0 and v_marks = 0;
+  if v_exact then
+    delete from private.lead_retired x where x.lead_id = p_lead_id;
+  else
+    -- restored, not exactly: the record stays, with what was left out, never re-tried
+    update private.lead_retired x
+       set restore_state = 'partial', restore_error = null, restore_failed_at = now(),
+           restore_calls_missing = v_missing, restore_events_skipped = v_skipped
+     where x.lead_id = p_lead_id;
+  end if;
 
   return jsonb_build_object(
     'restored', true,
     'exact', v_exact,
+    'calls_kept', v_kept,
     'lead_insight', v_insight,
     'lead_persona', v_persona,
     'call_analysis', v_calls,
@@ -724,13 +915,14 @@ begin
 end
 $$;
 
-comment on function worker.restore_lead_analysis(text, jsonb, text) is
-  'Puts one returning lead''s archived analysis back atomically (worker only); refuses, writing '
-  'nothing, unless its analysed removal record is pending or failed with this digest, the lead is '
-  'stored, not erased and has no analysis row. Returns counts per table and whether it is exact.';
+comment on function worker.restore_lead_analysis(text, text) is
+  'Puts one returning lead''s archived analysis back atomically from the canonical document text '
+  '(worker only); refuses, writing nothing, unless the text hashes to its pending or failed analysed '
+  'removal record''s digest, the lead is stored, not erased and has no analysis row. Returns counts '
+  'per table and whether it is exact; a restore that is not exact keeps the record as partial.';
 
-revoke all on function worker.restore_lead_analysis(text, jsonb, text) from public, anon, authenticated, service_role;
-grant execute on function worker.restore_lead_analysis(text, jsonb, text) to hub_worker;
+revoke all on function worker.restore_lead_analysis(text, text) from public, anon, authenticated, service_role;
+grant execute on function worker.restore_lead_analysis(text, text) to hub_worker;
 
 -- ---------------------------------------------------------------------------
 -- The removed leads' share of the nightly figures, and the counts for Ops
@@ -752,7 +944,7 @@ begin
        and not r.removed
        and r.persona_code is not null
        and not exists (select 1 from private.erasure_suppression e where e.lead_id = r.lead_id)
-       and not exists (select 1 from private.lead_persona p where p.lead_id = r.lead_id)
+       and not exists (select 1 from private.lead l where l.lead_id = r.lead_id)
      group by 1, 2, 3;
 end
 $$;
@@ -792,7 +984,7 @@ begin
       join app.persona p on p.pid = r.persona_code
      where not r.removed
        and not exists (select 1 from private.erasure_suppression e where e.lead_id = f.lead_id)
-       and not exists (select 1 from private.objection_exchange o where o.lead_id = f.lead_id)
+       and not exists (select 1 from private.lead l where l.lead_id = f.lead_id)
        and f.approach_code is not null
        and (r.sale_date is null or f.raised_on <= r.sale_date)
        and f.raised_on <= p_mature;
@@ -852,6 +1044,7 @@ begin
     'pending_over_6h', (select count(*) from private.lead_retired r
                          where r.restore_state = 'pending' and r.restore_asked_at < now() - interval '6 hours'),
     'failed', (select count(*) from private.lead_retired r where r.restore_state = 'failed'),
+    'partial', (select count(*) from private.lead_retired r where r.restore_state = 'partial'),
     'failed_today', (select coalesce(jsonb_object_agg(f.restore_error, f.n), '{}'::jsonb)
                        from (select r.restore_error, count(*) as n from private.lead_retired r
                               where r.restore_state = 'failed' and r.restore_failed_at >= v_today_start
@@ -871,75 +1064,6 @@ grant execute on function worker.retired_counts(boolean) to hub_worker;
 -- ---------------------------------------------------------------------------
 -- Changed from 20261222002900_lead_retention
 -- ---------------------------------------------------------------------------
-create or replace function worker.retire_leads(p_ids text[], p_opts jsonb)
-returns jsonb
-language plpgsql
-volatile
-security definer
-set search_path = ''
-as $$
-declare
-  v         record;
-  v_ids     text[];
-  v_present bigint;
-  v_locked  text[];
-  v_retire  text[];
-  v_refused bigint;
-  v_kept    bigint;
-  v_india   bigint;
-  v_retired bigint;
-begin
-  -- read at every lock wait, so it bounds the waits below; the running statement's time limit
-  -- is the caller's statement_timeout (setting one here would not apply to this statement)
-  perform pg_catalog.set_config('lock_timeout', '5s', true);
-  select * into v from private.retention_opts(p_opts);
-  if p_ids is null or cardinality(p_ids) > 2000
-     or exists (select 1 from unnest(p_ids) as u (id) where u.id is null or u.id !~ '^[A-Za-z0-9_-]{1,64}$') then
-    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_ids';
-  end if;
-  v_ids := array(select distinct u.id from unnest(p_ids) as u (id));
-
-  -- one retention writer at a time
-  perform pg_catalog.pg_advisory_xact_lock(18499, 31);
-  if private.retention_held() then
-    return jsonb_build_object('held', true, 'asked', cardinality(v_ids), 'retired', 0);
-  end if;
-
-  select count(*) into v_present from private.lead l where l.lead_id = any(v_ids);
-  v_locked := array(select l.lead_id from private.lead l where l.lead_id = any(v_ids)
-                     order by l.lead_id for update of l skip locked);
-
-  -- the rule again, now, on the rows this transaction holds
-  select coalesce(array_agg(s.lead_id) filter (where s.keep_reason is null and not s.analysed), '{}'),
-         count(*) filter (where s.keep_reason is null and s.analysed),
-         count(*) filter (where s.keep_reason is not null)
-    into v_retire, v_refused, v_kept
-    from private.retention_scan(v_locked, private.today_ist(), v.months, v.quiet, v.grace, v.keep_enrolled) s;
-
-  -- a lead removed again before its restore keeps its analysed record (the archive still holds
-  -- that analysis); only its restore state starts over
-  insert into private.lead_retired as r (lead_id) select unnest(v_retire)
-  on conflict (lead_id) do update
-     set restore_state = null, restore_asked_at = null, restore_tries = 0, restore_error = null,
-         restore_failed_at = null
-   where r.content_digest is not null;
-  delete from private.india_lead_id i where i.lead_id = any(v_retire);
-  get diagnostics v_india = row_count;
-  delete from private.lead l where l.lead_id = any(v_retire);
-  get diagnostics v_retired = row_count;
-
-  return jsonb_build_object(
-    'held', false,
-    'asked', cardinality(v_ids),
-    'missing', cardinality(v_ids) - v_present,
-    'locked_elsewhere', v_present - cardinality(v_locked),
-    'kept', v_kept,
-    'refused_analysed', v_refused,
-    'retired', v_retired,
-    'india_ids_deleted', v_india);
-end
-$$;
-
 create or replace function worker.clear_retired(p_ids text[])
 returns integer
 language plpgsql

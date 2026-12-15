@@ -339,7 +339,7 @@ WORKER_FUNCTIONS = {
     "worker.restore_pending_list(integer)": 1,
     "worker.restore_record(text)": 1,
     "worker.restore_pending_among(text[])": 1,
-    "worker.restore_lead_analysis(text,jsonb,text)": 3,
+    "worker.restore_lead_analysis(text,text)": 2,
     "worker.restore_result(text,text,text)": 3,
     "worker.restore_expire(integer)": 1,
     "worker.retired_persona_counts()": 0,

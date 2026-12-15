@@ -111,22 +111,27 @@ same `snapshot_id`, and the latest view picks one.
    night) and confirm `archive_mirror` sent or skipped without `failed`.
 4. Delete the old key in the cloud console.
 
-## 5. Purging erased leads and old snapshots (owner, later)
+## 5. Purging erased leads (owner, later)
 
 The worker never deletes from the archive (with the recommended writer key it cannot; with the
-single-key option it could but never does). Erased leads are hidden by the view at once; their rows, and superseded snapshots older than 180 days, are removed by an
-owner-owned scheduled query, monthly, in the archive's location:
+single-key option it could but never does). Erased leads are hidden by the view at once; their rows
+are removed by an owner-owned scheduled query, monthly, in the archive's location:
 
 ```sql
 DELETE FROM `{project}.{archive_dataset}.{archive_table}` s
 WHERE s.lead_id IN (SELECT lead_id FROM `{project}.{archive_dataset}.{erased_table}`)
-   OR (s.archived_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 180 DAY)
-       AND EXISTS (SELECT 1 FROM `{project}.{archive_dataset}.{archive_table}` n
-                   WHERE n.lead_id = s.lead_id AND n.archived_at > s.archived_at))
 ```
 
-It is not needed to start. The erased-ids table itself is kept: it is what keeps an id hidden. It
-never deletes the snapshot a removed lead's restore needs: that snapshot is the lead's latest.
+Only erased leads' rows, for now: older snapshots are kept, because a removal record may point at a
+row that is not a lead's newest (a later load that landed after its job was reported failed), and
+the restore fetches exactly that row. It is not needed to start. The erased-ids table itself is
+kept: it is what keeps an id hidden.
+
+The snapshot table must have **no table expiration and no partition expiration** (create it with
+`partition_expiration_days` and `expiration_timestamp` left unset, and check the dataset's
+defaults): an expiring partition would take rows a restore needs. The mirror and the removal of
+analysed leads refuse to run while the table reports either (`failed: ArchiveExpiring` in the run
+row, one error line; `--archive-init` and `--check` say it too).
 
 ## 6. Removing analysed leads, and their restore
 
@@ -135,10 +140,15 @@ for a while (every analysed lead marked).
 
 **Removal** (the last part of the nightly `retire_leads`, `HUB_RETENTION_ANALYSED_MODE`):
 1. `dry_run` for one night. The run row's `retire_leads.analysed` shows `candidates`, `checked`,
-   `proven`, `changed` (the document changed since its mark: the next mirror sends it), `unmarked`
-   and `unproven`; `proof: not configured` when `sources.json` has no `archive` object. Nothing is
-   deleted. The proof query reads two narrow columns and the document of the marks' day partitions,
-   one query per batch, on the day account's `archive` allowance.
+   `proven`, `changed` (the document changed since its mark: the next mirror sends it), `unmarked`,
+   `unproven` (with `too_large` and `proof_errors` by error class) and `stopped`; `proof: not
+   configured` when `sources.json` has no `archive` object. Nothing is deleted. The proof query reads
+   two narrow columns and the document of ONE day partition (a scalar time range on the partition
+   column), one query per mark day of a batch, split in halves while it is too large for
+   `HUB_BQ_ARCHIVE_QUERY_MAX_BYTES`, on the day account's `archive` allowance. **The night's proofs
+   use at most half of that allowance** (`HUB_BQ_DAY_ARCHIVE_MAX_BYTES`): the other half is kept
+   for the day's restores (`stopped: restore_reserve` when the proofs reach it). A proof read that
+   fails is counted and the night goes on; the India-id prune runs whatever the analysed part did.
 2. `on` with `HUB_RETENTION_NIGHT_MAX_ANALYSED=200` for the first night. Take a screenshot of one
    such lead's page first; the next day pull it back (`analysis_import pull-leads`), let the facts
    run restore it and compare the page.
@@ -146,30 +156,48 @@ for a while (every analysed lead marked).
 
 A lead is removed only when, in the same database call, a warehouse row written with its mark's
 digest hashes to that digest AND the mark's database digest is the digest of its document now
-(`worker.retire_analysed`, under the row lock, with the rule and every keep reason checked again).
-Anything else is counted and left. `retention_hold` stops these deletes like the others. Each removed
-lead keeps a removal record (the mark, the persona and enrolment for the nightly figures, text-free
-exchanges for the approach figures) until it is restored or erased.
+(`worker.retire_analysed`). That call first locks the lead and every row its document is built
+from, so no write (a promise mark, a new card, a call's transcript) can commit between the check and
+the delete: such a write waits and then finds the lead gone, and a lead with a row another write
+holds is left (`locked_elsewhere`). Then the rule and every keep reason are checked again, and the
+delete itself asserts the digest once more. Anything else is counted and left. `retention_hold` stops
+these deletes like the others. Each removed lead keeps a removal record (the mark, the persona and
+enrolment for the nightly figures, text-free exchanges for the approach figures) until it is
+restored or erased; the nightly figures count a record only while its lead is not stored. A lead
+whose record is pending or failed is never removed again (keep reason `restore`), so such a record
+is never overwritten.
 
 **Restore** (after every facts run, `HUB_RESTORE_MODE`): a removed lead the facts sync stores again
-is marked pending; its transcripts wait (`pending_lead`, `restore_pending`); one archive read per
-`HUB_RESTORE_BATCH` fetches its row, which is checked (digest, bytes, schema version) before
-`worker.restore_lead_analysis` puts every analysis row back in one transaction. Counts in
+is marked pending; its transcripts wait (`pending_lead`, `restore_pending`). Up to
+`HUB_RESTORE_BATCH` records a pass, fewest tries first, then oldest asked; one archive read per mark
+day fetches exactly the row each record points to (lead and digest), split while too large; a lead
+whose own read is too large fails as `read_too_large`. The row is checked (digest, bytes, schema
+version) and `worker.restore_lead_analysis` checks the text's digest again before it puts every
+analysis row back in one transaction. A call that a newer transcript or state moved on is left as
+it is. A restore that is not exact (calls missing, events skipped, calls left) keeps its record as
+`partial` with what was left out: it is counted on Ops, not re-tried, and replaced when the lead is
+removed again with a new proof. Counts in
 `sync_state` `facts` / `restore` and the facts run's log. Not restored, on purpose: older versions
 of a call's analysis, the card history, CRM activity (it reloads from the source for the activity
 window). The restore never runs a model and never reads a transcript.
 
 | What you see | Cause and fix |
 |---|---|
-| `/healthz` `restore_pending_long` | a restore pending for over 6 hours: `HUB_RESTORE_MODE=hold`, the archive allowance used up (`bq_day_spent`), the warehouse not answering (`restore_error: read_error`, `restore_tries` rising) or the archive not configured. It is retried after every facts run; after `HUB_RESTORE_WAIT_HOURS` it fails as `wait_expired` and the lead's new calls are analysed without it |
+| `/healthz` `restore_pending_long` | a restore pending for over 6 hours: `HUB_RESTORE_MODE=hold`, the archive allowance used up (`stopped: bq_day_spent`: the leads wait, no try is counted), the warehouse not answering (`restore_error: read_error`, `restore_tries` rising; after 5 tries the restore fails as `read_error`) or the archive not configured. It is retried after every facts run; after `HUB_RESTORE_WAIT_HOURS` it fails as `wait_expired` and the lead's new calls are analysed without it |
+| `partial` (Ops count) | restored, but calls were missing, events skipped or calls had moved on (`restore_calls_missing`, `restore_events_skipped`); the rows that could be put back are in place. Nothing to do: `--restore-lead` does nothing for it |
+| `failed` `read_too_large` | one lead's day partition is larger than `HUB_BQ_ARCHIVE_QUERY_MAX_BYTES`: raise it for a while, then `--restore-lead` |
 | `/healthz` `restore_row_missing` | the archive no longer holds the snapshot the removal was proven against (a table recreated, rows deleted by hand). Find out why before removing more (`HUB_RETENTION_ANALYSED_MODE=dry_run`). If the row comes back, `--restore-lead` restores it |
 | `failed` `digest_mismatch` / `corrupt` / `schema_unknown` | the row is not the one proven, its bytes changed, or it is of a newer schema than this code (a rollback): deploy the right code, then `--restore-lead` |
 | `failed` `conflict` | the lead already had analysis (a new call was analysed after the wait ran out); nothing was written. Merging is not supported: the old analysis stays in the archive |
 | `failed` `rejected` | the database refused a row of the document (a constraint changed since): fix and `--restore-lead` |
 
 `hub-run python -m hub_worker --restore-lead <id>` restores one stored lead whose restore is pending
-or failed, while it has no analysis row; it counts its archive bytes per process and prints codes
-and counts only.
+or failed, while it has no analysis row; for a `partial` record it does nothing (exit 0, and says
+so). It counts its archive bytes per process and prints codes and counts only.
 
 The down migration of `20261224003100_retire_analysed` refuses while any analysed removal record
-exists: those records are the only list of archived leads that need a restore.
+exists: those records are the only list of archived leads that need a restore. **Do not roll the
+worker back to a version without the restore while analysed removal records exist**: it would
+neither hold a returning lead's transcripts nor mark its restore, so the lead would be analysed
+against an empty state and its later restore would fail as `conflict`. Switch
+`HUB_RETENTION_ANALYSED_MODE` to `off` and keep this version instead.
