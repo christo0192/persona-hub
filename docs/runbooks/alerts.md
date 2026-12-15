@@ -374,7 +374,56 @@ rows for new rows, so growth stops, but the files (and `pg_database_size`) only 
 after `vacuum full <table>;` of the table, run on its own (not inside a transaction), outside
 working hours: it locks the table for its duration and needs free space for the table's new copy.
 For example `vacuum full private.access_log;` after step 1, or `vacuum full private.call;` after
-step 3.
+step 3. For the worker's tables, use the tool below instead.
+
+**Giving the space back: `tools/deploy/reclaim.py`.** It rebuilds the indexes and rewrites the
+tables of `private` one at a time, each only when the database has room for its copy. Run it by
+hand, at night, never from a workflow, through the session pooler or a direct connection (the
+transaction pooler's port 6543 is refused, and so is any session whose role and timeouts do not
+hold):
+
+1. Hold the worker (`fly ssh console --app <FLY_APP> -C "touch /data/HOLD"`, then
+   `fly machine restart <machine id> --app <FLY_APP>`): while one of its indexes is
+   rebuilt, and while a table is rewritten, every read and write of it may wait, the app's too.
+2. `.venv\Scripts\python tools/deploy/reclaim.py --env-file .env.deploy --check` changes nothing
+   and prints the plan from the current statistics, smallest copy first: per table its index
+   steps (each index of 1 MB or more, smallest first: `REINDEX` when the database has room for
+   that one index, else `STOP`), then its total size, the estimated copy, the room
+   (`--limit-mb`, default 490, at most 495, minus the database size) and the decision. When index
+   steps are planned, the rewrite's figures in the check are the pessimistic ones: they improve
+   once the indexes are rebuilt. A line marked `statistics unreliable` was planned from doubtful
+   counts; `--yes` vacuums first and decides again on fresh figures. `--tables a,b` limits it to
+   some tables of `private` (an unknown or badly written name refuses the whole run).
+3. `... reclaim.py --env-file .env.deploy --yes` does the work: a plain `VACUUM (ANALYZE)` of
+   every table, then again and again the remaining table with the smallest estimated copy,
+   measured afresh: its index rebuilds, a new measure, the gate, the rewrite. At the end it goes
+   once more over the tables the gate stopped (the rewrites may have made room), and prints the
+   database size before and after. It refuses to start while another `VACUUM`, `REINDEX` or
+   `CREATE INDEX` of the database runs.
+4. Release the worker (`fly ssh console --app <FLY_APP> -C "rm /data/HOLD"`, then restart the
+   machine).
+
+What the lines mean:
+
+- `REINDEX` (an index) and `REWRITE` (a table): the database size plus the copy times `--margin`
+  (default 1.1) is under the limit. Each is checked afterwards: the index or table must have a new
+  file, else it is an `ERROR`.
+- `STOP`: not enough room for this copy; the index is left as it is, or the table is skipped and
+  the next one still runs. Free space elsewhere first (steps 1 to 5 above), or move to the paid
+  plan; do not raise `--limit-mb` to get past it.
+- `SKIP`: an index under 1 MB, or a table whose estimated gain is under `--min-gain-mb`
+  (default 1).
+- `BUSY`: something held the table or index for more than 10 s (is the worker really on hold?);
+  run again later.
+- `ERROR`: the statement failed (shown by error type and SQLSTATE only), the server warned
+  (`server WARNING <SQLSTATE>` above it), or nothing was rewritten; the exit code is 1. Each
+  statement is stopped after 15 minutes.
+- `STOPPED: the connection was lost`: the whole run stopped. A rewrite may still be running on the
+  server: wait up to 15 minutes, then run `--check` before running again.
+
+The gate measures the database's files only (`pg_database_size`); the disk also needs room for the
+write-ahead log of each rewrite (about one copy of the table) and for index builds that spill to temporary
+files.
 
 **Already read-only?** Writes fail, so the app cannot even log a read. The hosted platform's
 documentation describes how to lift read-only for one session so that data can be deleted;
