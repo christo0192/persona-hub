@@ -33,10 +33,18 @@ Deciding (`decide`), per speaker (labels that normalise alike are one speaker):
   one speaker in all -> captions_single_speaker
   S = the other speakers strongly matching anyone on the roster (more staff); U = the rest
   |U| = 0 -> captions_lead_not_found         |U| > 1 -> captions_lead_ambiguous
-  A weak advisor match, and the owner taken in the advisor's place, need the lead to be a
-  named label (not anonymous, not another script) that matches nobody on the roster, strongly or
-  weakly, else captions_advisor_weak: the two may share a name, and the advisor may have joined
-  from an unnamed device, under a nickname or in another script: the roles could be swapped.
+  The lead U is "clear" when it is a named label (not anonymous, not another script) that matches
+  nobody on the roster, strongly or weakly; "very clear" when it is clear, has two name words of
+  3+ letters, and none of them shares a 3+ letter prefix with a word of the advisor's or the
+  owner's names (a nickname or a shortened name is never taken for the lead). Then:
+  - the advisor matched strongly, no more staff: accepted (U may be a device, another script or one
+    name), unless U matches the advisor himself (captions_advisor_ambiguous);
+  - the advisor matched strongly, with more staff: the only one allowed is the lead's active owner,
+    and U must be clear, else captions_lead_ambiguous (a lead who shares a full name with any other
+    staff member, beside a relative or a second device of the advisor's, would be taken for staff);
+  - a weak advisor match, or the owner standing in: U must be very clear and there may be no more
+    staff, else captions_advisor_weak (the advisor may have joined from a device, under a nickname
+    or in another script: the roles could be swapped).
   A -> Sales Rep - 1; S -> Sales Rep - 2, 3 ... in order of first speech; U -> Prospect - 1.
 
 The advisor must be identified positively, by name; the lead is the one speaker left. Anything
@@ -49,6 +57,7 @@ import re
 import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 HONORIFICS = frozenset(("mr", "mrs", "ms", "miss", "dr", "sir", "madam", "maam", "ji", "prof", "shri", "smt"))
 # words of a label that name a device, a brand or a model, never a person (dropped before matching;
@@ -245,6 +254,10 @@ class Roster:
     def ids(self) -> list[int]:
         return list(self._people)
 
+    def tokens_of(self, person_id: int | None) -> set[str]:
+        f = self._people.get(person_id) if person_id is not None else None
+        return set(f.tokens) if f is not None else set()
+
     def stand_in(self, owner_id: int | None) -> list[int]:
         """Who may have taken a call in its advisor's place: the lead's owner, if active."""
         return [pid for pid, f in self._people.items() if pid == owner_id and f.active]
@@ -291,6 +304,7 @@ class RoleDecision:
     speakers: int = 0
     owner_fallback: bool = False
     weak_advisor: bool = False
+    staff: int = 0  # speakers taken for more staff (Sales Rep - 2 ...)
 
 
 def decide(
@@ -307,7 +321,7 @@ def decide(
     speakers = list(groups)
     n = len(speakers)
 
-    def refuse(code: str, **kw: bool) -> RoleDecision:
+    def refuse(code: str, **kw: Any) -> RoleDecision:
         return RoleDecision(code, speakers=n, **kw)
 
     strength = {k: roster.match(infos[k], people.advisor_id) for k in speakers}
@@ -328,19 +342,41 @@ def decide(
         return refuse(REFUSE_SINGLE_SPEAKER, owner_fallback=fallback, weak_advisor=weak)
     staff = [k for k in speakers if k != a and roster.strong_any(infos[k])]
     rest = [k for k in speakers if k != a and k not in staff]
+    flags = {"owner_fallback": fallback, "weak_advisor": weak, "staff": len(staff)}
     if not rest:
-        return refuse(REFUSE_LEAD_NOT_FOUND, owner_fallback=fallback, weak_advisor=weak)
+        return refuse(REFUSE_LEAD_NOT_FOUND, **flags)
     if len(rest) > 1:
-        return refuse(REFUSE_LEAD_AMBIGUOUS, owner_fallback=fallback, weak_advisor=weak)
-    lead = rest[0]
-    if (weak or fallback) and (infos[lead].kind != "named" or roster.any_match(infos[lead])):
-        return refuse(REFUSE_ADVISOR_WEAK, owner_fallback=fallback, weak_advisor=weak)
+        return refuse(REFUSE_LEAD_AMBIGUOUS, **flags)
+    lead = infos[rest[0]]
+    # the lead is "clear" when it is a named label that is nobody on the roster; "very clear" when it
+    # also has two name words, none sharing a 3+ letter prefix with the advisor's or the owner's names
+    clear = lead.kind == "named" and not roster.any_match(lead)
+    if weak or fallback:
+        if staff or not (clear and _very_clear(lead, roster, people)):
+            return refuse(REFUSE_ADVISOR_WEAK, **flags)
+    elif staff:
+        owner = roster.stand_in(people.owner_id)
+        if not clear or not all(roster.strong_any(infos[k], owner) for k in staff):
+            return refuse(REFUSE_LEAD_AMBIGUOUS, **flags)
+    elif roster.match(lead, people.advisor_id) is not None:
+        return refuse(REFUSE_ADVISOR_AMBIGUOUS, **flags)
     roles: dict[str, str] = {}
     for label in groups[a]:
         roles[label] = ADVISOR
     for i, k in enumerate(staff, start=2):
         for label in groups[k]:
             roles[label] = f"Sales Rep - {i}"
-    for label in groups[lead]:
+    for label in groups[rest[0]]:
         roles[label] = LEAD
-    return RoleDecision(None, roles, n, fallback, weak)
+    return RoleDecision(None, roles, n, fallback, weak, len(staff))
+
+
+def _very_clear(lead: LabelInfo, roster: Roster, people: CallPeople) -> bool:
+    """At least two name words of 3+ letters, none a prefix of (or prefixed by) a 3+ letter word of
+    the advisor's or the owner's names: a nickname or a shortened staff name is never the lead."""
+    words = [t for t in lead.tokens if len(t) >= 3]
+    if len(words) < 2:
+        return False
+    names = roster.tokens_of(people.advisor_id) | roster.tokens_of(people.owner_id)
+    anchors = [x for x in names if len(x) >= 3]
+    return not any(w.startswith(x) or x.startswith(w) for w in words for x in anchors)

@@ -112,10 +112,10 @@ def test_two_unmatched_speakers_are_refused() -> None:
     assert roles("Zorvan Quillet", "Mira Testlead", "iPhone").refused == REFUSE_LEAD_AMBIGUOUS
 
 
-def test_a_second_staff_member_is_sales_rep_2() -> None:
-    d = roles("Mira Testlead", "Brexa Tumwold", "Zorvan Quillet")
-    assert d.refused is None
-    assert d.roles == {"Zorvan Quillet": ADVISOR, "Brexa Tumwold": "Sales Rep - 2", "Mira Testlead": LEAD}
+def test_the_owner_beside_the_advisor_is_sales_rep_2() -> None:
+    d = roles("Mira Testlead", "Advi Sorname", "Zorvan Quillet")
+    assert d.refused is None and d.staff == 1
+    assert d.roles == {"Zorvan Quillet": ADVISOR, "Advi Sorname": "Sales Rep - 2", "Mira Testlead": LEAD}
 
 
 def test_the_owner_who_took_the_call_is_the_advisor_on_a_strong_match() -> None:
@@ -124,9 +124,8 @@ def test_the_owner_who_took_the_call_is_the_advisor_on_a_strong_match() -> None:
     assert d.roles == {"Advi Sorname": ADVISOR, "Mira Testlead": LEAD}
     # a weak match never counts in the fallback
     assert roles("Advi", "Mira Testlead").refused == REFUSE_ADVISOR_NOT_FOUND
-    # another staff member beside the owner is more staff
-    two = roles("Advi Sorname", "Brexa Tumwold", "Mira Testlead")
-    assert two.refused is None and two.roles["Brexa Tumwold"] == "Sales Rep - 2"
+    # more staff beside the owner standing in: refused (who is who is no longer certain)
+    assert roles("Advi Sorname", "Brexa Tumwold", "Mira Testlead").refused == REFUSE_ADVISOR_WEAK
     # any other staff member never stands in for the advisor
     assert roles("Brexa Tumwold", "Mira Testlead").refused == REFUSE_ADVISOR_NOT_FOUND
 
@@ -233,3 +232,45 @@ def test_two_name_words_beside_digits_are_still_a_person() -> None:
 )
 def test_hidden_characters_camel_case_and_full_width_labels_match(label: str) -> None:
     assert match(label) == "strong"
+
+
+# ------------------------------------------------------------------ one rule for the speaker left
+
+
+def test_more_staff_beside_a_strong_advisor_is_the_owner_or_the_call_is_refused() -> None:
+    """A lead who shares a full name with staff, beside a second device of the advisor's (or of the
+    lead's, or a named relative): the lead would become Sales Rep - 2. Refused unless the extra
+    staff member is the lead's active owner and the speaker left is clear."""
+    r = roster(PRILO)
+    assert roles("Zorvan Quillet", "Prilo Vantesh", "iPhone", r=r).refused == REFUSE_LEAD_AMBIGUOUS
+    assert roles("Zorvan Quillet", "Prilo Vantesh", "Galaxy S23", r=r).refused == REFUSE_LEAD_AMBIGUOUS
+    # the lead has an active staff member's name and a named relative is on the call
+    assert roles("Zorvan Quillet", "Prilo Vantesh", "Kelto Brunwick", r=r).refused == REFUSE_LEAD_AMBIGUOUS
+    # a manager who is not the owner looks the same as that: refused too
+    assert roles("Zorvan Quillet", "Brexa Tumwold", "Mira Testlead").refused == REFUSE_LEAD_AMBIGUOUS
+    # the owner beside a second device: the speaker left is not clear
+    assert roles("Zorvan Quillet", "Advi Sorname", "iPhone").refused == REFUSE_LEAD_AMBIGUOUS
+
+
+@pytest.mark.parametrize("nickname", ["Zed", "Zor", "Zorv"])
+def test_a_weak_advisor_beside_a_nickname_is_refused(nickname: str) -> None:
+    # the lead is labelled with the advisor's first name, the advisor joins under a nickname
+    assert roles("Zorvan", nickname).refused == REFUSE_ADVISOR_WEAK
+
+
+def test_the_owners_namesake_and_a_stale_advisor_id_are_refused() -> None:
+    # the lead shares the owner's full name, the advisor (unknown to the call) joins as "Zed"
+    assert roles("Advi Sorname", "Zed", advisor=None).refused == REFUSE_ADVISOR_WEAK
+    # the advisor id is stale (the owner); the lead shares the owner's first name; advisor "Zed"
+    assert roles("Advi", "Zed", advisor=OWNER_ID).refused == REFUSE_ADVISOR_WEAK
+    # a lead with two words, one of them sharing a prefix with the advisor's name
+    assert roles("Zorvan", "Zorvana Testlead").refused == REFUSE_ADVISOR_WEAK
+
+
+def test_the_ordinary_good_cases_are_accepted() -> None:
+    a = roles("Zorvan Quillet", "Mira")  # advisor's full name, lead's first name only
+    assert a.refused is None and a.roles["Mira"] == LEAD
+    b = roles("Zorvan Quillet", "iPhone")  # the lead on a phone
+    assert b.refused is None and b.roles["iPhone"] == LEAD
+    c = roles("Zorvan", "Mira Testlead")  # advisor's first name, lead's full name
+    assert c.refused is None and c.weak_advisor and c.roles["Mira Testlead"] == LEAD

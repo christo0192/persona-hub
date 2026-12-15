@@ -286,6 +286,7 @@ The nightly sweep keeps its counts in `sync_state` (`analysis` / `captions`: `mo
   who is neither the call's advisor nor the lead's owner took the call; `captions_lead_ambiguous`:
   more than one unmatched speaker; `captions_unlabelled`: over 20% of the speech has no speaker;
   `captions_name_left`: the self-check found a name after the scrub (should never happen: report it).
+  `captions_malformed`: more name forms or broken characters than a real call has.
   These lose analyses, not privacy. Once the rules are improved, put the refused jobs back:
   `hub-run python -m hub_worker.captions --requeue CODE` counts them, `--yes` puts back at most the
   nightly cap per run, newest first, as fresh jobs.

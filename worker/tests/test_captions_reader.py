@@ -248,15 +248,44 @@ def test_a_common_word_of_a_name_stays_in_lower_case() -> None:
     assert "in june?" in out.text and "June here" not in out.text and "june works" in out.text
 
 
-def test_device_and_room_words_of_an_anonymous_label_are_not_scrubbed() -> None:
+def test_device_words_of_a_label_are_scrubbed_only_with_a_capital() -> None:
     cues = [
-        Cue(0, ADVISOR, "Is your Galaxy phone better than a Dell laptop in the conference room?"),
-        Cue(4, "Galaxy S23", "The Note and the Pro are fine. I trained in a training room."),
+        Cue(0, ADVISOR, "Is your galaxy phone better than a Dell laptop in the conference room?"),
+        Cue(4, "Galaxy S23", "The Note and the Pro are fine. Galaxy here, in a training room."),
     ]
     out = convert(vtt(cues))
     assert out.refused is None
-    for word in ("Galaxy", "Dell", "conference room", "Note", "Pro", "training room"):
+    assert "Galaxy here" not in out.text and "your galaxy phone" in out.text
+    for word in ("Dell", "conference room", "Note", "Pro", "training room"):  # not words of a label
         assert word in out.text
+
+
+@pytest.mark.parametrize("label", ["Sony", "Mini", "Max Note"])
+def test_a_name_that_is_also_a_brand_word_is_scrubbed(label: str) -> None:
+    first = label.split()[0]
+    cues = [
+        Cue(0, ADVISOR, f"Hello {first}, is the {first.lower()} phone working?"),
+        Cue(4, label, f"Yes, {label} here."),
+    ]
+    out = convert(vtt(cues))
+    assert out.refused is None
+    assert f"{first}," not in out.text and f"{label} here" not in out.text
+    assert f"the {first.lower()} phone" in out.text  # lower case: a word, kept
+
+
+def test_role_and_platform_words_are_never_scrubbed() -> None:
+    cues = [
+        Cue(0, ADVISOR, "Can the Guest on Zoom hear me from the iPhone?"),
+        Cue(4, "Guest (Zoom iPhone)", "Yes."),
+    ]
+    out = convert(vtt(cues))
+    assert out.refused is None and "Guest on Zoom hear me from the iPhone" in out.text
+
+
+def test_a_plural_of_a_name_word_is_a_word_not_a_name_left() -> None:
+    cues = [Cue(0, ADVISOR, "Hello Mark."), Cue(4, "Mark Testlead", "My marks were good, Mark's too.")]
+    out = convert(vtt(cues))
+    assert out.refused is None and "My marks were good, [NAME]'s too." in out.text
 
 
 def test_a_bracketed_part_of_a_label_is_not_a_name() -> None:
@@ -405,7 +434,8 @@ def make_name(rng: random.Random) -> str:
     return "".join(rng.choice(SYLL) for _ in range(2)).capitalize()
 
 
-MONTHS = ("June", "May", "April", "August")
+# names that are also months or brand words: scrubbed where written with a capital
+MONTHS = ("June", "May", "April", "August", "Sony", "Mini", "Honor")
 DEVICE_LEADS = ("Galaxy S23", "LAPTOP-7QK2PLM", "Conference Room B", "Dell Latitude", "Redmi Note 12")
 
 

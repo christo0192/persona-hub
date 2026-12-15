@@ -9,8 +9,9 @@ In this order, before the text leaves the reader:
 2. the name forms of every label, whatever its role (a device, another script, unmatched): each
    word of 3+ letters (accents folded too; a word joined in camel case or to digits also in its
    parts) that is not a common word, a device, brand, room or generic word or a private keep word;
-   a common word or month too, but only written with a capital ("June", not "in june"), and so a
-   device, room or generic word when the label counts as a person;
+   such a word too, of any label, but only where written with a capital ("June" or "Sony" the
+   speaker, not "in june" or "my sony phone"); never a few role and platform words ("Guest",
+   "Zoom", "iPhone": `NEVER_SCRUBBED`);
    two-letter words only with their exact capitals (and not a common English word); the label's
    words as one phrase; for an email label, the words of its local part. A bracketed part of a
    label ("(she/her)") gives no form. The capitalised words before the colon of an "X: text" line
@@ -28,7 +29,7 @@ In this order, before the text leaves the reader:
    line must start with a role label of the closed vocabulary, and no whitespace-separated chunk of
    the speech, stripped to its letters, may be a label word of 4+ letters or hold a label's letters
    run together. A converted text over the limit is refused (`captions_too_long`). More speakers,
-   name forms or broken words than a real call has refuse the call before any of this.
+   name forms or broken words than a real call has refuse the call (`captions_malformed`).
 
 `convert` never raises: any exception becomes `captions_error` with only its type kept. A refused
 result has no text. `ConvertStats` holds counts and codes only.
@@ -54,11 +55,12 @@ NAME_LEFT = "captions_name_left"
 TOO_LONG = "captions_too_long"
 ERROR = "captions_error"
 OFF = "captions_off"
+MALFORMED = "captions_malformed"  # more forms or broken words than a real call has
 REFUSALS = (
     EMPTY, BROKEN, UNKNOWN_FORMAT, UNLABELLED,
     roles_mod.REFUSE_ADVISOR_NOT_FOUND, roles_mod.REFUSE_ADVISOR_AMBIGUOUS, roles_mod.REFUSE_ADVISOR_WEAK,
     roles_mod.REFUSE_LEAD_NOT_FOUND, roles_mod.REFUSE_LEAD_AMBIGUOUS, roles_mod.REFUSE_SINGLE_SPEAKER,
-    NAME_LEFT, TOO_LONG, ERROR, OFF,
+    NAME_LEFT, TOO_LONG, MALFORMED, ERROR, OFF,
 )  # fmt: skip
 
 TURN_MAX_S = 60.0
@@ -109,6 +111,7 @@ class ConvertStats:
     unlabelled_share: float = 0.0
     owner_fallback: bool = False
     weak_advisor: bool = False
+    staff: int = 0  # speakers taken for more staff
     bad_timing: int = 0
     error: str | None = None  # the exception type of a `captions_error`
 
@@ -248,6 +251,16 @@ class _Matcher:
 
 
 _PLACEHOLDER_LETTERS = frozenset(("name", "names", "paname", "panames"))
+_POSSESSIVE_END = re.compile(r"(?:['\u2019\u2018`\u00b4\u02bc]|\ufffd)s\W*$")
+# label words never scrubbed: role and meeting-platform words that are no one's name, and the
+# words of the role labels themselves
+NEVER_SCRUBBED = frozenset(
+    (
+        "guest", "host", "user", "speaker", "unknown", "participant", "admin", "zoom", "teams", "meet",
+        "iphone", "ipad", "android", "phone", "mobile", "laptop", "room", "conference", "sales", "rep",
+        "prospect",
+    )
+)  # fmt: skip
 
 
 def _letters(chunk: str) -> str:
@@ -258,7 +271,7 @@ def _letters(chunk: str) -> str:
 def _left(out: str, forms: Forms) -> bool:
     """The independent self-check: every line starts with a role label of the closed vocabulary,
     and no whitespace-separated chunk of the speech, stripped to its letters, is a label word of 4+
-    letters (with a possessive "s" or not) or holds a label's letters run together. Simpler than
+    letters (with a possessive 's or not) or holds a label's letters run together. Simpler than
     the scrub on purpose, so a mistake in one is caught by the other."""
     words, capital, joined = forms.check, forms.check_capital, forms.joined
     for line in out.split("\n"):
@@ -269,7 +282,9 @@ def _left(out: str, forms: Forms) -> bool:
             letters = _letters(chunk)
             if len(letters) < 4 or letters in _PLACEHOLDER_LETTERS:
                 continue
-            stem = letters[:-1] if letters.endswith("s") else letters
+            # a possessive ("Mira's", "Mira’s") also when the scrub missed it; a plural ("marks")
+            # is a word of its own, never a name
+            stem = letters[:-1] if _POSSESSIVE_END.search(chunk) else letters
             if letters in words or stem in words or any(j in letters for j in joined):
                 return True
             if (letters in capital or stem in capital) and next(c for c in chunk if c.isalpha()).isupper():
@@ -277,7 +292,7 @@ def _left(out: str, forms: Forms) -> bool:
     return False
 
 
-def _label_forms(label: str, keep: frozenset[str], person: bool) -> tuple[list[str], list[str], list[str]]:
+def _label_forms(label: str, keep: frozenset[str]) -> tuple[list[str], list[str], list[str]]:
     """(case-insensitive forms, capital-only forms, exact two-letter forms) of one display label;
     words joined in camel case or to digits give their parts as forms as well as the whole."""
     s = roles_mod.clean(label)[: roles_mod.LABEL_MAX]
@@ -296,11 +311,12 @@ def _label_forms(label: str, keep: frozenset[str], person: bool) -> tuple[list[s
         parts = roles_mod.split_joined(piece)
         for w in [piece, *parts] if len(parts) > 1 else [piece]:
             low = w.lower()
+            if low in NEVER_SCRUBBED or roles_mod.fold(w) in NEVER_SCRUBBED:
+                continue
             if low in block or roles_mod.fold(w) in block:
-                # a common word or month of any label, and a device, room or generic word of a label
-                # that counts as a person, is a name when written with a capital
-                device = low in roles_mod.NOT_PERSON or roles_mod.fold(w) in roles_mod.NOT_PERSON
-                if len(w) >= 3 and (person or not device):
+                # a device, brand, room, month or common word of any label is a name where it is
+                # written with a capital ("Sony" the speaker, not "my sony phone")
+                if len(w) >= 3:
                     capital.append(low)
                 continue
             if len(w) >= 3 or (len(w) >= 2 and not w.isascii()):
@@ -331,15 +347,14 @@ def name_forms(
     keep: frozenset[str] = frozenset(),
     suspects: Iterable[str] = (),
 ) -> Forms:
-    """The forms of every label; `staff` labels' forms become [PA_NAME], all others [NAME]. Common
-    words and months are forms written with a capital only; device, room and generic words only
-    that way, and only of a label that counts as a person."""
+    """The forms of every label, whatever its kind; `staff` labels' forms become [PA_NAME], all
+    others [NAME]. Device, brand, room, month and common words are forms written with a capital
+    only; the words of `NEVER_SCRUBBED` are never forms."""
     staff_set = set(staff)
     forms = Forms()
     for label in labels:
         placeholder = "[PA_NAME]" if label in staff_set else "[NAME]"
-        person = roles_mod.label_info(label, keep).person
-        insensitive, capital, exact = _label_forms(label, keep, person)
+        insensitive, capital, exact = _label_forms(label, keep)
         for f in insensitive:
             forms.add(f, placeholder)
             letters = _letters(f)
@@ -450,7 +465,7 @@ def _convert(raw: str, people: CallPeople, roster: Roster, keep: frozenset[str],
         return _refused(roles_mod.REFUSE_LEAD_AMBIGUOUS, fmt, chars_in, speakers=len(labels), **base)
     decision = roles_mod.decide(labels, people, roster, keep)
     base.update(speakers=decision.speakers, owner_fallback=decision.owner_fallback,
-                weak_advisor=decision.weak_advisor)  # fmt: skip
+                weak_advisor=decision.weak_advisor, staff=decision.staff)  # fmt: skip
     if decision.refused is not None:
         return _refused(decision.refused, fmt, chars_in, **base)
     staff = [label for label, role in decision.roles.items() if role != roles_mod.LEAD]
@@ -469,7 +484,7 @@ def _convert(raw: str, people: CallPeople, roster: Roster, keep: frozenset[str],
         # two self-checks: the scrub's own matching, and the independent letters-only pass
         left = bool(matcher.spans(out)) or _left(out, forms)
     except _Malformed:
-        return _refused(BROKEN, fmt, chars_in, **base)
+        return _refused(MALFORMED, fmt, chars_in, **base)
     if left:
         return _refused(NAME_LEFT, fmt, chars_in, names_scrubbed=scrubbed, **base)
     if len(out) > max_chars:
