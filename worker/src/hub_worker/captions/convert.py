@@ -258,7 +258,9 @@ VERB_NAMES = frozenset(("meet",))
 # words of the role labels themselves
 NEVER_SCRUBBED = frozenset(
     (
-        "guest", "host", "user", "speaker", "unknown", "participant", "admin", "zoom", "teams", "iphone", "ipad", "android", "phone", "mobile", "laptop", "room", "conference", "sales", "rep",
+        "guest", "host", "user", "speaker", "unknown", "participant", "admin", "zoom", "teams",
+        "iphone", "ipad", "android", "phone", "mobile", "laptop", "room", "conference",
+        "sales", "rep",
         "prospect",
     )
 )  # fmt: skip
