@@ -83,7 +83,8 @@ _BATCH = 1000
 # ids a sweep looks up in one statement (an array parameter against a primary key)
 _LOOKUP_BATCH = 5000
 # recheck_open: open rows per transaction (each batch its own short transaction, a heartbeat
-# between batches); 0 re-checks every open row in one transaction, as before
+# between batches and after each written batch of rows); 0 re-checks every open row in one
+# transaction, as before
 RECHECK_BATCH = 2000
 # why the nightly sweep did not record a detected row
 SKIP_REASONS = ("not_completed", "lead_not_loaded", "call_not_loaded")
@@ -262,13 +263,25 @@ select distinct c.lead_id
    and (l.sale_date is null or (c.started_at at time zone 'Asia/Kolkata')::date <= l.sale_date)
 """
 
+# The decisions of up to `_WRITE_BATCH` rows in one statement: for each row its new state and
+# reason, whether it closes now (final, not a job: closed_at kept if set, else the decision time;
+# any other decision clears closed_at) and the retry it counts (0 or 1). Like the row-by-row update
+# it replaced, it has no guard on the state it read: it writes the decision whatever the row holds
+# by then, and retries and closed_at are taken from the row as it is when written. Keys are
+# primary keys of rows read in the same transaction, so each appears once.
 _UPDATE_SEEN = """
-update worker.transcript_seen
-   set state = %s, reason = %s,
-       closed_at = case when %s then coalesce(closed_at, %s) end,
-       retries = retries + %s
- where call_id = %s and transcript_id = %s
+update worker.transcript_seen s
+   set state = u.state, reason = u.reason,
+       closed_at = case when u.closing then coalesce(s.closed_at, %s::timestamptz) end,
+       retries = s.retries + u.retry
+  from unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::boolean[], %s::integer[])
+       as u (call_id, transcript_id, state, reason, closing, retry)
+ where s.call_id = u.call_id and s.transcript_id = u.transcript_id
 """
+
+# rows of one evaluation decided and written together (one _UPDATE_SEEN and at most one
+# _CALL_NO_TRANSCRIPT each, then a heartbeat)
+_WRITE_BATCH = 2000
 
 # The sweep's lookups: which of the detected lead ids are loaded India leads, and which of the
 # detected call ids have a call row.
@@ -285,10 +298,13 @@ _KNOWN_CALLS = "select c.call_id from worker.call c where c.call_id = any(%s)"
 _RESTORING = "select worker.restore_pending_among(%s)"
 _RESTORING_BATCH = 10_000
 
+# the calls of rows closed for their transcript status (an id may repeat: a call is updated once,
+# as the second of two row-by-row updates found nothing left to change)
 _CALL_NO_TRANSCRIPT = """
 update worker.call
    set analysis_state = 'no_transcript', state_changed_at = now()
- where call_id = %s and transcript_id is null and analysis_state in ('logged', 'waiting_transcript')
+ where call_id = any(%s::text[]) and transcript_id is null
+   and analysis_state in ('logged', 'waiting_transcript')
 """
 
 
@@ -350,8 +366,18 @@ def _evaluate_open(
     *,
     count_retry: bool,
     keys: Sequence[tuple[str, str]] | None = None,
+    beat: Callable[[], None] | None = None,
 ) -> None:
-    """Decide every open row (`keys`: only those of them, still open)."""
+    """Decide every open row (`keys`: only those of them, still open).
+
+    `_WRITE_BATCH` rows at a time: each row's decision is made in memory and its job created at
+    once (in row order, as before), then the batch's row updates are written in one statement and
+    the calls of rows closed for their transcript status in one more, then `beat` (the loop's
+    heartbeat). The statements per batch do not grow with its rows. Writing a batch's call updates
+    after its jobs leaves the same calls as writing them row by row: a new job gives its call a
+    transcript id, after which the no-transcript update (only for a call without one) finds nothing
+    to change, and before which the job's update overwrites what it set; a job that already
+    existed changes no call."""
     if keys is None:
         rows = [SeenRow(*r) for r in conn.execute(_OPEN_ROWS).fetchall()]
     else:
@@ -362,50 +388,57 @@ def _evaluate_open(
     if not rows:
         return
     facts = _load_facts(conn, rows, settings)
-    for row in rows:
-        decision = decide(row, facts, now, settings)
-        if decision.state == "job_created":
-            call = facts.calls[row.call_id]
-            created = queue.enqueue(
-                conn,
-                call_id=row.call_id,
-                transcript_id=row.transcript_id,
-                lead_id=row.hubspot_id,
-                priority=queue.priority_for(
-                    call.started_at, call.duration_ms, now, long_call_ms=settings.qualify_ms
-                ),
-            )
-            report.jobs_created += int(created)
-        elif (
-            decision.state == "closed"
-            and decision.reason
-            and decision.reason.startswith("transcript_status_")
-        ):
-            conn.execute(_CALL_NO_TRANSCRIPT, [row.call_id])
-        changed = (decision.state, decision.reason) != (row.state, row.reason)
-        retry = count_retry and not decision.final
-        if changed or retry:
-            conn.execute(
-                _UPDATE_SEEN,
-                [
-                    decision.state,
-                    decision.reason,
-                    decision.final and decision.state != "job_created",
-                    now,
-                    1 if retry else 0,
-                    row.call_id,
-                    row.transcript_id,
-                ],
-            )
-        if changed:
-            report.changes[decision.state] += 1
-        if not decision.final:
-            report.still_open += 1
-        if decision.reason == "call_not_loaded":
-            if decision.final:
-                report.closed_call_not_loaded += 1
-            else:
-                report.waiting_for_call += 1
+    for start in range(0, len(rows), _WRITE_BATCH):
+        no_transcript: list[str] = []
+        updates: list[tuple[str, str, str, str | None, bool, int]] = []
+        for row in rows[start : start + _WRITE_BATCH]:
+            decision = decide(row, facts, now, settings)
+            if decision.state == "job_created":
+                call = facts.calls[row.call_id]
+                created = queue.enqueue(
+                    conn,
+                    call_id=row.call_id,
+                    transcript_id=row.transcript_id,
+                    lead_id=row.hubspot_id,
+                    priority=queue.priority_for(
+                        call.started_at, call.duration_ms, now, long_call_ms=settings.qualify_ms
+                    ),
+                )
+                report.jobs_created += int(created)
+            elif (
+                decision.state == "closed"
+                and decision.reason
+                and decision.reason.startswith("transcript_status_")
+            ):
+                no_transcript.append(row.call_id)
+            changed = (decision.state, decision.reason) != (row.state, row.reason)
+            retry = count_retry and not decision.final
+            if changed or retry:
+                updates.append(
+                    (
+                        row.call_id,
+                        row.transcript_id,
+                        decision.state,
+                        decision.reason,
+                        decision.final and decision.state != "job_created",
+                        1 if retry else 0,
+                    )
+                )
+            if changed:
+                report.changes[decision.state] += 1
+            if not decision.final:
+                report.still_open += 1
+            if decision.reason == "call_not_loaded":
+                if decision.final:
+                    report.closed_call_not_loaded += 1
+                else:
+                    report.waiting_for_call += 1
+        if no_transcript:
+            conn.execute(_CALL_NO_TRANSCRIPT, [no_transcript])
+        if updates:
+            conn.execute(_UPDATE_SEEN, [now, *(list(column) for column in zip(*updates, strict=True))])
+        if beat is not None:
+            beat()
 
 
 def _clean(rows: Iterable[TranscriptRow]) -> tuple[list[TranscriptRow], int]:
@@ -571,17 +604,18 @@ def recheck_open(
     """Re-check every pending and waiting row; run after each facts sync. Rows that stay open
     count one more retry.
 
-    In batches of `batch_size` rows, each its own short transaction, with `beat`
-    (the loop's heartbeat) between them: the open rows are listed once, with the time every
-    decision uses, and each batch decides those of its rows that are still open. A row's decision
-    depends only on its own lead's and call's facts, which no decision changes, so the rows,
-    counts and retries are those of one transaction over every row (`batch_size` 0)."""
+    In batches of `batch_size` rows, each its own short transaction, with `beat` (the loop's
+    heartbeat) between them and after each `_WRITE_BATCH` rows written: the open rows are listed
+    once, with the time every decision uses, and each batch decides those of its rows that are
+    still open. A row's decision depends only on its own lead's and call's facts, which no
+    decision changes, so the rows, counts and retries are those of one transaction over every row
+    (`batch_size` 0)."""
     settings = settings or PollerSettings()
     report = PollReport()
     if batch_size <= 0:
         with transaction(conn, timeouts):
             now = now or conn.execute("select now()").fetchone()[0]  # type: ignore[index]
-            _evaluate_open(conn, now, settings, report, count_retry=True)
+            _evaluate_open(conn, now, settings, report, count_retry=True, beat=beat)
         return report
     with transaction(conn, timeouts):
         now = now or conn.execute("select now()").fetchone()[0]  # type: ignore[index]
@@ -590,7 +624,9 @@ def recheck_open(
         if beat is not None:
             beat()
         with transaction(conn, timeouts):
-            _evaluate_open(conn, now, settings, report, count_retry=True, keys=keys[i : i + batch_size])
+            _evaluate_open(
+                conn, now, settings, report, count_retry=True, keys=keys[i : i + batch_size], beat=beat
+            )
     if beat is not None:
         beat()
     return report
@@ -619,7 +655,8 @@ def recheck_leads(
     a facts run (sync.calls_refresh). By lead, not by call: a newly stored call over the
     qualifying length qualifies the lead, so its other waiting rows become jobs too. The same
     decision the poll makes, with no retry counted (retries count re-checks after facts runs). In
-    batches of `batch_size` rows, each its own short transaction, with `beat` between them."""
+    batches of `batch_size` rows, each its own short transaction, with `beat` between them and
+    after each `_WRITE_BATCH` rows written."""
     settings = settings or PollerSettings()
     report = PollReport()
     leads = sorted({i for i in lead_ids if i})
@@ -633,7 +670,7 @@ def recheck_leads(
         if beat is not None:
             beat()
         with transaction(conn, timeouts):
-            _evaluate_open(conn, now, settings, report, count_retry=False, keys=keys[i : i + step])
+            _evaluate_open(conn, now, settings, report, count_retry=False, keys=keys[i : i + step], beat=beat)
     return report
 
 
