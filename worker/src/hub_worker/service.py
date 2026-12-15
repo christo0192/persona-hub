@@ -612,7 +612,7 @@ class Service:
                         # decided again (hub_worker.archive.restore)
                         self.restore(conn)
                         ctx.beat()
-                        poller.recheck_open(conn, self.poller_settings, beat=ctx.beat)
+                        self.recheck_after_facts(conn, ctx.beat)
                 finally:
                     self._facts_lock.release()
                 self.maskers.invalidate()
@@ -627,6 +627,16 @@ class Service:
                 log.warning("facts sync: transient failure, attempt %d of %d; again in %.0f s", attempt + 1,
                             attempts, delay)  # fmt: skip
                 self._sleep(ctx, delay)
+
+    def recheck_after_facts(self, conn: psycopg.Connection, beat: Callable[[], None]) -> None:
+        """The re-check of open transcripts after a committed facts run (sync.poller.recheck_open):
+        never raises, so its failure cannot make the facts run, warehouse reads included, run
+        again; the rows stay open and the next poll and the next run decide them again."""
+        try:
+            poller.recheck_open(conn, self.poller_settings, beat=beat)
+        except Exception as exc:
+            log.error("facts sync: the run is stored, but the open transcripts could not be re-checked"
+                      " (%s); the next poll decides them", type(exc).__name__)  # fmt: skip
 
     def restore(self, conn: psycopg.Connection) -> dict[str, Any]:
         """The restore pass after a facts run (hub_worker.archive.restore): never raises, so a
