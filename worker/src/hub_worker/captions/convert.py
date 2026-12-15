@@ -252,12 +252,13 @@ class _Matcher:
 
 _PLACEHOLDER_LETTERS = frozenset(("name", "names", "paname", "panames"))
 _POSSESSIVE_END = re.compile(r"(?:['\u2019\u2018`\u00b4\u02bc]|\ufffd)s\W*$")
+# first names that are everyday words: scrubbed only where written with a capital
+VERB_NAMES = frozenset(("meet",))
 # label words never scrubbed: role and meeting-platform words that are no one's name, and the
 # words of the role labels themselves
 NEVER_SCRUBBED = frozenset(
     (
-        "guest", "host", "user", "speaker", "unknown", "participant", "admin", "zoom", "teams", "meet",
-        "iphone", "ipad", "android", "phone", "mobile", "laptop", "room", "conference", "sales", "rep",
+        "guest", "host", "user", "speaker", "unknown", "participant", "admin", "zoom", "teams", "iphone", "ipad", "android", "phone", "mobile", "laptop", "room", "conference", "sales", "rep",
         "prospect",
     )
 )  # fmt: skip
@@ -302,7 +303,7 @@ def _label_forms(label: str, keep: frozenset[str]) -> tuple[list[str], list[str]
     outer = roles_mod.BRACKETS.sub(" ", s)  # a bracketed part ("(she/her)", "(Acme)") is no name
     if any(c.isalpha() for c in outer):
         s = outer
-    block = STOP | keep | roles_mod.NOT_PERSON | roles_mod.HONORIFICS
+    block = STOP | keep | roles_mod.NOT_PERSON | roles_mod.HONORIFICS | VERB_NAMES
     insensitive: list[str] = []
     capital: list[str] = []
     exact: list[str] = []

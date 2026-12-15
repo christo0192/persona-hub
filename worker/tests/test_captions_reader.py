@@ -260,6 +260,13 @@ def test_device_words_of_a_label_are_scrubbed_only_with_a_capital() -> None:
         assert word in out.text
 
 
+def test_a_lead_called_meet_is_scrubbed_and_the_verb_stays() -> None:
+    cues = [Cue(0, ADVISOR, "Hello Meet, nice to meet you."), Cue(4, "Meet Testlead", "Yes, Meet here.")]
+    out = convert(vtt(cues))
+    assert out.refused is None
+    assert "Meet" not in out.text and "nice to meet you" in out.text
+
+
 @pytest.mark.parametrize("label", ["Sony", "Mini", "Max Note"])
 def test_a_name_that_is_also_a_brand_word_is_scrubbed(label: str) -> None:
     first = label.split()[0]
