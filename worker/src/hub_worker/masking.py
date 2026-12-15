@@ -73,7 +73,8 @@ SPOKEN_MIN_WORDS = 2
 _LABEL = re.compile(r"^(Speaker\s+[^\[\n]{0,40}\[[^\]]*\]\s*:)(.*)$", re.IGNORECASE)
 # raw meeting captions: a WEBVTT header line, or a cue timing line ("00:01.000 --> 00:02.500")
 _RAW_CAPTIONS = re.compile(
-    r"^﻿?\s*WEBVTT\b|(?:\d{1,3}:)?\d{1,2}:\d{2}[.,]\d{1,3}\s*-->\s*(?:\d{1,3}:)?\d{1,2}:\d{2}",
+    r"^﻿?[ \t]{0,10}WEBVTT\b|(?:\d{1,3}:)?\d{1,2}:\d{2}[.,]\d{1,3}"
+    r"[ \t]{0,10}-->[ \t]{0,10}(?:\d{1,3}:)?\d{1,2}:\d{2}",
     re.MULTILINE,
 )
 

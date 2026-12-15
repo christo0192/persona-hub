@@ -4,7 +4,8 @@ HUB_CAPTIONS_MODE
   off      (default) the detect query drops rows without a transcript id and only counts them;
            caption jobs already queued wait (`captions_off`, delayed a day, no attempt); the chat
            and the quality tools skip caption keys. Nothing else changes.
-  dry_run  rows get their synthetic id and are counted; nothing is recorded or queued.
+  dry_run  rows get their synthetic id and are counted; nothing is recorded or queued, and caption
+           jobs already queued wait as with off.
   on       recorded, queued and read.
 HUB_CAPTIONS_CATCHUP_PER_NIGHT  caption rows older than the poll window that the nightly sweep
                                 records a night, newest first (0: the live flow only)

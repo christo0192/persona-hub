@@ -256,7 +256,13 @@ every speaker name by a role label (`Sales Rep - 1`, `Prospect - 1`, `Unknown`) 
 same names from the speech before anything else sees it. When the advisor and the lead cannot be
 told apart for certain the call is not analysed: its job ends `skipped` with a `captions_*` code
 (call `not_eligible`), never guessed. A raw caption text that reaches the masker any other way is
-refused by every gate (`RAW_CAPTIONS`).
+refused by every gate (`RAW_CAPTIONS`); this applies to every transcript in every mode, so a row
+with a real id whose text is WebVTT now fails `masking_refused` instead of being analysed with its
+names in the labels.
+
+What the scrub cannot catch (the masker's name model and greeting slots still run after it): a name
+only spoken and never in a label; a nickname or a shortened name ("Zor" for a longer label name);
+a two-letter name in lower case; a common word or month of a label written in lower case.
 
 The nightly sweep keeps its counts in `sync_state` (`analysis` / `captions`: `mode`, `unread`,
 `deferred`) and in the night's run row under `late_transcript_sweep.captions`.
@@ -276,16 +282,17 @@ The nightly sweep keeps its counts in `sync_state` (`analysis` / `captions`: `mo
   ```
 
   `captions_advisor_not_found` / `_weak` / `_ambiguous`: the advisor could not be found by name
-  (an unnamed device, another script, a first name shared with the lead); `captions_lead_ambiguous`:
+  (an unnamed device, another script, a first name shared with the lead), or a colleague
+  who is neither the call's advisor nor the lead's owner took the call; `captions_lead_ambiguous`:
   more than one unmatched speaker; `captions_unlabelled`: over 20% of the speech has no speaker;
   `captions_name_left`: the self-check found a name after the scrub (should never happen: report it).
   These lose analyses, not privacy. Once the rules are improved, put the refused jobs back:
   `hub-run python -m hub_worker.captions --requeue CODE` counts them, `--yes` puts back at most the
   nightly cap per run, newest first, as fresh jobs.
 
-**Kill switch**: `HUB_CAPTIONS_MODE=off` and redeploy. New caption rows stop at once; queued caption
-jobs wait (`captions_off`, delayed a day at a time, no attempt counted); analyses already written
-stay (they are ordinary call analyses).
+**Kill switch**: `HUB_CAPTIONS_MODE=off` (or `dry_run`) and redeploy. New caption rows stop at once;
+queued caption jobs wait (`captions_off`, delayed a day at a time, no attempt counted); analyses
+already written stay (they are ordinary call analyses).
 
 #### The check command and the rollout
 
@@ -306,7 +313,8 @@ scrubbed, masking gate passes and refusals. It works in any mode and records not
    `HUB_SWEEP_DAYS=75` so the oldest rows do not age out (check first with `--poll-dry-run` that the
    sweep's detect still fits its byte cap). Each morning: the sweep row (`recorded`, `deferred`),
    refusals by code, `queue_waiting`, the weekly limit floor, `quote_pass_low`. Caption calls are
-   long and run one per batch, at backlog priority.
+   long and run one per batch; the catch-up's older rows get the backlog priority, live ones the
+   ordinary recent priorities.
 5. When `deferred` is 0 for two nights, put `HUB_SWEEP_DAYS` back.
 6. After a week, include caption calls in the quality and masking audits and compare them with
    ordinary calls.

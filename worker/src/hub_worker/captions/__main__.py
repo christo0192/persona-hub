@@ -174,7 +174,7 @@ def check(
     out(_line("formats", Counter(s.fmt for s in stats)))
     out(_line("outcomes", Counter(s.code or "converted" for s in stats)))
     out(
-        f"roles: advisor taken from another staff member {sum(s.owner_fallback for s in stats)}, "
+        f"roles: the lead's owner taken as the advisor {sum(s.owner_fallback for s in stats)}, "
         f"weak advisor match {sum(s.weak_advisor for s in stats)}"
     )
     out(_line("speakers per call", Counter(s.speakers for s in stats)))

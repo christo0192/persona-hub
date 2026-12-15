@@ -5,7 +5,7 @@ refused, never guessed. Invented names only."""
 from __future__ import annotations
 
 import pytest
-from captions_fixtures import ADVISOR_ID, MANAGER_ID, OWNER_ID, people, roster
+from captions_fixtures import ADVISOR_ID, MANAGER_ID, OWNER_ID, STAFF, people, roster
 
 from hub_worker.captions.roles import (
     ADVISOR,
@@ -17,6 +17,7 @@ from hub_worker.captions.roles import (
     REFUSE_LEAD_NOT_FOUND,
     REFUSE_SINGLE_SPEAKER,
     Person,
+    Roster,
     decide,
     label_info,
 )
@@ -87,7 +88,9 @@ def test_a_lead_in_another_script_or_on_a_device_is_the_lead_when_the_advisor_is
 
 def test_advisor_not_found() -> None:
     assert roles("Kelto Brunwick", "Mira Testlead").refused == REFUSE_ADVISOR_NOT_FOUND
-    assert roles("Zorvan Quillet", "Mira Testlead", advisor=None, owner=None).refused is None  # strong staff
+    # neither the advisor nor the owner is known: a staff name alone decides nothing
+    d = roles("Zorvan Quillet", "Mira Testlead", advisor=None, owner=None)
+    assert d.refused == REFUSE_ADVISOR_NOT_FOUND
     # the advisor's label in another script: no positive match, refused
     assert roles("ज़ोरवन", "Mira Testlead").refused == REFUSE_ADVISOR_NOT_FOUND
 
@@ -115,14 +118,17 @@ def test_a_second_staff_member_is_sales_rep_2() -> None:
     assert d.roles == {"Zorvan Quillet": ADVISOR, "Brexa Tumwold": "Sales Rep - 2", "Mira Testlead": LEAD}
 
 
-def test_a_colleague_who_took_the_call_is_the_advisor_on_a_strong_match() -> None:
+def test_the_owner_who_took_the_call_is_the_advisor_on_a_strong_match() -> None:
     d = roles("Advi Sorname", "Mira Testlead")  # the call's advisor is not on it; the owner is
     assert d.refused is None and d.owner_fallback
     assert d.roles == {"Advi Sorname": ADVISOR, "Mira Testlead": LEAD}
     # a weak match never counts in the fallback
     assert roles("Advi", "Mira Testlead").refused == REFUSE_ADVISOR_NOT_FOUND
-    # two strong staff and no advisor: not exactly one, refused
-    assert roles("Advi Sorname", "Brexa Tumwold", "Mira Testlead").refused == REFUSE_ADVISOR_NOT_FOUND
+    # another staff member beside the owner is more staff
+    two = roles("Advi Sorname", "Brexa Tumwold", "Mira Testlead")
+    assert two.refused is None and two.roles["Brexa Tumwold"] == "Sales Rep - 2"
+    # any other staff member never stands in for the advisor
+    assert roles("Brexa Tumwold", "Mira Testlead").refused == REFUSE_ADVISOR_NOT_FOUND
 
 
 def test_the_swap_a_weak_advisor_match_cannot_decide_alone() -> None:
@@ -159,3 +165,71 @@ def test_keep_words_are_not_name_words() -> None:
 
 def test_manager_id_is_known() -> None:
     assert R.match(label_info("Brexa Tumwold"), MANAGER_ID) == "strong"
+
+
+# ------------------------------------------------------------------ the owner fallback
+
+PRILO = Person(105, "prilo.vantesh@example.org", ("Prilo Vantesh",))  # staff the lead shares a name with
+
+
+def test_a_lead_with_a_staff_members_name_is_never_taken_for_the_advisor() -> None:
+    """The call's advisor matches no label and the LEAD's label is a full staff name: the lead must
+    never be taken for the advisor. Every case is refused."""
+    r = roster(PRILO)
+    devanagari = "ज़ोरवन"
+    assert roles("iPhone", "Prilo Vantesh", r=r).refused == REFUSE_ADVISOR_NOT_FOUND  # on a device
+    assert roles(devanagari, "Prilo Vantesh", r=r).refused == REFUSE_ADVISOR_NOT_FOUND  # other script
+    # a stale advisor id (pointing at the owner): the real advisor joins with the first name only
+    assert roles("Zorvan", "Prilo Vantesh", advisor=OWNER_ID, r=r).refused == REFUSE_ADVISOR_NOT_FOUND
+    # the advisor joins under a nickname nobody has: the speaker left is named and matches nobody
+    assert roles("Zed", "Prilo Vantesh", r=r).refused == REFUSE_ADVISOR_NOT_FOUND
+
+
+def test_only_an_active_owner_with_a_clear_lead_stands_in() -> None:
+    def with_owner(owner: Person) -> Roster:
+        return Roster([STAFF[0], owner, STAFF[2]])
+
+    owner = Person(OWNER_ID, "advi.sorname@example.org", ("Advi Sorname",))
+    d = roles("Advi Sorname", "Mira Testlead", r=with_owner(owner))
+    assert d.refused is None and d.owner_fallback and d.roles["Mira Testlead"] == LEAD
+    inactive = Person(OWNER_ID, "advi.sorname@example.org", ("Advi Sorname",), active=False)
+    assert roles("Advi Sorname", "Mira Testlead", r=with_owner(inactive)).refused == REFUSE_ADVISOR_NOT_FOUND
+    # the speaker left matches someone, even weakly: refused
+    assert roles("Advi Sorname", "Brexa", r=with_owner(owner)).refused == REFUSE_ADVISOR_WEAK
+
+
+def test_a_strong_advisor_with_a_second_strong_staff_match_finds_no_lead() -> None:
+    assert roles("Zorvan Quillet", "Prilo Vantesh", r=roster(PRILO)).refused == REFUSE_LEAD_NOT_FOUND
+
+
+# ------------------------------------------------------------------ devices, rooms, hidden characters
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "LAPTOP-7QK2PLM", "DESKTOP-AB12CD", "Galaxy S23", "Redmi Note 12", "Dell Latitude",
+        "Lenovo ThinkPad", "HP EliteBook", "Conference Room B", "Training Room", "Admissions Desk",
+        "Pixel 7 Pro", "Zorvan 2", "iPhone (2)", "Board Room 3",
+    ],
+)  # fmt: skip
+def test_devices_hosts_and_rooms_are_anonymous(label: str) -> None:
+    assert label_info(label).kind == "anonymous"
+    # the advisor's first name with such a lead label: the A1 swap through a device, refused
+    assert roles("Zorvan", label).refused == REFUSE_ADVISOR_WEAK
+
+
+def test_two_name_words_beside_digits_are_still_a_person() -> None:
+    assert label_info("Mira Testlead 2").kind == "named"
+    assert label_info("Mira Testlead (Acme 2)").kind == "named"
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Zor​van Quil‍let", "Zor­van Quillet", "Ｚｏｒｖａｎ Quillet",
+        "ZorvanQuillet", "‎Zorvan Quillet‏",
+    ],
+)
+def test_hidden_characters_camel_case_and_full_width_labels_match(label: str) -> None:
+    assert match(label) == "strong"

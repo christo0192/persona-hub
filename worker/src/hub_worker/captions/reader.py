@@ -5,11 +5,13 @@ through; `fetch_text`, `fetch_text_ahead` when the source has it, `probe_text`).
 transcript id go through untouched: their texts are exactly the source's. A caption key's text is
 converted (`convert.convert`) right after the read, before anything else sees it: the job runner's
 fetch-ahead cache, the masker, the chat store and the quality tools only ever hold converted text.
-The raw text is dropped as soon as it is converted.
+The raw text is dropped as soon as it is converted. Conversion runs before the job's lease heartbeat
+starts, so it is bounded: every pattern is linear and the raw text is capped (`convert.RAW_FACTOR`
+times HUB_CAPTIONS_MAX_CHARS), which keeps one text to a few seconds, far below the lease.
 
 A text that is not handed on comes back as a `TranscriptText` with `refused` set to a fixed code
-and no text: every consumer already treats an empty text as nothing to analyse. With the mode off
-caption keys are not read at all (`captions_off`).
+and no text: every consumer already treats an empty text as nothing to analyse. Unless the mode
+is on (off or dry_run) caption keys are not read at all (`captions_off`): their jobs wait.
 
 The roles need the people: the call rows (advisor, the lead's owner) are read once per fetch, the
 roster (people and aliases) once until `invalidate` (after each facts run). When either cannot be
@@ -57,7 +59,7 @@ select c.call_id, c.pa_person_id, l.owner_person_id
   from worker.call c join worker.lead l on l.lead_id = c.lead_id
  where c.call_id = any(%s)
 """
-_PEOPLE = "select p.person_id, p.email, p.name, p.pa_name from worker.person p"
+_PEOPLE = "select p.person_id, p.email, p.name, p.pa_name, p.is_active from worker.person p"
 _ALIASES = "select a.person_id, a.alias from worker.owner_alias a where a.source <> 'sf_owner_id'"
 
 
@@ -86,8 +88,13 @@ class DbPeople:
                 for pid, alias in aliases:
                     names.setdefault(int(pid), []).append(str(alias))
                 emails = {int(r[0]): r[1] for r in people}
+                active = {int(r[0]): bool(r[4]) for r in people}
                 self._roster = Roster(
-                    (Person(pid, emails.get(pid), tuple(n)) for pid, n in names.items()), self._keep()
+                    (
+                        Person(pid, emails.get(pid), tuple(n), active.get(pid, False))
+                        for pid, n in names.items()
+                    ),
+                    self._keep(),
                 )
             return self._roster
 
@@ -167,12 +174,12 @@ class CaptionReader:
         caption = [k for k in keys if is_caption_id(k.transcript_id)]
         if not caption:
             return self._source.fetch_text(keys, **kw), []
-        if self.settings.off:
+        if not self.settings.on:
             real = [k for k in keys if not is_caption_id(k.transcript_id)]
             out = dict(self._source.fetch_text(real, **kw)) if real else {}
             for k in caption:
                 out[_pair(k)] = _refused(k, conv.OFF)
-            log.info("caption reader: %d caption keys not read (captions off)", len(caption))
+            log.info("caption reader: %d caption keys not read (captions not on)", len(caption))
             return out, []
         texts = self._source.fetch_text(keys, **kw)
         stats = self._read(caption, texts)
@@ -183,7 +190,7 @@ class CaptionReader:
         caption = [k for k in keys if is_caption_id(k.transcript_id)]
         if not caption:
             return ahead(keys, **kw)
-        if self.settings.off:
+        if not self.settings.on:
             real = [k for k in keys if not is_caption_id(k.transcript_id)]
             result = ahead(real, **kw) if real else AheadFetch({}, 0, 0)
             if result is None:

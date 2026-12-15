@@ -293,8 +293,8 @@ class TextFetcher:
             budget = s.max_chars - self._chars - own_chars
             for k in others:  # claim order: keep the first ones that fit, stop at the first that does not
                 t = texts.get(_pair(k))
-                if t is None:
-                    continue
+                if t is None or t.refused is not None:
+                    continue  # a refused caption text is not kept: its job reads it again when due
                 if len(t.text) > budget:
                     break
                 self._cache[_triple(k)] = _Entry(t, now)

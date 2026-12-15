@@ -3,10 +3,9 @@
 Formats a fetched caption-key text can have (`text_format`):
 - `vtt`: the first non-blank line (after a byte-order mark) starts with WEBVTT, or there is no
   header but at least one cue timing line (`... --> ...`);
-- `plain`: already the internal turn format: at least 90% of the non-blank lines are turn lines
-  and every label is in the known label vocabulary (Prospect, Sales Rep, Unknown, a single letter
-  or number). A turn line whose label is anything else (a person's name) fails: labels are never
-  masked;
+- `plain`: already the internal turn format: every non-blank line is a turn line whose label is in
+  the known label vocabulary (Prospect, Sales Rep, Unknown, a single letter or number). One line
+  that is not, or whose label is anything else (a person's name), fails: labels are never masked;
 - `unknown`: anything else.
 
 Parsing (`parse`): blocks are separated by blank lines; NOTE, STYLE and REGION blocks and the
@@ -24,6 +23,9 @@ a cue with no label at all is unlabelled (speaker None).
 A cue whose text equals the previous one of the same speaker, or is a prefix of it, and that starts
 within 2 seconds of that one's end is a rolling repeat and is dropped; when the previous one is a
 prefix of the new one, the previous one takes the longer text.
+
+Every pattern runs in linear time: tags are bounded in length, and a line longer than `LINE_MAX`
+  characters is speech, never a label (the converter also caps the whole file).
 
 Everything here stays in memory: the labels are display names. Nothing is logged.
 """
@@ -43,10 +45,11 @@ _TIME = re.compile(rf"^\s*(?:{_TIME_HMS}|{_TIME_MS})\s*$")
 _ARROW = "-->"
 _SKIP_BLOCKS = re.compile(r"^(?:NOTE|STYLE|REGION)(?:\s|$)")
 _HEADER = re.compile(r"^WEBVTT(?:\s|$)")
-_VOICE = re.compile(r"<v(?:\.[^\s>]*)?\s+([^>]*)>", re.IGNORECASE)
-_VOICE_OPEN = re.compile(r"<v(?:\.[^\s>]*)?\s+([^<>]*)$", re.IGNORECASE)  # a voice tag never closed
-_TAG = re.compile(r"<[^>]*>")
-_TAG_SPAN = re.compile(r"<[^<>]*>")
+_VOICE = re.compile(r"<v(?:\.[^\s<>]{0,40})?[ \t]{1,20}([^<>\n]{0,200})>", re.IGNORECASE)
+# a voice tag never closed
+_VOICE_OPEN = re.compile(r"<v(?:\.[^\s<>]{0,40})?[ \t]{1,20}([^<>\n]{0,200})$", re.IGNORECASE)
+_TAG = re.compile(r"<[^<>\n]{0,500}>")
+_TAG_SPAN = re.compile(r"<[^<>]{0,500}>")
 _SENTENCE = re.compile(r"[.?!,;]")
 _LABELLED = re.compile(r"^(?P<label>[^:\n]{1,60}?)\s*:\s+(?P<text>.+)$")
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
@@ -70,7 +73,8 @@ DISCOURSE = frozenset(
     )
 )  # fmt: skip
 ROLL_GAP_S = 2.0
-PLAIN_SHARE = 0.9
+# a payload line longer than this is speech: never read as a speaker label
+LINE_MAX = 5000
 _PLAIN_LABEL = re.compile(
     r"^(?:prospect(?:\s*-?\s*\d{1,3})?|sales\s+rep(?:\s*-?\s*\d{1,3})?|unknown|[a-z]|\d{1,3})$", re.IGNORECASE
 )
@@ -118,18 +122,17 @@ def text_format(text: str) -> str:
         return "vtt" if _HEADER.match(_strip_bom(text).lstrip()) else "unknown"
     if _HEADER.match(lines[0].strip()) or any(is_timing_line(ln) for ln in lines):
         return "vtt"
-    matched = 0
     for ln in lines:
-        m = LINE_RE.match(ln)
-        if m is None:
-            continue
-        if not _PLAIN_LABEL.match(m.group(1).strip()):
-            return "unknown"  # a label that may be a name: labels are never masked
-        matched += 1
-    return "plain" if matched >= PLAIN_SHARE * len(lines) else "unknown"
+        m = LINE_RE.match(ln) if len(ln) <= 4 * LINE_MAX else None
+        if m is None or not _PLAIN_LABEL.match(m.group(1).strip()):
+            return "unknown"  # a line unchecked, or a label that may be a name: never handed on
+    return "plain"
 
 
 def _seconds(value: str) -> float | None:
+    value = value.strip()
+    if len(value) > 20:
+        return None
     m = _TIME.match(value)
     if m is None:
         return None
@@ -151,7 +154,10 @@ def _timing(line: str) -> tuple[float | None, float | None]:
 
 def speaker_label(line: str) -> tuple[str, str] | None:
     """(label, text) when the line starts with a speaker label (module text), else None."""
-    m = _LABELLED.match(line.strip())
+    line = line.strip()
+    if len(line) > LINE_MAX:
+        return None
+    m = _LABELLED.match(line)
     if m is None:
         return None
     label = m.group("label").strip()
@@ -225,7 +231,7 @@ def _payload(
             if not text:
                 continue
         else:
-            m = _LABELLED.match(text)
+            m = _LABELLED.match(text) if len(text) <= LINE_MAX else None
             if m is not None:
                 parsed.suspects.append(m.group("label"))  # "X: ..." not taken as a speaker
         if current is None or current.label != speaker:

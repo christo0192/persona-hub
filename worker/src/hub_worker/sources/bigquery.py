@@ -324,7 +324,7 @@ def _texts(
                 matches = []
         for k in matches:
             key = (k.call_id, k.transcript_id)
-            # several rows per call happen; keep the one with the most text (design 7.1)
+            # several rows per call happen; keep the one with the most text
             if key not in out or len(text) > len(out[key].text):
                 out[key] = TranscriptText(key[0], key[1], k.hubspot_id, text)
     return out

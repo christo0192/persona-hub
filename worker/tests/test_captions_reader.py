@@ -212,6 +212,81 @@ def test_a_consumer_that_forgets_the_reader_is_refused_by_every_gate() -> None:
     assert "RAW_CAPTIONS" not in Masker(WORDS).mask(convert(raw).text).masked.leaks
 
 
+# ------------------------------------------------------------------ names that try to slip past
+
+
+@pytest.mark.parametrize(
+    ("lead_label", "spoken", "gone"),
+    [
+        ("Mi​ra Test​lead", "Yes this is Mira Testlead.", ("mira", "testlead")),  # zero-width
+        ("MiraTestlead", "Yes this is Mira, mira here.", ("mira", "testlead")),  # camel case
+        ("mira92", "Yes this is Mira.", ("mira",)),  # a username: letters joined to digits
+        ("Mi­ra Testlead", "Yes this is Mira.", ("mira",)),  # soft hyphen
+        ("June Testlead", "Yes this is June, JUNE Testlead.", ("june", "testlead")),  # a month
+        ("June", "Yes this is June.", ("june",)),  # a month alone
+        ("Mac Testlead", "Yes this is Mac.", ("mac",)),  # a device word as a name
+        ("Mira Testlead", "Yes this is Ｍｉｒａ.", ("mira",)),  # full-width speech
+        ("Ｍｉｒａ Testlead", "Yes this is Mira.", ("mira",)),  # full-width label
+        ("Mira Testlead", "Yes this is Mi​ra and mira's plan.", ("mira",)),  # hidden in speech
+    ],
+)
+def test_names_that_tried_to_slip_past_are_scrubbed(
+    lead_label: str, spoken: str, gone: tuple[str, ...]
+) -> None:
+    cues = [Cue(0, ADVISOR, "Hello, is that you? We spoke last week."), Cue(4, lead_label, spoken)]
+    out = convert(vtt(cues))
+    assert out.refused is None, out.refused
+    low = out.text.lower()
+    for word in gone:
+        assert word not in low
+
+
+def test_a_common_word_of_a_name_stays_in_lower_case() -> None:
+    cues = [Cue(0, ADVISOR, "Can you join in june?"), Cue(4, "June Testlead", "Yes, June here, june works.")]
+    out = convert(vtt(cues))
+    assert out.refused is None
+    assert "in june?" in out.text and "June here" not in out.text and "june works" in out.text
+
+
+def test_device_and_room_words_of_an_anonymous_label_are_not_scrubbed() -> None:
+    cues = [
+        Cue(0, ADVISOR, "Is your Galaxy phone better than a Dell laptop in the conference room?"),
+        Cue(4, "Galaxy S23", "The Note and the Pro are fine. I trained in a training room."),
+    ]
+    out = convert(vtt(cues))
+    assert out.refused is None
+    for word in ("Galaxy", "Dell", "conference room", "Note", "Pro", "training room"):
+        assert word in out.text
+
+
+def test_a_bracketed_part_of_a_label_is_not_a_name() -> None:
+    cues = [Cue(0, ADVISOR, "Hello."), Cue(4, "Mira Testlead (she/her)", "She said she would learn.")]
+    out = convert(vtt(cues))
+    assert out.refused is None and "She said she would learn." in out.text
+
+
+def test_plain_text_must_be_turn_lines_throughout() -> None:
+    good = "".join(f"Speaker Prospect - 1 [0:00:0{i}.000]: hi\n" for i in range(9))
+    assert convert(good).refused is None
+    assert convert(good + "Mira Testlead: my number\n").refused == conv.UNKNOWN_FORMAT
+
+
+def test_the_independent_self_check_catches_what_the_scrub_misses(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the scrub is broken on purpose: the letters-only pass must still refuse the call
+    monkeypatch.setattr(conv._Matcher, "scrub", lambda self, text: (text, 0))
+    monkeypatch.setattr(conv._Matcher, "spans", lambda self, text: [])
+    assert convert(vtt(conversation())).refused == conv.NAME_LEFT
+    # and a name hidden by a hyphen inside the word, which the scrub cannot see
+    monkeypatch.undo()
+    cues = [*conversation(), Cue(31, ADVISOR, "Thanks Mi-ra, and Test-lead too.")]
+    assert convert(vtt(cues)).refused == conv.NAME_LEFT
+
+
+def test_a_raw_text_far_over_the_limit_is_refused_before_reading() -> None:
+    out = convert(vtt(conversation()) + "x" * 5000, max_chars=1000)
+    assert out.refused == conv.TOO_LONG and out.stats.fmt == "unknown"
+
+
 # ------------------------------------------------------------------ the reader
 
 
@@ -330,8 +405,27 @@ def make_name(rng: random.Random) -> str:
     return "".join(rng.choice(SYLL) for _ in range(2)).capitalize()
 
 
+MONTHS = ("June", "May", "April", "August")
+DEVICE_LEADS = ("Galaxy S23", "LAPTOP-7QK2PLM", "Conference Room B", "Dell Latitude", "Redmi Note 12")
+
+
+def wide(text: str) -> str:
+    """Full-width letters."""
+    return "".join(chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in text)
+
+
 def odd_label(rng: random.Random, first: str, last: str) -> str:
-    form = rng.randrange(9)
+    form = rng.randrange(14)
+    if form == 9:
+        return f"{first[:2]}\u200b{first[2:]} {last}"  # zero-width space inside
+    if form == 10:
+        return f"{first[:3]}\u00ad{first[3:]} {last}"  # soft hyphen inside
+    if form == 11:
+        return f"{first}{last}"  # camel case
+    if form == 12:
+        return f"{wide(first)} {last}"  # full-width letters
+    if form == 13:
+        return f"{first.lower()}{rng.randrange(10, 99)}"  # a username
     if form == 0:
         return f"{first} {last}"
     if form == 1:
@@ -355,32 +449,56 @@ def secrets_of(*names: str) -> set[str]:
     return {folded(n) for n in names if len(n) >= 3}
 
 
-def spoken(rng: random.Random, name: str) -> str:
-    glue = rng.choice(["{}", "({})", "{}'s", "{},", "{}.", "-{}-", "{}_", "{}2", "“{}”"])
+def spoken(rng: random.Random, name: str, *, lower: bool = True) -> str:
+    glue = rng.choice(
+        ["{}", "({})", "{}'s", "{},", "{}.", "-{}-", "{}_", "{}2", "\u201c{}\u201d", "{}\u2019s"]
+    )
+    form = rng.randrange(6)
+    if form == 0 and lower:
+        name = name.lower()  # lower case, possessive or not
+    elif form == 1:
+        name = wide(name)
+    elif form == 2 and len(name) > 3:
+        name = f"{name[:2]}\u200b{name[2:]}"
+    elif form == 3:
+        name = name.upper()
     return glue.format(name)
 
 
 def build_call(rng: random.Random, staff_first: str, staff_last: str) -> tuple[str, set[str]]:
     lead_first, lead_last = make_name(rng), make_name(rng)
+    month = rng.random() < 0.1
+    if month:
+        lead_first = rng.choice(MONTHS)  # a month as a name: scrubbed when written with a capital
     other = rng.random() < 0.15
-    lead_label = rng.choice(OTHER) if other else odd_label(rng, lead_first, lead_last)
+    device = not other and rng.random() < 0.1
+    if other:
+        lead_label = rng.choice(OTHER)
+    elif device:
+        lead_label = rng.choice(DEVICE_LEADS)
+    else:
+        lead_label = odd_label(rng, lead_first, lead_last)
     adv_label = rng.choice(
         [f"{staff_first} {staff_last}", f"{staff_last} {staff_first}", f"{staff_first} {staff_last} (2)"]
     )
     secrets = secrets_of(staff_first, staff_last)
-    if not other:
-        secrets |= secrets_of(lead_first, lead_last)
-    else:
+    if other:
         secrets |= secrets_of(lead_label)
+    elif device:
+        pass  # a device label carries no name: the lead's name is only spoken (the masker's part)
+    elif lead_label[:1].islower() and lead_label[-2:].isdigit():
+        secrets |= secrets_of(lead_first)  # a username: its letters are the name
+    else:
+        secrets |= secrets_of(lead_first, lead_last)
     cues: list[str] = ["WEBVTT", ""]
     t = 0.0
     for i in range(rng.randrange(4, 14)):
         who = adv_label if i % 2 == 0 else lead_label
         partner = (lead_first if not other else lead_label) if i % 2 == 0 else staff_first
         words = [rng.choice(FILLER) for _ in range(rng.randrange(3, 12))]
-        words.insert(rng.randrange(len(words) + 1), spoken(rng, partner))
+        words.insert(rng.randrange(len(words) + 1), spoken(rng, partner, lower=not month))
         if rng.random() < 0.3:
-            words.insert(0, spoken(rng, (staff_first if i % 2 == 0 else lead_first)))
+            words.insert(0, spoken(rng, (staff_first if i % 2 == 0 else lead_first), lower=not month))
         line = f"{who}: {' '.join(words)}"
         if rng.random() < 0.1:  # two speakers in one cue
             line += f"\n{lead_label if i % 2 == 0 else adv_label}: {rng.choice(FILLER)} {rng.choice(FILLER)}"
