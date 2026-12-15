@@ -9,8 +9,10 @@ analysed against an empty state while a restore is still possible. The restore n
 run and never reads a transcript: it only reads `doc_json` of the archive row and writes rows back.
 
 One pass (`restore_pending`):
-1. Pending restores asked more than HUB_RESTORE_WAIT_HOURS ago fail as `wait_expired`
-   (`worker.restore_expire`), so the transcripts they hold go on; this runs in every mode.
+1. Pending restores asked more than HUB_RESTORE_WAIT_HOURS ago get one last read (when reading is
+   on, the day's allowance and the pass's time allow it), then those still pending fail as
+   `wait_expired` (`worker.restore_expire`), so the transcripts they hold go on; the expiry runs in
+   every mode.
 2. HUB_RESTORE_MODE=hold: nothing is read (the leads stay pending until the wait runs out). No
    archive configured: the same, said once a run.
 3. At most HUB_RESTORE_BATCH pending records, fewest tries first and then oldest asked (a lead
@@ -26,17 +28,18 @@ One pass (`restore_pending`):
      too low for that day's partition; /healthz says so): each lead of that read counts one try
      (`restore_tries`, with the error) and STAYS pending, its transcripts held, until the one wait,
      HUB_RESTORE_WAIT_HOURS, runs out. Tries only order the queue. The other days go on.
-   - Per lead, a definite answer fails the restore at once: no row: failed `archive_row_missing`
-     (an error: the proof found it before the removal). The row is checked before anything is
-     written: its content digest is the record's (`digest_mismatch`), the SHA-256 of its `doc_json`
-     is that digest (`corrupt`), the document parses, is of a schema version this code reads
-     (`schema_unknown`) and validates, and names the lead (`corrupt`). Then
-     `worker.restore_lead_analysis`, in the lead's own transaction, with the archived text: the
-     database checks its SHA-256 against the record again before parsing it, and puts every analysis
-     row back atomically or writes nothing (its refusals, such as `conflict` when the lead already
-     has analysis, fail the restore with that code; a row the database rejects fails it as
-     `rejected`). A restore that is not exact (calls missing, events skipped, a call moved on) keeps
-     its record as `partial`, with what was left out.
+   - Per lead. Answers an operator can repair (REPAIRABLE) keep the record pending with the reason,
+     its transcripts held and /healthz warning at once, until the wait runs out: no row
+     (`archive_row_missing`: the proof had found it, so most likely the archive object or table),
+     a schema version this code does not read (`schema_unknown`: a rollback), a row the database
+     rejects (`rejected`: a constraint). Definite answers fail at once: the stored text does not
+     hash to its digest (`corrupt`, `digest_mismatch`), the lead already has analysis (`conflict`),
+     and the database's other refusals. The row is checked before anything is written (digest,
+     bytes, parse, version, lead); then `worker.restore_lead_analysis`, in the lead's own
+     transaction, with the archived text: the database checks its SHA-256 against the record again
+     before parsing it, and puts every analysis row back atomically or writes nothing. A restore
+     that is not exact (calls missing, events skipped, a call moved on) keeps its record as
+     `partial`, with what was left out.
 4. The counts (restored, exact, partial, failed by reason, rows per table, calls missing) go to the
    facts run's log and to sync_state facts / restore. No lead id is logged or stored.
 
@@ -57,7 +60,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Protocol
 
 import psycopg
@@ -79,7 +82,10 @@ TIMEOUTS = Timeouts(statement_ms=120_000, lock_ms=5_000, idle_in_transaction_ms=
 PASS_SECONDS = 180  # the most a pass reads for: it holds the facts lock
 
 _EXPIRE = "select worker.restore_expire(%s)"
-_LIST = "select lead_id, archived_at, content_digest, restore_tries from worker.restore_pending_list(%s)"
+_LIST = (
+    "select lead_id, archived_at, content_digest, restore_tries, restore_asked_at"
+    " from worker.restore_pending_list(%s)"
+)
 _ONE = "select lead_id, archived_at, content_digest, restore_state from worker.restore_record(%s)"
 _RESULT = "select worker.restore_result(%s, %s, %s)"
 _RESTORE = "select worker.restore_lead_analysis(%s, %s)"
@@ -106,6 +112,12 @@ class Record:
     archived_at: datetime
     digest: str
     tries: int = 0
+    asked_at: datetime | None = None
+
+
+# answers an operator can repair (the archive object, a rollback, a constraint): the record stays
+# pending with the reason, its transcripts held and the warning raised, until the wait runs out
+REPAIRABLE = ("archive_row_missing", "schema_unknown", "rejected")
 
 
 def mark_day(at: datetime) -> date:
@@ -148,12 +160,19 @@ class _Pass:
         self.counts: Counter[str] = Counter()
         self.failed: Counter[str] = Counter()
         self.rows: Counter[str] = Counter()
+        self.held: Counter[str] = Counter()
         self.stopped: str | None = None
 
     def fail(self, lead_id: str, code: str) -> None:
         with transaction(self.conn, TIMEOUTS):
             self.conn.execute(_RESULT, [lead_id, "failed", code])
         self.failed[code] += 1
+
+    def hold(self, lead_id: str, code: str) -> None:
+        """An answer an operator can repair: one more try, the reason recorded, still pending."""
+        with transaction(self.conn, TIMEOUTS):
+            self.conn.execute(_RESULT, [lead_id, "pending", code])
+        self.held[code] += 1
 
     def read_failed(self, rec: Record, code: str) -> None:
         """One more try for a read error: the record stays pending (its transcripts held) until the
@@ -165,11 +184,10 @@ class _Pass:
             self.counts["read_too_large"] += 1
 
     def restore(
-        self, records: list[Record], reader: FetchReader, clock: Callable[[], float] = time.monotonic
+        self, records: list[Record], reader: FetchReader, deadline: float, clock: Callable[[], float]
     ) -> None:
-        """One archive read per mark day and at most 1000 leads, then each lead; reads stop when
-        PASS_SECONDS have passed (the rest wait for the next pass)."""
-        deadline = clock() + PASS_SECONDS
+        """One archive read per mark day and at most 1000 leads, then each lead; reads stop at
+        `deadline` (the rest wait for the next pass)."""
         by_day: dict[date, list[Record]] = {}
         for rec in records:  # the queue's order, kept inside each day
             by_day.setdefault(mark_day(rec.archived_at), []).append(rec)
@@ -207,13 +225,17 @@ class _Pass:
 
     def one(self, lead_id: str, digest: str, row: Any) -> dict[str, Any] | None:
         if row is None:
-            self.fail(lead_id, "archive_row_missing")
-            log.error("restore: an archived lead's row is missing from the archive (archive_row_missing)")
+            self.hold(lead_id, "archive_row_missing")
+            log.error("restore: an archived lead's row is not in the archive (archive_row_missing); it stays "
+                      "pending until the wait runs out: check the archive object and table")  # fmt: skip
             return None
         try:
             text = checked_doc(lead_id, digest, row)
         except DocError as exc:
-            self.fail(lead_id, exc.code)
+            if exc.code in REPAIRABLE:  # schema_unknown: the code is older than the archive
+                self.hold(lead_id, exc.code)
+            else:  # the stored text does not match its digest: definite
+                self.fail(lead_id, exc.code)
             return None
         try:
             with transaction(self.conn, TIMEOUTS):
@@ -221,8 +243,9 @@ class _Pass:
         except psycopg.OperationalError:
             raise
         except psycopg.Error as exc:
-            log.warning("restore: the database rejected a document (%s)", type(exc).__name__)
-            self.fail(lead_id, "rejected")
+            log.warning("restore: the database rejected a document (%s); it stays pending",
+                        type(exc).__name__)  # fmt: skip
+            self.hold(lead_id, "rejected")
             return None
         got = dict(got or {})
         if not got.get("restored"):
@@ -252,6 +275,7 @@ class _Pass:
         out: dict[str, Any] = {
             **dict(sorted(self.counts.items())),
             "failed": dict(sorted(self.failed.items())),
+            "held": dict(sorted(self.held.items())),
             "rows": dict(sorted(self.rows.items())),
         }
         if self.stopped:
@@ -268,17 +292,32 @@ def restore_pending(
 ) -> dict[str, Any]:
     """One restore pass (module text). Returns its counts; raises only when the database cannot be
     reached (the caller logs it; the facts run before it has committed)."""
+    deadline = clock() + PASS_SECONDS
     with transaction(conn, TIMEOUTS):
-        expired = int(conn.execute(_EXPIRE, [settings.wait_hours]).fetchone()[0] or 0)  # type: ignore[index]
         db_now = conn.execute("select now()").fetchone()[0]  # type: ignore[index]
         kept = bookkeeping.get_state(conn, STATE_LANE, STATE_SOURCE).detail
+    today = db_now.astimezone(IST).date().isoformat()
+    done = int(kept.get("done", 0) or 0) if kept.get("day") == today else 0
+    out: dict[str, Any] = {"mode": settings.mode}
+    p = _Pass(conn)
+    reading = not settings.hold and reader is not None and done < settings.day_max
+    asked = min(settings.batch, settings.day_max - done) if reading else 0
+    if reading:
+        # one last read of the restores whose wait runs out now, before they are marked failed
+        with transaction(conn, TIMEOUTS):
+            listed = [Record(r[0], r[1], r[2], int(r[3] or 0), r[4]) for r in conn.execute(_LIST, [1000])]
+        cutoff = db_now - timedelta(hours=settings.wait_hours)
+        due = [r for r in listed if r.asked_at is not None and r.asked_at < cutoff][:asked]
+        out["last_reads"] = len(due)
+        if due:
+            assert reader is not None
+            p.restore(due, reader, deadline, clock)
+    with transaction(conn, TIMEOUTS):
+        expired = int(conn.execute(_EXPIRE, [settings.wait_hours]).fetchone()[0] or 0)  # type: ignore[index]
+    out["wait_expired"] = expired
     if expired:
         log.warning("restore: %d pending restores waited too long and failed (wait_expired); their "
                     "transcripts go on", expired)  # fmt: skip
-    today = db_now.astimezone(IST).date().isoformat()
-    done = int(kept.get("done", 0) or 0) if kept.get("day") == today else 0
-    out: dict[str, Any] = {"mode": settings.mode, "wait_expired": expired}
-    p = _Pass(conn)
     if settings.hold:
         out["skipped"] = "hold"
     elif reader is None:
@@ -286,12 +325,15 @@ def restore_pending(
     elif done >= settings.day_max:
         out["skipped"] = "day_max"
     else:
-        with transaction(conn, TIMEOUTS):
-            asked = min(settings.batch, settings.day_max - done)
-            records = [Record(r[0], r[1], r[2], int(r[3] or 0)) for r in conn.execute(_LIST, [asked])]
-        out["asked"] = len(records)
+        records: list[Record] = []
+        room = asked - int(out.get("last_reads", 0))
+        if room > 0 and not p.stopped:
+            with transaction(conn, TIMEOUTS):
+                rows = conn.execute(_LIST, [room]).fetchall()
+            records = [Record(r[0], r[1], r[2], int(r[3] or 0), r[4]) for r in rows]
+        out["asked"] = len(records) + int(out.get("last_reads", 0))
         if records:
-            p.restore(records, reader, clock)
+            p.restore(records, reader, deadline, clock)
     out.update(p.summary())
     restored = int(p.counts.get("restored", 0))
     with transaction(conn, TIMEOUTS):
@@ -333,15 +375,15 @@ def restore_one(conn: psycopg.Connection, reader: FetchReader, lead_id: str) -> 
     got = p.one(lead_id, digest, fetched.get(lead_id))
     if got is not None and got.get("restored"):
         return {"result": "restored", **got}
-    code = next(iter(p.failed), None) or (got or {}).get("error") or "rejected"
+    code = next(iter(p.failed), None) or next(iter(p.held), None) or (got or {}).get("error") or "rejected"
     return {"result": str(code)}
 
 
-def drop_one(conn: psycopg.Connection, lead_id: str) -> dict[str, Any]:
+def drop_one(conn: psycopg.Connection, lead_id: str, *, apply: bool = True) -> dict[str, Any]:
     """The manual giving up (`python -m hub_worker --restore-drop <id>`) of a failed or partial
-    restore of a stored lead: deletes its removal record and text-free exchanges
-    (`worker.restore_drop`) and returns what was given up, counts only; {"dropped": false,
-    "reason": ...} for any other record."""
+    restore of a stored lead (`worker.restore_drop`): with `apply` False only what would be given
+    up (`droppable` true), else its removal record and text-free exchanges are deleted; counts only;
+    {"dropped": false, "reason": ...} for any other record."""
     with transaction(conn, TIMEOUTS):
-        got = conn.execute("select worker.restore_drop(%s)", [lead_id]).fetchone()[0]  # type: ignore[index]
+        got = conn.execute("select worker.restore_drop(%s, %s)", [lead_id, apply]).fetchone()[0]  # type: ignore[index]
     return dict(got or {})

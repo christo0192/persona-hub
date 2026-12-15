@@ -556,8 +556,9 @@ def restore_lead(
 
 def restore_drop(lead_id: str, db: DbSettings, *, out: Callable[[str], None] = print) -> int:
     """`--restore-drop <id>`: give up the failed or partial restore of a STORED lead
-    (hub_worker.archive.restore, `drop_one`): its removal record and text-free exchanges are deleted;
-    prints what was given up (state, reason, counts; never text). Exit 0 dropped, 1 refused."""
+    (hub_worker.archive.restore, `drop_one`). First prints what will be given up (state, reason,
+    counts, archive day; never text or the id), then deletes its removal record and text-free
+    exchanges. Exit 0 dropped, 1 refused."""
     import re
 
     from hub_worker.archive.restore import drop_one
@@ -566,17 +567,25 @@ def restore_drop(lead_id: str, db: DbSettings, *, out: Callable[[str], None] = p
         return _refuse("--restore-drop needs a lead id (letters, digits, - and _)", EXIT_CONFIG)
     try:
         with connect_from(db) as conn:
+            seen = drop_one(conn, lead_id, apply=False)
+            if not seen.get("droppable"):
+                out(f"restore drop: refused ({seen.get('reason')}); only a failed or partial restore of a "
+                    "stored lead can be given up")  # fmt: skip
+                return 1
+            at = seen.get("archived_at")
+            day = str(at)[:10] if at else "unknown"
+            reason = seen.get("reason") or "none"
+            out(f"restore drop: giving up a {seen.get('state')} restore (reason {reason}, "
+                f"{seen.get('tries', 0)} tries, calls missing {seen.get('calls_missing')}, events skipped "
+                f"{seen.get('events_skipped')}, {seen.get('exchanges', 0)} text-free exchanges, archive day "
+                f"{day}); the archive row stays")  # fmt: skip
             got = drop_one(conn, lead_id)
     except psycopg.Error as e:
         return _refuse(f"the database cannot be reached ({type(e).__name__})", EXIT_UNREACHABLE)
     if not got.get("dropped"):
-        out(f"restore drop: refused ({got.get('reason')}); only a failed or partial restore of a stored "
-            "lead can be given up")  # fmt: skip
+        out(f"restore drop: not dropped ({got.get('reason')}); the record changed meanwhile")
         return 1
-    out(f"restore drop: given up a {got.get('state')} restore (reason {got.get('reason') or 'none'}, "
-        f"{got.get('tries', 0)} tries, calls missing {got.get('calls_missing')}, events skipped "
-        f"{got.get('events_skipped')}, {got.get('exchanges', 0)} text-free exchanges); its removal record is "
-        "deleted, the archive row stays")  # fmt: skip
+    out("restore drop: the removal record is deleted")
     return 0
 
 

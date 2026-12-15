@@ -104,10 +104,11 @@
 --       counts from its record or from its live rows, never both), so the figures are the same before
 --       and after a removal and while the lead is back but not yet restored.
 --
---   worker.restore_drop(p_lead_id text) returns jsonb
---       Gives up a failed or partial restore of a STORED lead: deletes its removal record and its
---       text-free exchanges and returns what was given up (state, reason, counts; no text); refuses
---       ({dropped: false, reason}) for any other record or a lead not stored. The manual command.
+--   worker.restore_drop(p_lead_id text, p_apply boolean) returns jsonb
+--       Gives up a failed or partial restore of a STORED lead: returns what would be given up (state,
+--       reason, counts, archive time; no text) and, with p_apply, deletes its removal record and its
+--       text-free exchanges; refuses ({dropped: false, reason}) for any other record or a lead not
+--       stored. The manual command shows the first answer, then applies.
 --
 --   worker.retired_counts(p_lag boolean) returns jsonb
 --       Counts for Ops and the monitor: records, analysed records, pending, pending for over 6 h,
@@ -1057,7 +1058,8 @@ begin
                          where r.restore_state = 'pending' and r.restore_asked_at < now() - interval '6 hours'),
     'pending_stuck', (select count(*) from private.lead_retired r
                        where r.restore_state = 'pending'
-                         and (r.restore_tries >= 2 or r.restore_asked_at < now() - interval '6 hours')),
+                         and (r.restore_tries >= 2 or r.restore_asked_at < now() - interval '6 hours'
+                              or r.restore_error in ('archive_row_missing', 'schema_unknown', 'rejected'))),
     'pending_too_large', (select count(*) from private.lead_retired r
                            where r.restore_state = 'pending' and r.restore_error = 'read_too_large'),
     'failed', (select count(*) from private.lead_retired r where r.restore_state = 'failed'),
@@ -1067,7 +1069,7 @@ begin
                               where r.restore_state = 'failed' and r.restore_failed_at >= v_today_start
                               group by r.restore_error) f),
     'row_missing', (select count(*) from private.lead_retired r
-                     where r.restore_state = 'failed' and r.restore_error = 'archive_row_missing'));
+                     where r.restore_state in ('pending', 'failed') and r.restore_error = 'archive_row_missing'));
 end
 $$;
 
@@ -1081,7 +1083,7 @@ grant execute on function worker.retired_counts(boolean) to hub_worker;
 -- ---------------------------------------------------------------------------
 -- worker.restore_drop: giving up a failed or partial restore (the manual command)
 -- ---------------------------------------------------------------------------
-create function worker.restore_drop(p_lead_id text)
+create function worker.restore_drop(p_lead_id text, p_apply boolean)
 returns jsonb
 language plpgsql
 volatile
@@ -1092,8 +1094,8 @@ declare
   r           record;
   v_exchanges integer;
 begin
-  if p_lead_id is null or p_lead_id !~ '^[A-Za-z0-9_-]{1,64}$' then
-    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_lead_id';
+  if p_lead_id is null or p_lead_id !~ '^[A-Za-z0-9_-]{1,64}$' or p_apply is null then
+    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_lead_id, p_apply';
   end if;
   perform pg_catalog.pg_advisory_xact_lock(18499, 31);
   select x.* into r from private.lead_retired x where x.lead_id = p_lead_id for update;
@@ -1107,9 +1109,12 @@ begin
     return jsonb_build_object('dropped', false, 'reason', 'lead_not_stored');
   end if;
   select count(*) into v_exchanges from private.retired_exchange x where x.lead_id = p_lead_id;
-  delete from private.lead_retired x where x.lead_id = p_lead_id;
+  if p_apply then
+    delete from private.lead_retired x where x.lead_id = p_lead_id;
+  end if;
   return jsonb_build_object(
-    'dropped', true,
+    'dropped', p_apply,
+    'droppable', true,
     'state', r.restore_state,
     'reason', r.restore_error,
     'tries', r.restore_tries,
@@ -1120,12 +1125,13 @@ begin
 end
 $$;
 
-comment on function worker.restore_drop(text) is
-  'Gives up the failed or partial restore of a stored lead: deletes its removal record and text-free '
-  'exchanges and returns what was given up, counts only (worker only).';
+comment on function worker.restore_drop(text, boolean) is
+  'Gives up the failed or partial restore of a stored lead (worker only): with p_apply false only '
+  'says what would be given up; with true deletes its removal record and text-free exchanges. Counts '
+  'only.';
 
-revoke all on function worker.restore_drop(text) from public, anon, authenticated, service_role;
-grant execute on function worker.restore_drop(text) to hub_worker;
+revoke all on function worker.restore_drop(text, boolean) from public, anon, authenticated, service_role;
+grant execute on function worker.restore_drop(text, boolean) to hub_worker;
 
 -- ---------------------------------------------------------------------------
 -- Changed from 20261222002900_lead_retention

@@ -374,6 +374,48 @@ def test_the_night_limit_and_a_missing_table(su, worker_url):
     assert empty.loads == []
 
 
+@pytest.mark.parametrize("sweep_days", [31, 1])  # the changed leads, then the full check
+def test_a_page_far_larger_than_the_day_limit_drains_over_days_without_skipping(
+    su, wconn, worker_url, sweep_days
+):
+    ids = [f"T-AR-{i:04d}" for i in range(5)]
+    for lead in ids:
+        add_analysis(su, lead)
+    size = len(snapshot_from_text(docs(wconn, ["T-AR-0000"])["T-AR-0000"]).doc_json)
+    # one page of all five; room for two documents a UTC day
+    settings = ArchiveSettings(mode="on", batch=100, sweep_days=sweep_days, query_max_bytes=size * 10)
+    writer = ready_writer()
+    night = quiet_night(su, ids)
+    sent: list[str] = []
+    for day in range(3):
+        when = night + timedelta(days=31 * day)  # later UTC days of the same full-check slice
+        tables = ArchiveTables(CONFIG, writer)
+        got = run_archive_mirror(_connect(worker_url), settings, tables, now=lambda w=when: w)
+        new = [r["lead_id"] for r in writer.rows(CONFIG.table)][len(sent):]
+        assert got["sent"] == len(new) and got.get("oversize", 0) == 0
+        sent += new
+        assert got.get("stopped") == ("day_bytes" if day < 2 else None)
+    assert sent == ids  # in order, none skipped, none twice
+    assert set(marks(su)) == set(ids)
+
+
+def test_a_document_above_the_day_limit_is_sent_alone(su, wconn, worker_url):
+    ids = [f"T-AR-{i:04d}" for i in range(2)]
+    for lead in ids:
+        add_analysis(su, lead)
+    size = len(snapshot_from_text(docs(wconn, ["T-AR-0000"])["T-AR-0000"]).doc_json)
+    # the day's limit: half a document
+    settings = ArchiveSettings(mode="on", batch=100, sweep_days=31, query_max_bytes=size * 2)
+    writer = ready_writer()
+    night = quiet_night(su, ids)
+    got = run_archive_mirror(_connect(worker_url), settings, ArchiveTables(CONFIG, writer), now=lambda: night)
+    assert (got["sent"], got["oversize"], got["stopped"]) == (1, 1, "day_bytes")
+    assert set(marks(su)) == {"T-AR-0000"} and state(su)["after_lead"] == "T-AR-0000"
+    nxt = night + timedelta(days=31)
+    got = run_archive_mirror(_connect(worker_url), settings, ArchiveTables(CONFIG, writer), now=lambda: nxt)
+    assert (got["sent"], got["oversize"]) == (1, 1) and set(marks(su)) == set(ids)
+
+
 def test_a_utc_days_documents_stay_under_a_quarter_of_the_read_back_cap(su, wconn, worker_url):
     ids = [f"T-AR-{i:04d}" for i in range(3)]
     for lead in ids:

@@ -148,8 +148,10 @@ for a while (every analysed lead marked).
    queries, on the day account's `archive` allowance. A query refused for size is not split (its
    estimate covers the whole day partition): that day's leads stay unproven (`too_large`) and
    `/healthz` warns `archive_query_cap_low`. The mirror keeps each UTC day's documents under a
-   quarter of `HUB_BQ_ARCHIVE_QUERY_MAX_BYTES` (it stops sending for the night at that point:
-   `stopped: day_bytes`, the rest goes the next night), so this should not happen. **The night's proofs
+   quarter of `HUB_BQ_ARCHIVE_QUERY_MAX_BYTES` (it sends the leads of a page that still fit, in
+   order, and stops for the night just behind the last one sent: `stopped: day_bytes`, the rest goes
+   the next night; the first document of a UTC day always goes, even one above the limit, counted
+   `oversize`), so this should not happen. **The night's proofs
    use at most half of that allowance** (`HUB_BQ_DAY_ARCHIVE_MAX_BYTES`): the other half is kept
    for the day's restores (`stopped: restore_reserve` when the proofs reach it). A proof read that
    fails is counted and the night goes on; the India-id prune runs whatever the analysed part did.
@@ -177,8 +179,13 @@ is marked pending; its transcripts wait (`pending_lead`, `restore_pending`). Up 
 pass holds the facts lock); one archive read per mark day and 1000 leads fetches exactly the row
 each record points to (lead and digest). A read error, or a read refused for size
 (`read_too_large`), counts a try and the record STAYS pending, its transcripts held, until
-`HUB_RESTORE_WAIT_HOURS` run out; only a definite answer (row missing, digest mismatch, unreadable
-document, unknown schema version, conflict) fails it at once. The row is checked (digest, bytes, schema
+`HUB_RESTORE_WAIT_HOURS` run out. So do answers an operator can repair: no row
+(`archive_row_missing`: check the `archive` object and the table), a schema version this code does
+not read (`schema_unknown`: a rollback), a row the database refuses (`rejected`); `/healthz` warns
+`restore_pending_long` at the first of these. Only `conflict` and a stored text that does not match
+its digest fail at once. When the wait runs out, one last read is made (if the allowance and the
+pass's time allow) before the record is marked `wait_expired`. The expiry runs only after a good
+facts run: while facts runs keep failing, held transcripts stay held. The row is checked (digest, bytes, schema
 version) and `worker.restore_lead_analysis` checks the text's digest again before it puts every
 analysis row back in one transaction. A call that a newer transcript or state moved on is left as
 it is. A restore that is not exact (calls missing, events skipped, calls left) keeps its record as
@@ -204,8 +211,10 @@ or failed, while it has no analysis row; for a `partial` record it does nothing 
 so). It counts its archive bytes per process and prints codes and counts only.
 
 `hub-run python -m hub_worker --restore-drop <id>` gives up a failed or partial restore of a lead
-that is stored: it deletes the removal record and its text-free exchanges and prints what was given
-up (state, reason, tries, calls missing, events skipped, exchanges; never text or the id). The
+that is stored: it first prints what is given up (state, reason, tries, calls missing, events
+skipped, exchanges, archive day; never text or the id), then deletes the removal record and its
+text-free exchanges. A `wait_expired` record of a lead that still has no analysis can still be
+restored with `--restore-lead`: try that first. The
 archive row stays. It refuses any other record (pending, or a lead that is not stored). Use it once
 the lead's old analysis is not wanted back (for example after a `conflict`): the warning clears and
 the lead may later be removed again like any other.

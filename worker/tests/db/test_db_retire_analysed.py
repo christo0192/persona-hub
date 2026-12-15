@@ -19,6 +19,7 @@ from psycopg import errors
 from psycopg.types.json import Jsonb
 
 from hub_worker.archive.config import ArchiveConfig
+from hub_worker.archive.doc import canonical, digest, parse_doc
 from hub_worker.archive.mirror import run_archive_mirror
 from hub_worker.archive.restore import restore_one, restore_pending
 from hub_worker.archive.schema import ERASED, TABLE
@@ -679,29 +680,100 @@ def test_a_read_failure_keeps_the_restore_pending_and_counts_a_try(su, wconn, wo
     assert out["restored"] == 1 and record(su) is None
 
 
-def test_failures_are_recorded_and_nothing_is_written(su, wconn, worker_url):
+def _repairable_rows(reads: FakeArchiveReads, reason: str) -> None:
+    """The archive row made to give an answer an operator can repair."""
+    row = reads.rows[0]
+    if reason == "archive_row_missing":  # the archive object points at a recreated table, say
+        reads.rows.clear()
+        return
+    doc = parse_doc(row["doc_json"])
+    if reason == "schema_unknown":  # this code is older than the archive
+        doc["schema_version"] = 2
+    else:  # rejected: a row a later constraint refuses
+        doc["items"][0]["kind"] = "bogus"
+    text = canonical(doc)
+    row["doc_json"], row["content_digest"] = text, digest(text)
+
+
+@pytest.mark.parametrize("reason", ["archive_row_missing", "schema_unknown", "rejected"])
+def test_an_answer_an_operator_can_repair_keeps_the_restore_pending(su, wconn, worker_url, reason):
     reads = _retired(su, worker_url)
     _back(su, wconn)
-    # the row is gone from the archive
-    rows, reads.rows = reads.rows, []
+    good = [dict(r) for r in reads.rows]
+    _repairable_rows(reads, reason)
+    if reason != "archive_row_missing":  # the record points at that row
+        su.execute("update private.lead_retired set content_digest = %s", [reads.rows[0]["content_digest"]])
+    su.execute(
+        "insert into private.transcript_seen (call_id, transcript_id, hubspot_id, state, reason,"
+        " source_call_at,"
+        " first_seen_at) values (%s, 'T-RA-TX9', %s, 'pending_lead', 'restore_pending', now(),"
+        " now() - interval '3 days')",
+        [f"{LEAD}-C1", LEAD],
+    )
+    su.execute(
+        "insert into private.india_lead_id (lead_id, in_working_set, seen_at) values (%s, false, now())",
+        [LEAD],
+    )
     out = restore_pending(wconn, reads, RestoreSettings())
-    assert out["failed"] == {"archive_row_missing": 1}
-    assert (record(su)["restore_state"], record(su)["restore_error"]) == ("failed", "archive_row_missing")
+    assert out["failed"] == {} and out["held"] == {reason: 1}
+    kept = record(su)
+    assert (kept["restore_state"], kept["restore_error"]) == ("pending", reason)
     assert su.execute("select count(*) from private.lead_item where lead_id = %s", [LEAD]).fetchone()[0] == 0
     with transaction(wconn):
         counts = wconn.execute("select worker.retired_counts(false)").fetchone()[0]
-    assert counts["row_missing"] == 1 and counts["failed_today"] == {"archive_row_missing": 1}
-    # a failed restore is not retried by the pass; the manual command can, once the row is back
-    reads.rows = rows
-    assert restore_pending(wconn, reads, RestoreSettings()).get("asked") == 0
-    # the lead got a new analysis meanwhile: the manual restore refuses (no merge)
+    assert counts["pending_stuck"] == 1  # /healthz warns at the first such answer, not after 6 hours
+    assert counts["row_missing"] == (1 if reason == "archive_row_missing" else 0)
+    poller.recheck_open(wconn)
+    held = su.execute("select reason from private.transcript_seen where transcript_id = 'T-RA-TX9'")
+    assert held.fetchone()[0] == "restore_pending"  # its transcripts stay held
+    # the operator repairs it: the next pass restores it
+    reads.rows = good
+    su.execute("update private.lead_retired set content_digest = %s", [good[0]["content_digest"]])
+    assert restore_pending(wconn, reads, RestoreSettings())["restored"] == 1 and record(su) is None
+
+
+def test_only_a_definite_answer_fails_at_once_and_the_manual_command_can_retry(su, wconn, worker_url):
+    reads = _retired(su, worker_url)
+    _back(su, wconn)
+    # the lead got a new analysis meanwhile: conflict, at once (no merge)
     su.execute('insert into private.lead_insight (lead_id, card) values (%s, \'{"summary": "new"}\')', [LEAD])
-    assert restore_one(wconn, reads, LEAD) == {"result": "conflict"}
+    out = restore_pending(wconn, reads, RestoreSettings())
+    assert out["failed"] == {"conflict": 1} and record(su)["restore_state"] == "failed"
     assert su.execute("select count(*) from private.lead_item where lead_id = %s", [LEAD]).fetchone()[0] == 0
+    with transaction(wconn):
+        counts = wconn.execute("select worker.retired_counts(false)").fetchone()[0]
+    assert counts["failed"] == 1 and counts["failed_today"] == {"conflict": 1}
+    assert restore_pending(wconn, reads, RestoreSettings()).get("asked") == 0  # failed: not retried
+    assert restore_one(wconn, reads, LEAD) == {"result": "conflict"}
     su.execute("delete from private.lead_insight where lead_id = %s", [LEAD])
     got = restore_one(wconn, reads, LEAD)
     assert got["result"] == "restored" and got["exact"] is True and record(su) is None
     assert restore_one(wconn, reads, LEAD) == {"result": "no_record"}
+
+
+def test_the_expiry_makes_one_last_read_first(su, wconn, worker_url):
+    leads = ["T-RA-0001", "T-RA-0002"]
+    reads = _many_retired(su, worker_url, leads)
+    _back_many(su, wconn, leads)
+    su.execute("update private.lead_retired set restore_asked_at = now() - interval '49 hours'")
+    # one row came back in time, the other is still missing
+    reads.rows = [r for r in reads.rows if r["lead_id"] == "T-RA-0001"]
+    out = restore_pending(wconn, reads, RestoreSettings())
+    assert (out["last_reads"], out["restored"], out["wait_expired"]) == (2, 1, 1)
+    assert record(su, "T-RA-0001") is None
+    assert (record(su, "T-RA-0002")["restore_state"], record(su, "T-RA-0002")["restore_error"]) == (
+        "failed",
+        "wait_expired",
+    )
+    # held: no last read, the expiry still runs
+    _back_many(su, wconn, [])
+    su.execute(
+        "update private.lead_retired set restore_state = 'pending', restore_error = null,"
+        " restore_failed_at = null where lead_id = 'T-RA-0002'"
+    )
+    reads.fetch_calls.clear()
+    out = restore_pending(wconn, reads, RestoreSettings(mode="hold"))
+    assert (out["wait_expired"], reads.fetch_calls) == (1, [])
 
 
 def test_a_tampered_row_and_a_newer_schema_fail_before_anything_is_written(su, wconn, worker_url):
@@ -714,8 +786,9 @@ def test_a_tampered_row_and_a_newer_schema_fail_before_anything_is_written(su, w
     reads.rows[0]["doc_json"] = original
     reads.rows[0]["content_digest"] = "f" * 64
     # the fetch asks for exactly the (lead, digest) the record points to: a row of another digest is
-    # not that row
-    assert restore_pending(wconn, reads, RestoreSettings())["failed"] == {"archive_row_missing": 1}
+    # not that row, so the record waits for the row (repairable), still pending
+    assert restore_pending(wconn, reads, RestoreSettings())["held"] == {"archive_row_missing": 1}
+    assert record(su)["restore_state"] == "pending"
     assert su.execute("select count(*) from private.lead_item where lead_id = %s", [LEAD]).fetchone()[0] == 0
 
 
@@ -1158,13 +1231,19 @@ def test_a_failed_or_partial_restore_is_given_up_by_hand_only_for_a_stored_lead(
     assert drop_one(wconn, LEAD) == {"dropped": False, "reason": "not_failed_or_partial"}  # not even back
     _back(su, wconn)
     assert drop_one(wconn, LEAD)["reason"] == "not_failed_or_partial"  # pending: never dropped
-    rows, reads.rows = reads.rows, []
-    restore_pending(wconn, reads, RestoreSettings())  # failed: archive_row_missing
-    reads.rows = rows
+    su.execute(
+        "update private.lead_retired set restore_state = 'failed', restore_error = 'wait_expired',"
+        " restore_failed_at = now()"
+    )
+    del reads
     lines: list[str] = []
     db = load_db_settings({"HUB_DATABASE_URL": worker_url})
     assert restore_drop(LEAD, db, out=lines.append) == 0
-    assert "failed restore (reason archive_row_missing" in lines[0] and "2 text-free exchanges" in lines[0]
+    # what is given up is printed first, then the record is deleted
+    assert (
+        "giving up a failed restore (reason wait_expired" in lines[0] and "2 text-free exchanges" in lines[0]
+    )
+    assert "archive day 20" in lines[0] and lines[1] == "restore drop: the removal record is deleted"
     assert LEAD not in lines[0]  # what is given up, never which lead or any text
     assert (
         record(su) is None and su.execute("select count(*) from private.retired_exchange").fetchone()[0] == 0
