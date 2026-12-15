@@ -20,7 +20,9 @@
 #
 # Secrets arrive as environment variables (Fly secrets). HUB_BQ_KEY_JSON_B64 (the BigQuery
 # service-account key, base64) is written to /run/hub/bq-key.json (hub, 0400) and removed from
-# the environment; HUB_BQ_CREDENTIALS then points at the file.
+# the environment; HUB_BQ_CREDENTIALS then points at the file. HUB_BQ_ARCHIVE_KEY_JSON_B64 (a separate
+# writer key of the warehouse archive, optional) goes the same way to /run/hub/bq-archive-key.json and
+# HUB_BQ_ARCHIVE_CREDENTIALS.
 set -eu
 umask 077
 
@@ -66,6 +68,19 @@ prepare() {
     export HUB_BQ_CREDENTIALS=/run/hub/bq-key.json
   fi
   unset HUB_BQ_KEY_JSON_B64
+  # the warehouse archive's writer key, when it is a separate one (else HUB_BQ_ARCHIVE_CREDENTIALS
+  # may name the read key's file above)
+  if [ -n "${HUB_BQ_ARCHIVE_KEY_JSON_B64:-}" ]; then
+    rm -f /run/hub/bq-archive-key.json
+    if ! printf '%s' "$HUB_BQ_ARCHIVE_KEY_JSON_B64" | base64 -d > /run/hub/bq-archive-key.json 2>/dev/null; then
+      say "HUB_BQ_ARCHIVE_KEY_JSON_B64 is not valid base64"
+      exit 2
+    fi
+    chown "$HUB_USER:$HUB_USER" /run/hub/bq-archive-key.json
+    chmod 0400 /run/hub/bq-archive-key.json
+    export HUB_BQ_ARCHIVE_CREDENTIALS=/run/hub/bq-archive-key.json
+  fi
+  unset HUB_BQ_ARCHIVE_KEY_JSON_B64
 }
 
 start_gate() {

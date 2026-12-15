@@ -48,3 +48,10 @@ def test_pull_lines_are_counts_only():
     text = " ".join([*plan.lines("pull-leads"), *report_lines(5, {"leads_pull_looked_up": 1}, 1, 1)])
     assert "ID-SECRET-1" not in text
     assert "1 not loaded and still in the India lead-id list (to look up)" in text
+    # retention on: the stored India list holds only stored leads, so the run checks its own
+    named = PullPlan(
+        input_ids=10, stored=7, erased=1, left_source=0, to_look_up=["ID-SECRET-1", "ID-SECRET-2"],
+        run_checks_india=True,
+    )  # fmt: skip
+    text = " ".join(named.lines("pull-leads"))
+    assert "ID-SECRET" not in text and "2 not loaded (named to the facts run" in text

@@ -196,7 +196,7 @@ def test_a_sixty_day_sweep_of_many_rows_makes_few_queries(wconn, su):
     inserts = [s for s in counting.statements if s.startswith("insert into worker.transcript_seen")]
     assert len(inserts) == 1
     updates = [s for s in counting.statements if s.startswith("update worker.transcript_seen")]
-    assert len(updates) == 600  # one per recorded row (waiting for qualification), as before
+    assert len(updates) == 1  # the 600 recorded rows (waiting for qualification) in one statement
     assert len(counting.statements) - len(updates) <= 25
     assert seen(su)[("CK1", "t1")] == ("waiting_qualification", "lead_not_qualified")
 

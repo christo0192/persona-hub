@@ -26,6 +26,8 @@ with invented names.
       "checks": { ... },                       names the data checks need (hub_worker.checks)
       "exports": {"tables": {...}}             optional: where the nightly export writes
                                                (hub_worker.app_export; without it the export is off)
+      "archive": {"table": ..., "erased": ...} optional: the warehouse archive of finished analysis
+                                               (hub_worker.archive.config; without it, not configured)
     }
 
 An activity source is a small declared mapping, so adding one is configuration plus a test:

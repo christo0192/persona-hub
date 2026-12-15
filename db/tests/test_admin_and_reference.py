@@ -161,6 +161,12 @@ PRIVATE_TABLES = [
     "pod_member", "pod_leader",
     # 20261219002600_exports: the export runs
     "export_run",
+    # 20261222002900_lead_retention: the leads the nightly retention step removed (ids only)
+    "lead_retired",
+    # 20261223003000_analysis_archive: what the warehouse archive holds per lead (digest and times)
+    "lead_archive_mark",
+    # 20261224003100_retire_analysed: the text-free exchanges of leads removed with their analysis
+    "retired_exchange",
 ]
 
 

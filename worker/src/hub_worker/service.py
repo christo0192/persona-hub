@@ -9,7 +9,9 @@ Loops (the table of design 7.12):
 - facts_sync, at the HUB_FACTS_AT times (default: on the hour in working hours), and at once on
   start when one of those times passed since the last good facts run (or there is none);
   transient failures are retried after 30 s, 2 min and 8 min (design 4.7);
-  after each good run the poller re-checks its open rows and the masking roster is reloaded.
+  after each good run the leads that came back after being removed with their analysis get it back
+  (hub_worker.archive.restore; never a model run), then the poller re-checks its open rows and the
+  masking roster is reloaded.
   With no facts source configured the loop says so once and stays healthy;
 - codex_health, every 15 minutes: the model runner's health check (a real job that succeeded in
   the last 15 minutes counts; otherwise one tiny probe, only when the queue is idle; `held`, with
@@ -40,9 +42,11 @@ and `persona_stat` (stats), the access check (access_check), the weekly quality 
 effort and stores codes and counts only), the retention prune (worker.prune_retention, access-log
 rows kept HUB_ACCESS_LOG_KEEP_DAYS; then worker.prune_seen, the seen-transcript rows that can never
 matter again, final rows kept HUB_SWEEP_DAYS + 15 days, at least 30; then worker.prune_dials, the
-packed dials kept HUB_FACTS_DIALS_KEEP_DAYS, only while the dials are on), and the
+packed dials kept HUB_FACTS_DIALS_KEEP_DAYS, only while the dials are on), the
 export of the app-owned tables (app_export; off unless `sources.json` names the destinations, and
-never run yet). The night's `sync_run` row carries each step's counts. Whatever the chat switches say,
+never run yet), and last the removal of quiet leads that were never analysed and of the India ids
+with no lead (retention.step; off unless HUB_RETENTION_MODE is dry_run or on). The night's
+`sync_run` row carries each step's counts. Whatever the chat switches say,
 the chat steps of the prune end with the transcript store's retention (worker.prune_chat_tx), and
 then the call list's "Called" ticks are pruned (worker.prune_call_list), guarded the same way.
 
@@ -71,6 +75,9 @@ from psycopg import errors as pg_errors
 from hub_worker.access_check import run_access_check
 from hub_worker.analysis.pipeline import Deps
 from hub_worker.app_export import AppTableExport
+from hub_worker.archive.mirror import run_archive_mirror
+from hub_worker.archive.restore import restore_pending
+from hub_worker.archive.writer import ArchiveTables
 from hub_worker.chat.handoff import TxHandoff
 from hub_worker.chat.prompt import ChatPrompt
 from hub_worker.chat.runner import ChatRunner
@@ -101,6 +108,8 @@ from hub_worker.model_limit import (
 from hub_worker.model_runner import CodexRunner
 from hub_worker.quality.audit import run_weekly_audit
 from hub_worker.quality.settings import load_audit_settings
+from hub_worker.retention.settings import load_archive_settings, load_restore_settings
+from hub_worker.retention.step import run_retention
 from hub_worker.scheduler import (
     Loop,
     LoopContext,
@@ -134,6 +143,8 @@ LANES = ("facts", "analysis", "housekeeping")
 # facts lane's limit and times. The database takes the limit only from 1800 to 43200 seconds.
 SCHEDULE_LANE = "facts"
 SCHEDULE_SOURCE = "schedule"
+# the archive mirror runs once a night: two nights and a little without one is overdue
+MIRROR_OVERDUE_S = 50 * 3600
 
 
 # What the monitor loop reads, through the worker's views: counts and times only.
@@ -197,6 +208,13 @@ class Sources:
     # the lead chat's transcript fills: a transcript source on the day account's `chat`
     # allowance (built only with HUB_CHAT and HUB_CHAT_TX on); None: no fill from BigQuery
     chat_transcripts: Any | None = None
+    # the warehouse archive's tables and writer (hub_worker.archive), built only with the archive key
+    # and the `archive` object of the private sources file; None: the mirror is not configured
+    archive: ArchiveTables | None = None
+    # the archive's read-back queries (hub_worker.archive.reader: the proof before an analysed lead
+    # is removed, the fetch of a restore), on the read key and the day account's `archive`
+    # allowance; built whenever the `archive` object exists. None: nothing is proven or restored
+    archive_reader: Any | None = None
 
 
 class MaskerCache:
@@ -257,6 +275,11 @@ class Service:
         self.sources = sources
         self.poller_settings = load_poller_settings(env)
         self.facts_settings = load_facts_settings(env)
+        self.archive_settings = load_archive_settings(env)
+        self.restore_settings = load_restore_settings(env)
+        # whether HUB_BQ_ARCHIVE_CREDENTIALS names a key (the monitor warns archive_key_missing when
+        # the archive mode is on without one)
+        self.archive_key_set = bool((env.get("HUB_BQ_ARCHIVE_CREDENTIALS") or "").strip())
         # the calls refresh (sync.calls_refresh), off unless HUB_CALLS_REFRESH_MIN is set; one lock
         # keeps it and the fixed facts runs from overlapping
         self.refresh_settings = load_calls_refresh_settings(env)
@@ -585,7 +608,11 @@ class Service:
                             beat=ctx.beat,
                         )
                         ctx.beat()
-                        poller.recheck_open(conn, self.poller_settings, beat=ctx.beat)
+                        # the analysis of leads that came back, before their transcripts are
+                        # decided again (hub_worker.archive.restore)
+                        self.restore(conn)
+                        ctx.beat()
+                        self.recheck_after_facts(conn, ctx.beat)
                 finally:
                     self._facts_lock.release()
                 self.maskers.invalidate()
@@ -600,6 +627,28 @@ class Service:
                 log.warning("facts sync: transient failure, attempt %d of %d; again in %.0f s", attempt + 1,
                             attempts, delay)  # fmt: skip
                 self._sleep(ctx, delay)
+
+    def recheck_after_facts(self, conn: psycopg.Connection, beat: Callable[[], None]) -> None:
+        """The re-check of open transcripts after a committed facts run (sync.poller.recheck_open):
+        never raises, so its failure cannot make the facts run, warehouse reads included, run
+        again; the rows stay open and the next poll and the next run decide them again."""
+        try:
+            poller.recheck_open(conn, self.poller_settings, beat=beat)
+        except Exception as exc:
+            log.error("facts sync: the run is stored, but the open transcripts could not be re-checked"
+                      " (%s); the next poll decides them", type(exc).__name__)  # fmt: skip
+
+    def restore(self, conn: psycopg.Connection) -> dict[str, Any]:
+        """The restore pass after a facts run (hub_worker.archive.restore): never raises, so a
+        restore problem cannot fail the facts run that has already committed; its leads stay
+        pending (their transcripts wait, at most HUB_RESTORE_WAIT_HOURS) and the next run tries
+        again."""
+        try:
+            return restore_pending(conn, self.sources.archive_reader, self.restore_settings)
+        except Exception as exc:
+            log.error("restore: failed (%s); the leads stay pending and the next facts run tries again",
+                      type(exc).__name__)  # fmt: skip
+            return {"failed": type(exc).__name__}
 
     def queue_idle(self) -> bool:
         with self.connect() as conn, transaction(conn):
@@ -684,6 +733,7 @@ class Service:
             db_size_bytes=int(size_bytes) if size_bytes is not None else None,
             db_size_age_s=age(size_at, from_start=False),
             **self._chat_reading(in_window),
+            **self._retention_reading(now),
         )
         self.monitor = reading
         if stored is None or stored[0] != self.facts_schedule():
@@ -715,6 +765,45 @@ class Service:
                                "chat_reason": reason}  # fmt: skip
         if tx_invalid:  # HUB_CHAT_TX=on and prompt v2 cannot be used: chat runs on v1
             out["chat_prompt_invalid"] = True
+        return out
+
+    def _retention_reading(self, now: datetime) -> dict[str, Any]:
+        """The restore's counts (worker.retired_counts) and the archive mirror's state for the
+        monitor: counts and flags only. A failed read is logged and reads as nothing."""
+        out: dict[str, Any] = {}
+        mirror_on = self.archive_settings.on
+        out["archive_key_missing"] = mirror_on and not self.archive_key_set
+        try:
+            with self.connect() as conn, transaction(conn):
+                figures = dict(conn.execute("select worker.retired_counts(false)").fetchone()[0] or {})  # type: ignore[index]
+                night_row = conn.execute(
+                    "select detail -> 'analysed' ->> 'too_large' from worker.sync_state"
+                    " where lane = 'housekeeping' and source = 'retention'"
+                ).fetchone()
+                night = None
+                if mirror_on:
+                    row = conn.execute(
+                        "select detail -> 'night' ->> 'at' from worker.sync_state"
+                        " where lane = 'housekeeping' and source = 'archive_mirror'"
+                    ).fetchone()
+                    night = row[0] if row else None
+        except psycopg.Error:
+            log.warning("monitor: the restore figures could not be read")
+            return out
+        out["restore_pending"] = int(figures.get("pending", 0) or 0)
+        out["restore_pending_long"] = int(figures.get("pending_stuck", 0) or 0)
+        out["restore_row_missing"] = int(figures.get("row_missing", 0) or 0)
+        out["restore_failed"] = int(figures.get("failed", 0) or 0)
+        out["restore_partial"] = int(figures.get("partial", 0) or 0)
+        out["restore_too_large"] = int(figures.get("pending_too_large", 0) or 0)
+        too_large = night_row[0] if night_row else None
+        out["proof_too_large"] = int(too_large) if too_large and str(too_large).isdigit() else 0
+        if mirror_on and night:
+            try:
+                last = datetime.fromisoformat(str(night))
+                out["archive_mirror_overdue"] = (now - last).total_seconds() > MIRROR_OVERDUE_S
+            except ValueError:
+                out["archive_mirror_overdue"] = True
         return out
 
     def facts_schedule(self) -> dict[str, Any]:
@@ -987,8 +1076,31 @@ class Service:
                 "access_check": self.access_check,
                 "quality_audit": self.quality_audit,
                 "prune_history": self.prune,
+                "archive_mirror": self.archive_mirror,
+                "retire_leads": self.retire_leads,
                 "export_app_tables": self.export_app_tables,
             }
+        )
+
+    def archive_mirror(self) -> dict[str, Any]:
+        """The nightly mirror of finished analysis to the warehouse archive (hub_worker.archive.mirror):
+        off does nothing; dry_run builds and counts the documents and sends nothing; on sends the changed
+        leads in load jobs and marks them, or says "not configured" without the key or the archive
+        object of the private sources file."""
+        return run_archive_mirror(self.connect, self.archive_settings, self.sources.archive)
+
+    def retire_leads(self) -> dict[str, Any]:
+        """Keep only working leads (hub_worker.retention.step): with HUB_RETENTION_MODE on, quiet
+        leads that were never analysed are deleted in capped batches; with
+        HUB_RETENTION_ANALYSED_MODE on, then the quiet analysed leads whose current analysis the
+        archive provably holds; then the India ids with no lead; dry_run only counts; off does
+        nothing."""
+        tables = self.sources.archive
+        return run_retention(
+            self.connect,
+            self.facts_settings.retention,
+            reader=self.sources.archive_reader,
+            archive_check=None if tables is None else tables.expiry_problem,
         )
 
     def record_housekeeping(

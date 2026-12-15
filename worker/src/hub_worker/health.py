@@ -41,6 +41,13 @@ first); no measurement, or a limit of 0, warns nothing (`hub_worker.db_size`). A
   `chat_prompt_invalid` shows next to chat's own figures; the information `chat_bq_spent` shows
   while chat's own BigQuery allowance (the day account's `chat` kind) is spent, by design not a
   warning (`bq_day_high` and `bq_day_spent` keep their meaning for `facts` and `transcripts`).
+  The removal of analysed leads and their restore (hub_worker.archive.restore) add
+  `restore_pending_long` (restores pending with 2 tries or more, or for over 6 hours),
+  `restore_failed` and `restore_partial` (records in those states, counted), `restore_row_missing`
+  (a restore failed because its archive row was missing), `archive_query_cap_low` (a read-back query
+  was refused for size), `archive_mirror_overdue` (HUB_ARCHIVE_MODE on and no
+  mirror night for two nights) and `archive_key_missing` (HUB_ARCHIVE_MODE on without
+  HUB_BQ_ARCHIVE_CREDENTIALS), with the restore figures; never a 503.
 
 The body holds names of loops and conditions, ages in seconds, counts, rates and the pause time
 only, never lead data and never who. Any other path is 404. Requests are not logged.
@@ -71,6 +78,8 @@ WARNINGS = (
     "lead_open_burst", "access_check_failed", "quality_persona_low", "quality_objection_recall_low",
     "db_size_high", "db_size_critical", "bq_day_high", "bq_day_spent", "bq_day_unsaved",
     "model_floor_reached", "model_limit_unread", "chat_failing", "chat_prompt_invalid",
+    "restore_pending_long", "restore_failed", "restore_partial", "restore_row_missing",
+    "archive_query_cap_low", "archive_mirror_overdue", "archive_key_missing",
 )  # fmt: skip
 INFO = ("model_paused", "chat_closed", "chat_bq_spent")
 
@@ -165,10 +174,62 @@ class MonitorReading:
     chat_reason: str | None = None
     # HUB_CHAT=on but the chat prompt cannot be used: the worker runs with chat disabled
     chat_prompt_invalid: bool = False
+    # the restore of leads removed with their analysis (hub_worker.archive.restore): pending now,
+    # pending for over 6 hours, failed because the archive row was missing; and the archive mirror:
+    # on but not run for two nights, on without its key
+    restore_pending: int = 0
+    restore_pending_long: int = 0  # pending with 2 tries or more, or for over 6 hours
+    restore_row_missing: int = 0
+    restore_failed: int = 0  # records in state failed (a restore given up; resolved by hand)
+    restore_partial: int = 0  # records in state partial (restored with something left out)
+    # leads waiting because a read-back query was refused for size: pending restores, and the last
+    # night's unproven leads (the per-query cap is too low for that day's partition)
+    restore_too_large: int = 0
+    proof_too_large: int = 0
+    archive_mirror_overdue: bool = False
+    archive_key_missing: bool = False
 
 
 # chat_failing: at least this many failed chat requests today, and at least half of the runs
 CHAT_FAILING_MIN = 5
+
+
+def retention_conditions(reading: MonitorReading) -> tuple[list[str], dict[str, Any]]:
+    """The restore's and the archive's warnings and figures: `restore_pending_long` (restores
+    pending with 2 tries or more, or for over 6 hours: their leads' transcripts wait),
+    `restore_failed` and `restore_partial` (records in those states, with the counts: a person
+    looks, then `--restore-lead` or `--restore-drop`), `restore_row_missing` (a restore failed
+    because the archive row was missing: an error, the proof had found it), `archive_query_cap_low`
+    (a read-back query was refused for size: HUB_BQ_ARCHIVE_QUERY_MAX_BYTES is too low for that
+    day's partition), `archive_mirror_overdue` (the mirror is on but has not run for two nights),
+    `archive_key_missing` (the mirror is on without HUB_BQ_ARCHIVE_CREDENTIALS). Nothing at all
+    while none applies and nothing is pending, so the body is then as before."""
+    warnings: list[str] = []
+    if reading.restore_pending_long:
+        warnings.append("restore_pending_long")
+    if reading.restore_failed:
+        warnings.append("restore_failed")
+    if reading.restore_partial:
+        warnings.append("restore_partial")
+    if reading.restore_row_missing:
+        warnings.append("restore_row_missing")
+    if reading.restore_too_large or reading.proof_too_large:
+        warnings.append("archive_query_cap_low")
+    if reading.archive_mirror_overdue:
+        warnings.append("archive_mirror_overdue")
+    if reading.archive_key_missing:
+        warnings.append("archive_key_missing")
+    if not warnings and not reading.restore_pending:
+        return [], {}
+    return warnings, {
+        "restore_pending": reading.restore_pending,
+        "restore_pending_long": reading.restore_pending_long,
+        "restore_failed": reading.restore_failed,
+        "restore_partial": reading.restore_partial,
+        "restore_row_missing": reading.restore_row_missing,
+        "restore_too_large": reading.restore_too_large,
+        "proof_too_large": reading.proof_too_large,
+    }
 
 
 def chat_conditions(reading: MonitorReading) -> tuple[list[str], list[str], dict[str, Any]]:
@@ -252,8 +313,11 @@ def conditions(reading: MonitorReading | None, now: float, limits: MonitorLimits
     chat_warnings, chat_info, chat_body = chat_conditions(reading)
     warnings.extend(chat_warnings)
     info.extend(chat_info)
+    kept_warnings, kept_body = retention_conditions(reading)
+    warnings.extend(kept_warnings)
     return {
         **chat_body,
+        **kept_body,
         "warnings": warnings,
         "info": info,
         "facts_age_s": facts_age if reading.facts_configured else None,

@@ -301,6 +301,52 @@ Then, **in this order** (each step is cheaper to undo than the next):
 2. **Narrow the working set.** `HUB_FACTS_WORKING_MONTHS` (default 6) lower, for example 4, the
    same way. This slows growth (fewer leads and calls are loaded from then on); it deletes
    nothing already stored, and leads already loaded stay (outside the working set).
+   **Keep only working leads** (`HUB_RETENTION_MODE`, default `off`) goes further: a lead is
+   working while its entry date is in this month or the `HUB_RETENTION_MONTHS_BACK` (2) months
+   before it, or it had a call, dial or sale in the last `HUB_RETENTION_QUIET_DAYS` (60). Run it
+   as `dry_run` for a few nights first: nothing changes, and the night's `sync_run` row (lane
+   `housekeeping`, step `retire_leads`) and the sync_state row `housekeeping` / `retention` (also
+   listed on the Ops page) show how many leads would go, why the others stay (`kept` by reason:
+   `user` is a lead chat question, a "Called" tick or a promise mark, kept until its own prune),
+   how many removable leads are analysed (`candidates_analysed`: they stay) and the row data of the
+   removable leads per table (`bytes`: no indexes; deleting frees space for reuse, it does not
+   shrink the database until the rewrite below). The facts runs count with `*_dry` names, for
+   leads never stored only: those counts grow once deletes start. Then `on`: the facts run stops
+   storing new leads that are not working and India ids of leads not stored, and each night, as
+   the last housekeeping step, quiet leads that were never analysed are deleted (at most
+   `HUB_RETENTION_NIGHT_MAX`, in batches of `HUB_RETENTION_BATCH`, within
+   `HUB_RETENTION_MINUTES`), then the India ids with no lead. A lead with any analysis row is never
+   deleted (`refused_analysed`, normally 0). Each removed lead leaves a record
+   (`private.lead_retired`); when it works again, or a transcript or `pull-leads` names it, the
+   facts run stores it only together with its whole call history from the direct lookup, and
+   clears the record. If that lookup fails, or more leads come back than
+   `HUB_RETENTION_RETURN_RUN_MAX`, it waits for a later run (a pending transcript of it stays
+   pending meanwhile). Its CRM activity timeline is not reloaded: a lead that comes back shows its
+   timeline from the day it returns. Its first transcript waits for the next fixed facts run
+   (`HUB_FACTS_AT`), not the 30-minute calls refresh; if its lookup keeps failing until the
+   pending transcript row closes (48 hours), that transcript closes and is not analysed.
+   Transcripts of leads that are not stored close with the unknown-lead reason. To stop every
+   delete at once, with no deploy, leave the mode `on` and as the administrator:
+   `update private.app_flag set value = 'true' where name = 'retention_hold';` (the next batch
+   stops; set it back to `'false'` to resume). Switching the mode back to `off` deletes nothing
+   more, but the removal records still apply: the removed leads that are still in the source come
+   back through the capped history lookup (`HUB_RETENTION_RETURN_RUN_MAX`, a few hundred a run),
+   which undoes the space saved. Apply the migration `20261222002900_lead_retention` before
+   deploying this worker version, whatever the mode: the facts run reads the removal records every
+   run. Run `vacuum full` afterwards as below.
+   **Analysed quiet leads** (`HUB_RETENTION_ANALYSED_MODE`, default `off`; `on` needs the mode
+   above `on` and the archive mirror `on`) go too, once the warehouse archive provably holds their
+   current analysis: see [archive.md](archive.md) section 6 for the rollout (a dry-run night, then a
+   small first night), the proof and the restore when such a lead comes back. The nightly persona
+   and approach figures keep counting them from their removal records, so the figures do not move.
+   `/healthz` warns `restore_pending_long` (a returning lead's restore pending for over 6 hours: its
+   new transcripts wait), `restore_row_missing` (a restore found no archive row: stop removing
+   analysed leads and find out why), `archive_mirror_overdue` (the mirror is on but has not run for
+   two nights) and `archive_key_missing` (the mirror is on without `HUB_BQ_ARCHIVE_CREDENTIALS`).
+   The night's `retire_leads` counts (and sync_state `housekeeping` / `retention`) add `analysed`
+   (proven, changed, unproven, retired), `records` (pending and failed restores, failed today by
+   reason) and the mirror lag (`records.mirror_lag`: analysed leads without a mark, and marked
+   leads changed since).
 3. **Remove unanswered dials, if `HUB_FACTS_CALLS_KEEP=all` was ever used.** With the default
    `talked` they are never stored, and switching `all` back to `talked` deletes nothing by
    itself. To remove them (one statement, as the administrator, outside working hours; it keeps
@@ -341,7 +387,56 @@ rows for new rows, so growth stops, but the files (and `pg_database_size`) only 
 after `vacuum full <table>;` of the table, run on its own (not inside a transaction), outside
 working hours: it locks the table for its duration and needs free space for the table's new copy.
 For example `vacuum full private.access_log;` after step 1, or `vacuum full private.call;` after
-step 3.
+step 3. For the worker's tables, use the tool below instead.
+
+**Giving the space back: `tools/deploy/reclaim.py`.** It rebuilds the indexes and rewrites the
+tables of `private` one at a time, each only when the database has room for its copy. Run it by
+hand, at night, never from a workflow, through the session pooler or a direct connection (the
+transaction pooler's port 6543 is refused, and so is any session whose role and timeouts do not
+hold):
+
+1. Hold the worker (`fly ssh console --app <FLY_APP> -C "touch /data/HOLD"`, then
+   `fly machine restart <machine id> --app <FLY_APP>`): while one of its indexes is
+   rebuilt, and while a table is rewritten, every read and write of it may wait, the app's too.
+2. `.venv\Scripts\python tools/deploy/reclaim.py --env-file .env.deploy --check` changes nothing
+   and prints the plan from the current statistics, smallest copy first: per table its index
+   steps (each index of 1 MB or more, smallest first: `REINDEX` when the database has room for
+   that one index, else `STOP`), then its total size, the estimated copy, the room
+   (`--limit-mb`, default 490, at most 495, minus the database size) and the decision. When index
+   steps are planned, the rewrite's figures in the check are the pessimistic ones: they improve
+   once the indexes are rebuilt. A line marked `statistics unreliable` was planned from doubtful
+   counts; `--yes` vacuums first and decides again on fresh figures. `--tables a,b` limits it to
+   some tables of `private` (an unknown or badly written name refuses the whole run).
+3. `... reclaim.py --env-file .env.deploy --yes` does the work: a plain `VACUUM (ANALYZE)` of
+   every table, then again and again the remaining table with the smallest estimated copy,
+   measured afresh: its index rebuilds, a new measure, the gate, the rewrite. At the end it goes
+   once more over the tables the gate stopped (the rewrites may have made room), and prints the
+   database size before and after. It refuses to start while another `VACUUM`, `REINDEX` or
+   `CREATE INDEX` of the database runs.
+4. Release the worker (`fly ssh console --app <FLY_APP> -C "rm /data/HOLD"`, then restart the
+   machine).
+
+What the lines mean:
+
+- `REINDEX` (an index) and `REWRITE` (a table): the database size plus the copy times `--margin`
+  (default 1.1) is under the limit. Each is checked afterwards: the index or table must have a new
+  file, else it is an `ERROR`.
+- `STOP`: not enough room for this copy; the index is left as it is, or the table is skipped and
+  the next one still runs. Free space elsewhere first (steps 1 to 5 above), or move to the paid
+  plan; do not raise `--limit-mb` to get past it.
+- `SKIP`: an index under 1 MB, or a table whose estimated gain is under `--min-gain-mb`
+  (default 1).
+- `BUSY`: something held the table or index for more than 10 s (is the worker really on hold?);
+  run again later.
+- `ERROR`: the statement failed (shown by error type and SQLSTATE only), the server warned
+  (`server WARNING <SQLSTATE>` above it), or nothing was rewritten; the exit code is 1. Each
+  statement is stopped after 15 minutes.
+- `STOPPED: the connection was lost`: the whole run stopped. A rewrite may still be running on the
+  server: wait up to 15 minutes, then run `--check` before running again.
+
+The gate measures the database's files only (`pg_database_size`); the disk also needs room for the
+write-ahead log of each rewrite (about one copy of the table) and for index builds that spill to temporary
+files.
 
 **Already read-only?** Writes fail, so the app cannot even log a read. The hosted platform's
 documentation describes how to lift read-only for one session so that data can be deleted;

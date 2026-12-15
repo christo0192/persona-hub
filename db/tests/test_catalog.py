@@ -316,6 +316,36 @@ WORKER_FUNCTIONS = {
     # 20261215002200: the teams lock (the facts run's first statement) and the people's teams
     "worker.lock_teams()": 0,
     "worker.apply_person_teams()": 0,
+    # 20261222002900: keeping only working leads (candidates, dry-run counts, batch delete, India ids,
+    # the removal records the facts sync reads and clears)
+    "worker.retention_candidates(boolean,integer,jsonb)": 3,
+    "worker.retention_preview(text[],jsonb)": 2,
+    "worker.retire_leads(text[],jsonb)": 2,
+    "worker.prune_india_ids()": 0,
+    "worker.retired_among(text[])": 1,
+    "worker.clear_retired(text[])": 1,
+    # 20261223003000: the nightly mirror of finished analysis to the warehouse archive (changed leads,
+    # their documents, the full check's slices, the marks of what the warehouse accepted)
+    "worker.archive_changed(timestamp with time zone,text,integer)": 3,
+    "worker.archive_docs(text[])": 1,
+    "worker.archive_sweep(integer,integer,text,integer)": 4,
+    "worker.mark_archived(jsonb)": 1,
+    # 20261224003100: removing analysed leads after a proof and restoring them (the check, the
+    # delete, the restore's marking, list, hold, record, put-back, result and expiry, the removed
+    # leads' share of the nightly figures, the counts)
+    "worker.retire_check(text[])": 1,
+    "worker.retire_analysed(text[],jsonb,jsonb)": 3,
+    "worker.restore_mark_pending(text[])": 1,
+    "worker.restore_pending_list(integer)": 1,
+    "worker.restore_record(text)": 1,
+    "worker.restore_pending_among(text[])": 1,
+    "worker.restore_lead_analysis(text,text)": 2,
+    "worker.restore_result(text,text,text)": 3,
+    "worker.restore_expire(integer)": 1,
+    "worker.restore_drop(text,boolean)": 2,
+    "worker.retired_persona_counts()": 0,
+    "worker.retired_units(date)": 1,
+    "worker.retired_counts(boolean)": 1,
 }
 
 
