@@ -54,13 +54,16 @@ call (here the newest `processing_timestamp` wins).
 
 from __future__ import annotations
 
+import random
 import re
+import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 
 import psycopg
+from psycopg import errors as pg_errors
 
 from hub_worker.db import bookkeeping, queue
 from hub_worker.db.connection import DEFAULT_TIMEOUTS, Timeouts, transaction
@@ -86,6 +89,18 @@ _LOOKUP_BATCH = 5000
 # between batches and after each written batch of rows); 0 re-checks every open row in one
 # transaction, as before
 RECHECK_BATCH = 2000
+# A re-check batch whose transaction ends in a lock conflict with another writer (the poll writes
+# the same rows and jobs, in its own order) is rolled back and tried once more after a short
+# pause; when that fails too, the batch is skipped: its rows stay open and the next poll decides
+# them again. Any other error propagates.
+_CONFLICTS = (pg_errors.DeadlockDetected, pg_errors.SerializationFailure, pg_errors.LockNotAvailable)
+_CONFLICT_PAUSE_S = (0.2, 1.0)
+
+
+def _pause() -> None:
+    time.sleep(random.uniform(*_CONFLICT_PAUSE_S))
+
+
 # why the nightly sweep did not record a detected row
 SKIP_REASONS = ("not_completed", "lead_not_loaded", "call_not_loaded")
 
@@ -157,6 +172,18 @@ class PollReport:
     closed_call_not_loaded: int = 0
     # the sweep only: detected rows not recorded, by reason (SKIP_REASONS); empty for a poll
     skipped: Counter[str] = field(default_factory=Counter)
+    # the re-checks only: batches given up after a lock conflict on both tries, and their rows
+    # (still open: the next poll decides them again)
+    batches_skipped: int = 0
+    rows_skipped: int = 0
+
+    def add(self, part: PollReport) -> None:
+        """Count a committed re-check batch's decisions in this total."""
+        self.jobs_created += part.jobs_created
+        self.changes.update(part.changes)
+        self.still_open += part.still_open
+        self.waiting_for_call += part.waiting_for_call
+        self.closed_call_not_loaded += part.closed_call_not_loaded
 
 
 def _completed(status: str | None) -> bool:
@@ -609,13 +636,19 @@ def recheck_open(
     once, with the time every decision uses, and each batch decides those of its rows that are
     still open. A row's decision depends only on its own lead's and call's facts, which no
     decision changes, so the rows, counts and retries are those of one transaction over every row
-    (`batch_size` 0)."""
+    (`batch_size` 0). A batch that meets a lock conflict (the poll writes the same rows and jobs)
+    is tried once more, then skipped and counted in `batches_skipped` (`_run_batch`)."""
     settings = settings or PollerSettings()
     report = PollReport()
     if batch_size <= 0:
-        with transaction(conn, timeouts):
-            now = now or conn.execute("select now()").fetchone()[0]  # type: ignore[index]
-            _evaluate_open(conn, now, settings, report, count_retry=True, beat=beat)
+        # one batch of every open row, listed and decided in the same transaction
+        def every_row(part: PollReport, size: list[int]) -> None:
+            at = now or conn.execute("select now()").fetchone()[0]  # type: ignore[index]
+            keys = [(r[0], r[1]) for r in conn.execute(_OPEN_KEYS).fetchall()]
+            size[0] = len(keys)
+            _evaluate_open(conn, at, settings, part, count_retry=True, keys=keys, beat=beat)
+
+        _run_batch(conn, timeouts, report, every_row, "re-check")
         return report
     with transaction(conn, timeouts):
         now = now or conn.execute("select now()").fetchone()[0]  # type: ignore[index]
@@ -623,13 +656,64 @@ def recheck_open(
     for i in range(0, len(keys), batch_size):
         if beat is not None:
             beat()
-        with transaction(conn, timeouts):
-            _evaluate_open(
-                conn, now, settings, report, count_retry=True, keys=keys[i : i + batch_size], beat=beat
-            )
+        batch = _batch_of(conn, now, settings, keys[i : i + batch_size], True, beat)
+        _run_batch(conn, timeouts, report, batch, "re-check")
     if beat is not None:
         beat()
     return report
+
+
+def _batch_of(
+    conn: psycopg.Connection,
+    now: datetime,
+    settings: PollerSettings,
+    keys: Sequence[tuple[str, str]],
+    count_retry: bool,
+    beat: Callable[[], None] | None,
+) -> Callable[[PollReport, list[int]], None]:
+    def work(part: PollReport, size: list[int]) -> None:
+        size[0] = len(keys)
+        _evaluate_open(conn, now, settings, part, count_retry=count_retry, keys=keys, beat=beat)
+
+    return work
+
+
+def _run_batch(
+    conn: psycopg.Connection,
+    timeouts: Timeouts,
+    total: PollReport,
+    work: Callable[[PollReport, list[int]], None],
+    what: str,
+) -> None:
+    """One re-check batch in its own transaction. `work` decides the batch's rows into a fresh
+    report (and puts how many rows it has in its one-item list); the report is added to `total`
+    only when the transaction commits, so a rolled-back try counts nothing (no job is reported
+    twice). A lock conflict (`_CONFLICTS`) rolls the batch back and tries it once more after
+    `_pause`; a second conflict skips it (counted, logged; its rows stay open). Any other error
+    propagates."""
+    size = [0]
+    for attempt in (1, 2):
+        part = PollReport()
+        try:
+            with transaction(conn, timeouts):
+                work(part, size)
+        except _CONFLICTS as exc:
+            if attempt == 1:
+                log.info("%s: a batch met a lock conflict (%s); trying it once more", what, exc.sqlstate)
+                _pause()
+                continue
+            total.batches_skipped += 1
+            total.rows_skipped += size[0]
+            log.warning(
+                "%s: a batch of %d rows met a lock conflict twice (%s); skipped, its rows stay open"
+                " for the next poll",
+                what,
+                size[0],
+                exc.sqlstate,
+            )
+            return
+        total.add(part)
+        return
 
 
 _OPEN_KEYS_OF_LEADS = """
@@ -656,7 +740,8 @@ def recheck_leads(
     qualifying length qualifies the lead, so its other waiting rows become jobs too. The same
     decision the poll makes, with no retry counted (retries count re-checks after facts runs). In
     batches of `batch_size` rows, each its own short transaction, with `beat` between them and
-    after each `_WRITE_BATCH` rows written."""
+    after each `_WRITE_BATCH` rows written; a batch that meets a lock conflict is tried once more,
+    then skipped (`_run_batch`)."""
     settings = settings or PollerSettings()
     report = PollReport()
     leads = sorted({i for i in lead_ids if i})
@@ -669,8 +754,8 @@ def recheck_leads(
     for i in range(0, len(keys), step):
         if beat is not None:
             beat()
-        with transaction(conn, timeouts):
-            _evaluate_open(conn, now, settings, report, count_retry=False, keys=keys[i : i + step], beat=beat)
+        _run_batch(conn, timeouts, report, _batch_of(conn, now, settings, keys[i : i + step], False, beat),
+                   "calls refresh re-check")  # fmt: skip
     return report
 
 

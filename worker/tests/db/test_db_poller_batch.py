@@ -5,13 +5,17 @@ them row by row. Against a real Postgres as role hub_worker; every id and time i
 from __future__ import annotations
 
 import math
+import threading
+import time
 from datetime import UTC, date, datetime, timedelta
 
 import psycopg
 import pytest
 from factories import add_call, add_india_ids, add_lead
+from psycopg import errors as pg_errors
 
 from hub_worker.db import queue, transaction
+from hub_worker.sources import InMemoryTranscriptSource, TranscriptRow
 from hub_worker.sync import poller
 from hub_worker.sync.poller import PollReport
 from hub_worker.sync.settings import PollerSettings
@@ -399,3 +403,187 @@ def test_recheck_leads_passes_the_heartbeat_to_each_written_batch(su, wconn, mon
     assert report.changes == {"waiting_qualification": 35}
     # one beat before the single transaction, then one per written batch of 10
     assert len(beats) == 1 + math.ceil(35 / 10)
+
+
+# ---------------------------------------------------------------------------
+# Lock conflicts: a re-check batch is tried once more, then skipped
+# ---------------------------------------------------------------------------
+
+RESET = (
+    "truncate private.analysis_job, private.transcript_seen, private.india_lead_id, private.call,"
+    " private.lead, private.lead_retired, private.erasure_suppression restart identity cascade"
+)
+
+
+def plain(state: dict) -> dict:
+    """`state_of` without row versions."""
+    return {
+        "seen": {k: v[:-1] for k, v in state["seen"].items()},
+        "jobs": state["jobs"],
+        "calls": [c[:-1] for c in state["calls"]],
+    }
+
+
+def test_a_batch_retried_after_a_conflict_counts_as_a_clean_run(su, wconn, monkeypatch):
+    pauses: list[int] = []
+    monkeypatch.setattr(poller, "_pause", lambda: pauses.append(1))
+    seed_world(su)
+    clean = poller.recheck_open(wconn, now=NOW, batch_size=4)
+    expected = (counts(clean), plain(state_of(su)))
+
+    su.execute(RESET)
+    seed_world(su)
+    real = poller._evaluate_open
+    failed: set[tuple] = set()
+
+    def conflicting(conn, now, settings, report, **kw):
+        real(conn, now, settings, report, **kw)  # jobs, rows and counts written, then the conflict
+        batch = tuple(kw["keys"])
+        if batch not in failed:
+            failed.add(batch)
+            raise pg_errors.DeadlockDetected("deadlock detected")
+
+    monkeypatch.setattr(poller, "_evaluate_open", conflicting)
+    retried = poller.recheck_open(wconn, now=NOW, batch_size=4)
+    assert (counts(retried), plain(state_of(su))) == expected
+    assert retried.batches_skipped == 0 and len(pauses) == len(failed) >= 5
+    assert expected[0][0] >= 1  # jobs were created, and are counted once
+
+
+def seed_unknown(su, n: int) -> None:
+    for i in range(1, n + 1):
+        add_seen(su, f"U-{i:02d}", "t1", f"UX{i}", age=H - i * timedelta(minutes=1))
+
+
+def test_a_batch_that_conflicts_twice_is_skipped_and_counted(su, wconn, monkeypatch, caplog):
+    monkeypatch.setattr(poller, "_pause", lambda: None)
+    seed_unknown(su, 10)  # batches of 4: U-01..04, U-05..08, U-09..10
+    real = poller._evaluate_open
+    tries: list[int] = []
+
+    def conflicting(conn, now, settings, report, **kw):
+        real(conn, now, settings, report, **kw)
+        if ("U-05", "t1") in kw["keys"]:
+            tries.append(1)
+            raise pg_errors.LockNotAvailable("lock timeout")
+
+    monkeypatch.setattr(poller, "_evaluate_open", conflicting)
+    with caplog.at_level("WARNING"):
+        report = poller.recheck_open(wconn, now=NOW, batch_size=4)
+    assert len(tries) == 2
+    assert (report.batches_skipped, report.rows_skipped) == (1, 4)
+    assert (report.still_open, dict(report.changes)) == (6, {"pending_lead": 6})
+    rows = {
+        r[0]: r[1:]
+        for r in su.execute("select call_id, state, reason, retries from private.transcript_seen").fetchall()
+    }
+    for i in range(1, 11):
+        skipped = 5 <= i <= 8
+        expected = ("pending_lead", "new", 0) if skipped else ("pending_lead", "unknown_lead", 1)
+        assert rows[f"U-{i:02d}"] == expected, i
+    assert "a batch of 4 rows met a lock conflict twice" in caplog.text
+    assert "U-0" not in caplog.text  # no ids in the log
+
+
+def test_an_error_that_is_not_a_conflict_still_propagates(su, wconn, monkeypatch):
+    pauses: list[int] = []
+    monkeypatch.setattr(poller, "_pause", lambda: pauses.append(1))
+    seed_unknown(su, 3)
+
+    def broken(conn, now, settings, report, **kw):
+        raise pg_errors.UndefinedColumn("renamed column")
+
+    monkeypatch.setattr(poller, "_evaluate_open", broken)
+    with pytest.raises(pg_errors.UndefinedColumn):
+        poller.recheck_open(wconn, now=NOW)
+    with pytest.raises(pg_errors.UndefinedColumn):
+        poller.recheck_leads(wconn, lead_ids=["UX1"], now=NOW)
+    assert pauses == []
+
+
+def test_a_deadlock_between_the_poll_and_the_recheck_ends_with_both_done(su, wconn, new_wconn, monkeypatch):
+    """The re-check holds C's new job and waits for row B, which the poll updated in its first
+    written batch; the poll then waits for C's job. The server stops the re-check (it waited
+    first); the poll finishes, and the re-check's batch, tried again, decides what is left."""
+    monkeypatch.setattr(poller, "_WRITE_BATCH", 2)
+    add_india_ids(su, "LQ")
+    add_lead(su, "LQ")
+    add_call(su, "C-1", "LQ", NOW - 2 * H)
+    add_seen(su, "B-1", "t1", "UB", age=H)
+    add_seen(su, "C-1", "t1", "LQ", age=H)
+    src = InMemoryTranscriptSource()
+    # recorded by the poll and seen first (the poll's time is earlier): the poll writes A and B,
+    # then C; the re-check writes B and C together
+    src.add(TranscriptRow("A-1", "t1", "UA", "completed", NOW - 2 * H, NOW - 2 * H))
+
+    recheck_has_job, poll_has_row, poll_done = threading.Event(), threading.Event(), threading.Event()
+    real_enqueue = queue.enqueue
+
+    def enqueue(conn, **kw):
+        created = real_enqueue(conn, **kw)
+        if conn is wconn and not recheck_has_job.is_set():
+            recheck_has_job.set()
+            assert poll_has_row.wait(10)
+        return created
+
+    monkeypatch.setattr(queue, "enqueue", enqueue)
+
+    class PollConnection:
+        def __init__(self, conn: psycopg.Connection) -> None:
+            self._conn = conn
+
+        def execute(self, query, params=None, **kw):
+            cur = self._conn.execute(query, params, **kw)
+            if query == poller._UPDATE_SEEN and not poll_has_row.is_set():
+                poll_has_row.set()
+                assert recheck_has_job.wait(10)
+                time.sleep(0.5)  # the re-check starts waiting first
+            return cur
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    out: dict = {}
+
+    def run_poll() -> None:
+        try:
+            out["poll"] = poller.poll(PollConnection(new_wconn()), src, now=NOW - 2 * H)  # type: ignore[arg-type]
+        except BaseException as exc:
+            out["error"] = exc
+        finally:
+            poll_done.set()
+
+    pauses: list[int] = []
+
+    def pause() -> None:
+        pauses.append(1)
+        assert poll_done.wait(30)
+
+    monkeypatch.setattr(poller, "_pause", pause)
+    thread = threading.Thread(target=run_poll)
+    thread.start()
+    report = poller.recheck_open(wconn, now=NOW, batch_size=10)
+    thread.join(30)
+
+    assert "error" not in out, out.get("error")
+    assert pauses == [1]  # the re-check's batch met the deadlock once and was tried again
+    assert out["poll"].jobs_created == 1 and out["poll"].new_rows == 1
+    assert (report.jobs_created, report.still_open, report.batches_skipped, dict(report.changes)) == (
+        0,
+        1,
+        0,
+        {},
+    )
+    rows = {
+        (r[0], r[1]): r[2:]
+        for r in su.execute(
+            "select call_id, transcript_id, state, reason, retries from private.transcript_seen"
+        ).fetchall()
+    }
+    assert rows == {
+        ("A-1", "t1"): ("pending_lead", "unknown_lead", 0),
+        ("B-1", "t1"): ("pending_lead", "unknown_lead", 1),
+        ("C-1", "t1"): ("job_created", None, 0),
+    }
+    jobs = su.execute("select call_id, transcript_id, state from private.analysis_job").fetchall()
+    assert jobs == [("C-1", "t1", "queued")]

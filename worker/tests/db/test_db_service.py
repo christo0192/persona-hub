@@ -114,6 +114,43 @@ def test_facts_sync_retries_transient_failures(su, worker_url, example_dir, monk
     assert runs == [("failed",), ("failed",), ("ok",)]
 
 
+@pytest.mark.parametrize("error", [errors.DeadlockDetected("conflict"), psycopg.OperationalError("lost")])
+def test_a_failing_recheck_does_not_run_the_facts_again(
+    su, worker_url, example_dir, monkeypatch, caplog, error
+):
+    from hub_worker.sync import poller
+
+    svc = make_service(worker_url, example_dir, facts_source())
+    reads = {"n": 0}
+    real = svc.sources.facts.people  # type: ignore[union-attr]
+
+    def counted():
+        reads["n"] += 1
+        return real()
+
+    def failing(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(svc.sources.facts, "people", counted)
+    monkeypatch.setattr(poller, "recheck_open", failing)
+    invalidated = {"n": 0}
+    real_invalidate = svc.maskers.invalidate
+
+    def invalidate():
+        invalidated["n"] += 1
+        real_invalidate()
+
+    monkeypatch.setattr(svc.maskers, "invalidate", invalidate)
+    with caplog.at_level("ERROR"):
+        svc.sync_facts(Ctx())
+    assert reads["n"] == 1  # one facts run, read once
+    assert su.execute("select status from private.sync_run").fetchall() == [("ok",)]
+    assert "could not be re-checked" in caplog.text
+    assert invalidated["n"] == 1
+    assert svc._facts_lock.acquire(blocking=False)  # released
+    svc._facts_lock.release()
+
+
 def test_facts_sync_does_not_retry_a_query_error(su, worker_url, example_dir, monkeypatch):
     svc = make_service(worker_url, example_dir, facts_source())
     calls = {"n": 0}
