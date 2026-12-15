@@ -7,6 +7,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+from hub_worker.captions.ids import is_caption_id
+from hub_worker.sources.bigquery import detect_rows
 from hub_worker.sources.facts import (
     ActivityRow,
     CallKeep,
@@ -39,6 +41,10 @@ class InMemoryTranscriptSource:
     fetch_calls: list[tuple[tuple[TranscriptKey, ...], datetime]] = field(default_factory=list)
     # the upper bound of each fetch, in the order of `fetch_calls` (None: none given)
     fetch_ends: list[datetime | None] = field(default_factory=list)
+    # HUB_CAPTIONS_MODE for rows added with no transcript id (None): as on BigQuery, off drops them
+    # at detect (counted in `last_detect_counts`), dry_run and on give a completed one its caption id
+    captions_mode: str = "off"
+    last_detect_counts: dict[str, int] = field(default_factory=dict)
 
     def add(self, row: TranscriptRow, text: str = "", *, visible_at: datetime | None = None) -> None:
         self._rows.append(_StoredTranscript(row, text, visible_at))
@@ -61,7 +67,15 @@ class InMemoryTranscriptSource:
             ):
                 continue
             out.append(row)
-        return out
+        # rows without a transcript id follow the BigQuery source's rule (HUB_CAPTIONS_MODE)
+        kept, self.last_detect_counts = detect_rows(
+            (
+                (r.call_id, r.transcript_id, r.hubspot_id, r.status, r.processing_timestamp, r.source_call_at)
+                for r in out
+            ),
+            self.captions_mode,
+        )
+        return kept
 
     def fetch_text(
         self,
@@ -76,17 +90,30 @@ class InMemoryTranscriptSource:
         out: dict[tuple[str, str], TranscriptText] = {}
         for stored in self._rows:
             row = stored.row
-            key = (row.call_id, row.transcript_id)
-            if key not in wanted or not self._visible(stored) or row.status not in (None, "completed"):
+            if not self._visible(stored) or row.status not in (None, "completed"):
                 continue
             if row.source_call_at is None or row.source_call_at < call_window_start:
                 continue
             if call_window_end is not None and row.source_call_at >= call_window_end:
                 continue
-            if row.hubspot_id != wanted[key].hubspot_id:
-                continue
-            if key not in out or len(stored.text) > len(out[key].text):
-                out[key] = TranscriptText(row.call_id, row.transcript_id, row.hubspot_id, stored.text)
+            if row.transcript_id is None:
+                # a caption row: offered to every caption key of its call with the same lead id
+                if row.status != "completed":
+                    continue
+                matches = [
+                    k
+                    for k in keys
+                    if k.call_id == row.call_id
+                    and is_caption_id(k.transcript_id)
+                    and k.hubspot_id == row.hubspot_id
+                ]
+            else:
+                k = wanted.get((row.call_id, row.transcript_id))
+                matches = [] if k is None or row.hubspot_id != k.hubspot_id else [k]
+            for k in matches:
+                key = (k.call_id, k.transcript_id)
+                if key not in out or len(stored.text) > len(out[key].text):
+                    out[key] = TranscriptText(k.call_id, k.transcript_id, k.hubspot_id, stored.text)
         return out
 
 

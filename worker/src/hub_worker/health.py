@@ -47,7 +47,11 @@ first); no measurement, or a limit of 0, warns nothing (`hub_worker.db_size`). A
   (a restore failed because its archive row was missing), `archive_query_cap_low` (a read-back query
   was refused for size), `archive_mirror_overdue` (HUB_ARCHIVE_MODE on and no
   mirror night for two nights) and `archive_key_missing` (HUB_ARCHIVE_MODE on without
-  HUB_BQ_ARCHIVE_CREDENTIALS), with the restore figures; never a 503.
+  HUB_BQ_ARCHIVE_CREDENTIALS), with the restore figures; never a 503. The caption transcripts
+  (hub_worker.captions) add `captions_unread` (the last sweep left more than
+  HUB_CAPTIONS_UNREAD_WARN rows without a transcript id unread) and `captions_refused_high` (with
+  HUB_CAPTIONS_MODE on, over a quarter of at least 10 caption jobs of the last 7 days refused), with
+  their figures once a sweep counted them; never a 503.
 
 The body holds names of loops and conditions, ages in seconds, counts, rates and the pause time
 only, never lead data and never who. Any other path is 404. Requests are not logged.
@@ -79,7 +83,8 @@ WARNINGS = (
     "db_size_high", "db_size_critical", "bq_day_high", "bq_day_spent", "bq_day_unsaved",
     "model_floor_reached", "model_limit_unread", "chat_failing", "chat_prompt_invalid",
     "restore_pending_long", "restore_failed", "restore_partial", "restore_row_missing",
-    "archive_query_cap_low", "archive_mirror_overdue", "archive_key_missing",
+    "archive_query_cap_low", "archive_mirror_overdue", "archive_key_missing", "captions_unread",
+    "captions_refused_high",
 )  # fmt: skip
 INFO = ("model_paused", "chat_closed", "chat_bq_spent")
 
@@ -188,10 +193,44 @@ class MonitorReading:
     proof_too_large: int = 0
     archive_mirror_overdue: bool = False
     archive_key_missing: bool = False
+    # the caption transcripts (hub_worker.captions): rows without a transcript id the last sweep
+    # left unread (None: no sweep has counted them yet), the mode, and with the mode on the caption
+    # jobs finished in the last 7 days and those a caption refusal ended (None: not read)
+    captions_unread: int | None = None
+    captions_mode: str | None = None
+    captions_refused_7d: int | None = None
+    captions_finished_7d: int | None = None
 
 
 # chat_failing: at least this many failed chat requests today, and at least half of the runs
 CHAT_FAILING_MIN = 5
+# captions_refused_high: more than this share of at least CAPTIONS_REFUSED_MIN caption jobs
+CAPTIONS_REFUSED_SHARE = 0.25
+CAPTIONS_REFUSED_MIN = 10
+
+
+def captions_conditions(reading: MonitorReading, unread_warn: int) -> tuple[list[str], dict[str, Any]]:
+    """The caption transcripts' warnings and figures: `captions_unread` when the last sweep left more
+    than `unread_warn` rows without a transcript id unread (with the mode off or dry_run all of
+    them, with it on the ones the catch-up deferred), `captions_refused_high` when, with the mode
+    on, more than a quarter of the caption jobs finished in the last 7 days (at least 10) ended with
+    a caption refusal. Nothing at all before a sweep counted them, so the body is then as before."""
+    if reading.captions_unread is None and reading.captions_finished_7d is None:
+        return [], {}
+    warnings: list[str] = []
+    if reading.captions_unread is not None and reading.captions_unread > unread_warn:
+        warnings.append("captions_unread")
+    finished, refused = reading.captions_finished_7d or 0, reading.captions_refused_7d or 0
+    if finished >= CAPTIONS_REFUSED_MIN and refused > CAPTIONS_REFUSED_SHARE * finished:
+        warnings.append("captions_refused_high")
+    body: dict[str, Any] = {
+        "captions_mode": reading.captions_mode,
+        "captions_unread": reading.captions_unread,
+    }
+    if reading.captions_finished_7d is not None:
+        body["captions_finished_7d"] = finished
+        body["captions_refused_7d"] = refused
+    return warnings, body
 
 
 def retention_conditions(reading: MonitorReading) -> tuple[list[str], dict[str, Any]]:
@@ -263,6 +302,8 @@ class MonitorLimits:
     quote_min_calls: int = 20  # no alert on a sample smaller than this many calls
     # the hosted plan's size limit and the warning lines (HUB_DB_SIZE_*); limit 0: watch off
     db_size: DbSizeSettings = field(default_factory=DbSizeSettings)
+    # captions_unread above this many unread caption rows (HUB_CAPTIONS_UNREAD_WARN)
+    captions_unread_warn: int = 50
 
 
 def _age(value: float | None, elapsed: float) -> int | None:
@@ -315,9 +356,12 @@ def conditions(reading: MonitorReading | None, now: float, limits: MonitorLimits
     info.extend(chat_info)
     kept_warnings, kept_body = retention_conditions(reading)
     warnings.extend(kept_warnings)
+    caption_warnings, caption_body = captions_conditions(reading, limits.captions_unread_warn)
+    warnings.extend(caption_warnings)
     return {
         **chat_body,
         **kept_body,
+        **caption_body,
         "warnings": warnings,
         "info": info,
         "facts_age_s": facts_age if reading.facts_configured else None,

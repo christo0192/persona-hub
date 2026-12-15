@@ -6,7 +6,8 @@ States: queued -> running -> done | queued (retry) | delayed (capacity pause) | 
   sets them running with `worker_id`, a `batch_id` and `lease_until = now() + lease`. A lead
   that already has a running job is not claimed again, and a transaction-scoped advisory lock
   on the lead id closes the race between two claims of the same lead, so two batches of one
-  lead never run at once.
+  lead never run at once. A caption job (hub_worker.captions, a synthetic transcript id) is
+  claimed alone, like a `retry_alone` one, so a prompt holds at most one long caption call.
 - Every later write for a job (heartbeat, complete, fail, delay, release, skip) is fenced on
   state = running, worker_id and batch_id. A worker whose lease expired and was reclaimed can
   no longer change the job.
@@ -36,6 +37,7 @@ import psycopg
 from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
+from hub_worker.captions.ids import is_caption_id
 from hub_worker.db.bookkeeping import safe_error
 from hub_worker.db.connection import DEFAULT_TIMEOUTS, Timeouts, transaction
 from hub_worker.logs import get_logger
@@ -322,7 +324,8 @@ def claim_batch(
         chosen: tuple[str, str, str | None] | None = None
         alone = False
         for call_id, transcript_id, lead_id, retry_alone in conn.execute(_CANDIDATES, [scan]).fetchall():
-            alone = bool(retry_alone)
+            # a caption call (hub_worker.captions) is long: it runs alone, like a retry_alone job
+            alone = bool(retry_alone) or is_caption_id(transcript_id)
             if lead_id is None:
                 chosen = (call_id, transcript_id, None)
                 break
@@ -346,13 +349,14 @@ def claim_batch(
             return None
 
         keys = [(chosen[0], chosen[1])]
-        # a job flagged retry_alone runs in a batch of its own, and never joins another batch
+        # a job flagged retry_alone runs in a batch of its own, and never joins another batch; so
+        # does a caption job, so a prompt holds at most one caption call
         if chosen[2] is not None and max_calls > 1 and not alone:
             seen_calls = {chosen[0]}
             for call_id, transcript_id in conn.execute(
                 _SAME_LEAD, [chosen[2], chosen[0], max_calls * 2]
             ).fetchall():
-                if call_id in seen_calls:
+                if call_id in seen_calls or is_caption_id(transcript_id):
                     continue
                 seen_calls.add(call_id)
                 keys.append((call_id, transcript_id))

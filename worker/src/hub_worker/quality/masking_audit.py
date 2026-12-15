@@ -81,6 +81,9 @@ def masking_sample(
             if key is None:
                 continue
             found = got.get((cid, key.transcript_id))
+            if found is not None and found.refused is not None:
+                counts["captions_refused"] += 1
+                continue
             if found is None or not found.text.strip():
                 counts["no_text"] += 1
                 continue

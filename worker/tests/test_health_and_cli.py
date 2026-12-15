@@ -51,6 +51,39 @@ def test_healthz_reports_the_alert_conditions_as_warnings_with_200() -> None:
     assert evaluate(BEATS, 1060.0, 120.0, lambda: never, LIMITS)[1]["warnings"] == ["facts_stale"]
 
 
+def test_caption_warnings_show_once_a_sweep_counted_them() -> None:
+    # nothing counted yet: the body is as before
+    body = conditions(reading(), 1060.0, LIMITS)
+    assert not any(k.startswith("captions") for k in body)
+    off = reading(captions_unread=51, captions_mode="off")
+    body = conditions(off, 1060.0, LIMITS)
+    assert body["warnings"] == ["captions_unread"] and body["captions_unread"] == 51
+    assert conditions(reading(captions_unread=50, captions_mode="off"), 1060.0, LIMITS)["warnings"] == []
+    limits = MonitorLimits(captions_unread_warn=0)
+    assert conditions(reading(captions_unread=1, captions_mode="on"), 1060.0, limits)["warnings"] == [
+        "captions_unread"
+    ]
+    high = reading(captions_unread=0, captions_mode="on", captions_finished_7d=12, captions_refused_7d=4)
+    body = conditions(high, 1060.0, LIMITS)
+    assert body["warnings"] == ["captions_refused_high"] and body["captions_refused_7d"] == 4
+    few = reading(captions_unread=0, captions_mode="on", captions_finished_7d=9, captions_refused_7d=9)
+    assert conditions(few, 1060.0, LIMITS)["warnings"] == []  # under 10 finished: no warning
+    ok = reading(captions_unread=0, captions_mode="on", captions_finished_7d=20, captions_refused_7d=5)
+    assert conditions(ok, 1060.0, LIMITS)["warnings"] == []  # exactly a quarter: no warning
+
+
+def test_the_caption_mode_is_checked_at_start() -> None:
+    from hub_worker.captions.settings import load_caption_settings
+
+    assert load_caption_settings({}).mode == "off"
+    assert load_caption_settings({"HUB_CAPTIONS_MODE": "DRY_RUN"}).mode == "dry_run"
+    with pytest.raises(ConfigError):
+        load_caption_settings({"HUB_CAPTIONS_MODE": "maybe"})
+    with pytest.raises(ConfigError):
+        load_caption_settings({"HUB_CAPTIONS_MAX_CHARS": "5"})
+    assert "mode off" in load_caption_settings({}).describe()
+
+
 def test_a_paused_model_is_information_and_holds_the_queue_warning() -> None:
     paused = reading(oldest_wait_s=4000.0, model_paused=True, model_paused_until="2026-11-04T10:00:00+00:00",
                      model_health_status="limited")  # fmt: skip

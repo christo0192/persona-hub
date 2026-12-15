@@ -19,7 +19,7 @@ allowance has left above the poll reserve; None, with nothing run, otherwise.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Protocol
 
@@ -51,7 +51,9 @@ class TranscriptText:
     call_id: str
     transcript_id: str
     hubspot_id: str
-    text: str
+    text: str = field(repr=False)
+    # a caption text the reader would not hand on (hub_worker.captions): a fixed code, and no text
+    refused: str | None = None
 
 
 class TranscriptSource(Protocol):

@@ -471,3 +471,50 @@ def test_nothing_of_a_text_appears_in_a_log_record(caplog: pytest.LogCaptureFixt
     for r in caplog.records:
         assert MARKER not in r.getMessage() and "invented words" not in r.getMessage()
         assert MARKER not in repr(r.args) and MARKER not in repr(r.__dict__)
+
+
+# ------------------------------------------------------------------ caption texts
+
+
+def test_the_cache_only_ever_holds_converted_caption_text() -> None:
+    """The job runner's fetcher reads through the caption reader (hub_worker.captions): the texts it
+    caches ahead, and peeks for the chat, are converted, never the raw caption file."""
+    from captions_fixtures import conversation, people, roster, vtt
+
+    from hub_worker.captions.ids import caption_id
+    from hub_worker.captions.reader import CaptionReader
+    from hub_worker.captions.settings import CaptionSettings
+    from hub_worker.sources.memory import InMemoryTranscriptSource
+    from hub_worker.sources.transcripts import TranscriptRow
+
+    mem = InMemoryTranscriptSource(captions_mode="on")
+    keys = []
+    for i in range(1, 4):
+        at = NOW - timedelta(hours=i)
+        row = TranscriptRow(f"c{i}", None, "900001", "completed", at, at)  # type: ignore[arg-type]
+        mem.add(row, vtt(conversation()))
+        keys.append(TranscriptKey(f"c{i}", caption_id(f"c{i}", at), "900001", at))
+
+    class Ahead:
+        def fetch_text(self, ks, **kw):
+            return mem.fetch_text(ks, **kw)
+
+        def fetch_text_ahead(self, ks, **kw):
+            return AheadFetch(mem.fetch_text(ks, **kw), 10, 10)
+
+    class People:
+        def roster(self):
+            return roster()
+
+        def calls(self, ids):
+            return {i: people() for i in ids}
+
+    reader = CaptionReader(Ahead(), CaptionSettings(mode="on"), People())
+    f = fetcher(reader, Upcoming(keys[1:]))
+    got = f.get(None, keys[:1])
+    assert got[("c1", keys[0].transcript_id)].text.startswith("Speaker Sales Rep - 1")
+    cached = f.peek(keys[1:])
+    assert len(cached) == 2
+    for t in [*got.values(), *cached.values()]:
+        assert t.refused is None and "WEBVTT" not in t.text and "-->" not in t.text
+        assert "Zorvan" not in t.text and "Mira" not in t.text

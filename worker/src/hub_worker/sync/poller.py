@@ -50,6 +50,16 @@ Two checks of design 7.3 are made later, by the job runner, because they need th
 detect query never selects it: the 300-character minimum (a short text is skipped with
 `queue.skip(..., call_state='no_transcript')`) and the length-based choice between rows of one
 call (here the newest `processing_timestamp` wins).
+
+Caption rows (hub_worker.captions: rows without a transcript id, given a synthetic one by the
+source) are recorded only with HUB_CAPTIONS_MODE on; otherwise they are counted. Which row of a
+call is current: a caption read that is done stands (any other row of the call closes
+`captions_read`, no second model run); while one runs the call's other rows wait
+(`read_in_progress`, never closed meanwhile); otherwise a real id beats a caption whatever the
+processing times, then the newest wins (`captions.ids.rank`). The analysis jobs of a pass's calls
+are read only when one of them has a caption row, so the real-id flow reads exactly what it did.
+The 5-minute poll records caption rows of its window uncapped; the sweep records older ones not
+seen yet, newest source call time first, at most HUB_CAPTIONS_CATCHUP_PER_NIGHT a night.
 """
 
 from __future__ import annotations
@@ -65,6 +75,9 @@ from datetime import UTC, date, datetime
 import psycopg
 from psycopg import errors as pg_errors
 
+from hub_worker.captions.ids import is_caption_id
+from hub_worker.captions.ids import rank as caption_rank
+from hub_worker.captions.settings import CaptionSettings
 from hub_worker.db import bookkeeping, queue
 from hub_worker.db.connection import DEFAULT_TIMEOUTS, Timeouts, transaction
 from hub_worker.db.queue import Job
@@ -144,6 +157,10 @@ class Facts:
     # leads removed with their analysis and stored again, whose restore is pending: their
     # transcripts wait (hub_worker.archive.restore)
     restoring: set[str] = field(default_factory=set)
+    # calls with a caption transcript (hub_worker.captions): the caption key whose analysis job is
+    # done (it stands: no other row of the call is read), and the caption keys being read now
+    caption_done: dict[str, str] = field(default_factory=dict)
+    caption_running: dict[str, set[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -176,6 +193,15 @@ class PollReport:
     # (still open: the next poll decides them again)
     batches_skipped: int = 0
     rows_skipped: int = 0
+    # caption rows (hub_worker.captions): detected with a synthetic id, recorded (only with the
+    # mode on), and the completed rows without an id the source counted (with the mode off: not
+    # read). The sweep only: caption rows left for a later night by the catch-up cap, and caption
+    # rows already recorded
+    captions_detected: int = 0
+    captions_recorded: int = 0
+    captions_no_id: int = 0
+    captions_deferred: int = 0
+    captions_already_seen: int = 0
 
     def add(self, part: PollReport) -> None:
         """Count a committed re-check batch's decisions in this total."""
@@ -227,6 +253,14 @@ def decide(row: SeenRow, facts: Facts, now: datetime, settings: PollerSettings) 
         )
     if call.lead_id != lead_id:
         return Decision("not_eligible", "call_lead_mismatch")
+    # a caption read that is done stands (no second model run); one in flight makes the call's
+    # other rows wait for its end (never closed meanwhile)
+    done = facts.caption_done.get(row.call_id)
+    if done is not None and done != row.transcript_id:
+        return Decision("closed", "captions_read")
+    running = facts.caption_running.get(row.call_id)
+    if done is None and running and row.transcript_id not in running:
+        return Decision("pending_lead", "read_in_progress")
     if facts.current.get(row.call_id, (row.call_id, row.transcript_id)) != (row.call_id, row.transcript_id):
         return Decision("closed", "superseded")
     if lead.sale_date is not None and ist_date(call.started_at) > lead.sale_date:
@@ -370,18 +404,35 @@ def _load_facts(conn: psycopg.Connection, rows: Sequence[SeenRow], settings: Pol
         facts.restoring.update(
             r[0] for r in conn.execute(_RESTORING, [stored[i : i + _RESTORING_BATCH]]).fetchall()
         )
-    best: dict[str, tuple[datetime, str]] = {}
+    # the current row of a call: a real id beats a caption, then the newest processing time
+    # (captions.ids.rank; among real ids alone the order it always was)
+    best: dict[str, tuple[int, datetime, str]] = {}
+    with_captions: set[str] = set()
     for call_id, transcript_id, processed, status in conn.execute(
         "select call_id, transcript_id, processing_timestamp, transcript_status"
         " from worker.transcript_seen where call_id = any(%s)",
         [call_ids],
     ).fetchall():
+        if is_caption_id(transcript_id):
+            with_captions.add(call_id)
         if not _completed(status):
             continue
-        rank = (processed or _EPOCH, transcript_id)
+        rank = caption_rank(transcript_id, processed)
         if call_id not in best or rank > best[call_id]:
             best[call_id] = rank
-    facts.current = {call_id: (call_id, rank[1]) for call_id, rank in best.items()}
+    facts.current = {call_id: (call_id, rank[2]) for call_id, rank in best.items()}
+    if with_captions:
+        # only calls with a caption row: whether a caption read of theirs is done or running
+        for call_id, transcript_id, state in conn.execute(
+            "select call_id, transcript_id, state from worker.analysis_job where call_id = any(%s)",
+            [sorted(with_captions)],
+        ).fetchall():
+            if not is_caption_id(transcript_id):
+                continue
+            if state == "done":
+                facts.caption_done[call_id] = transcript_id
+            elif state == "running":
+                facts.caption_running.setdefault(call_id, set()).add(transcript_id)
     return facts
 
 
@@ -535,25 +586,78 @@ def _worth_recording(
     return kept, +skipped
 
 
-def _record(conn: psycopg.Connection, rows: Sequence[TranscriptRow], now: datetime) -> int:
-    new = 0
+def _record(conn: psycopg.Connection, rows: Sequence[TranscriptRow], now: datetime) -> tuple[int, int]:
+    """Record the rows not seen before: (how many, of them caption rows)."""
+    new = captions = 0
     for i in range(0, len(rows), _BATCH):
         chunk = rows[i : i + _BATCH]
-        new += len(
-            conn.execute(
-                _INSERT_SEEN,
-                [
-                    now,
-                    [r.call_id for r in chunk],
-                    [r.transcript_id for r in chunk],
-                    [r.hubspot_id for r in chunk],
-                    [r.processing_timestamp for r in chunk],
-                    [r.status for r in chunk],
-                    [r.source_call_at for r in chunk],
-                ],
-            ).fetchall()
-        )
-    return new
+        inserted = conn.execute(
+            _INSERT_SEEN,
+            [
+                now,
+                [r.call_id for r in chunk],
+                [r.transcript_id for r in chunk],
+                [r.hubspot_id for r in chunk],
+                [r.processing_timestamp for r in chunk],
+                [r.status for r in chunk],
+                [r.source_call_at for r in chunk],
+            ],
+        ).fetchall()
+        new += len(inserted)
+        captions += sum(1 for r in inserted if is_caption_id(r[1]))
+    return new, captions
+
+
+_SEEN_KEYS = """
+select s.call_id, s.transcript_id
+  from worker.transcript_seen s
+ where (s.call_id, s.transcript_id) in (select u.c, u.t from unnest(%s::text[], %s::text[]) as u (c, t))
+"""
+
+
+def _caption_rows(
+    conn: psycopg.Connection,
+    rows: list[TranscriptRow],
+    now: datetime,
+    settings: PollerSettings,
+    captions: CaptionSettings | None,
+    report: PollReport,
+    *,
+    sweep: bool,
+    timeouts: Timeouts,
+) -> list[TranscriptRow]:
+    """The rows to record, as far as caption rows go (hub_worker.captions). Caption rows are
+    counted; they are recorded only with the mode on. The 5-minute poll records them all; the
+    sweep records those of the poll window all, and of the older ones those not seen yet, newest
+    source call time first, at most `catchup_per_night` (the rest wait for a later night)."""
+    caption = [r for r in rows if is_caption_id(r.transcript_id)]
+    report.captions_detected = len(caption)
+    if not caption:
+        return rows
+    real = [r for r in rows if not is_caption_id(r.transcript_id)]
+    if captions is None or not captions.on:
+        return real  # dry run (or off): counted, never recorded
+    if not sweep:
+        return rows
+    live_from = now - settings.window
+    live = [r for r in caption if r.source_call_at is not None and r.source_call_at >= live_from]
+    older = [r for r in caption if not (r.source_call_at is not None and r.source_call_at >= live_from)]
+    seen: set[tuple[str, str]] = set()
+    with transaction(conn, timeouts):
+        for i in range(0, len(older), _LOOKUP_BATCH):
+            part = older[i : i + _LOOKUP_BATCH]
+            seen.update(
+                (r[0], r[1])
+                for r in conn.execute(
+                    _SEEN_KEYS, [[p.call_id for p in part], [p.transcript_id for p in part]]
+                ).fetchall()
+            )
+    fresh = [r for r in older if (r.call_id, r.transcript_id) not in seen]
+    report.captions_already_seen = len(older) - len(fresh)
+    fresh.sort(key=lambda r: (r.source_call_at or _EPOCH, r.call_id, r.transcript_id), reverse=True)
+    taken = fresh[: captions.catchup_per_night]
+    report.captions_deferred = len(fresh) - len(taken)
+    return real + live + taken
 
 
 def poll(
@@ -564,10 +668,12 @@ def poll(
     now: datetime | None = None,
     sweep: bool = False,
     timeouts: Timeouts = DEFAULT_TIMEOUTS,
+    captions: CaptionSettings | None = None,
 ) -> PollReport:
     """One poll (every 5 minutes), or with `sweep=True` the nightly wide sweep (60 days of
     partitions, no watermark filter, watermark left as it is, only the rows that can matter
-    recorded: module text)."""
+    recorded: module text). `captions` (HUB_CAPTIONS_MODE): caption rows the source detected are
+    recorded only with the mode on (`_caption_rows`); without it they are counted only."""
     settings = settings or PollerSettings()
     with transaction(conn, timeouts):
         db_now = conn.execute("select now()").fetchone()[0]  # type: ignore[index]
@@ -579,26 +685,37 @@ def poll(
     detected = source.detect(call_window_start=window_start, processed_after=processed_after)
     rows, rejected = _clean(detected)
     report = PollReport(detected=len(detected), rejected=rejected, watermark=state.watermark)
+    counts = getattr(source, "last_detect_counts", None)
+    if isinstance(counts, dict):
+        report.captions_no_id = int(counts.get("no_id_completed", 0) or 0)
     if rejected:
         log.warning(
             "transcript poll: %d rows without a usable call or transcript id were not recorded", rejected
         )
+    # the watermark follows every detected row, caption rows recorded or not
+    stamped = list(rows)
     if sweep:
         # the 5-minute poll records everything it detects; only the sweep filters (module text)
         rows, report.skipped = _worth_recording(conn, rows, now, settings, timeouts)
+    rows = _caption_rows(conn, rows, now, settings, captions, report, sweep=sweep, timeouts=timeouts)
 
     with transaction(conn, timeouts):
-        report.new_rows = _record(conn, rows, now)
+        report.new_rows, report.captions_recorded = _record(conn, rows, now)
         _evaluate_open(conn, now, settings, report, count_retry=False)
         if not sweep:
-            stamps = [r.processing_timestamp for r in rows if r.processing_timestamp is not None]
+            stamps = [r.processing_timestamp for r in stamped if r.processing_timestamp is not None]
             if stamps:
                 bookkeeping.put_state(conn, LANE, SOURCE, watermark=max(stamps), detail={})
                 report.watermark = max([*stamps, *([state.watermark] if state.watermark else [])])
+    captions_note = (
+        f"; captions: {report.captions_detected} detected, {report.captions_recorded} recorded"
+        if report.captions_detected or report.captions_recorded
+        else ""
+    )
     if sweep:
         log.info(
             "transcript sweep: %d detected, %d new, %d skipped (not completed %d, lead not loaded %d,"
-            " call not loaded %d), %d jobs created, %d still open (%d waiting for a call)",
+            " call not loaded %d), %d jobs created, %d still open (%d waiting for a call)%s",
             report.detected,
             report.new_rows,
             sum(report.skipped.values()),
@@ -606,15 +723,17 @@ def poll(
             report.jobs_created,
             report.still_open,
             report.waiting_for_call,
+            captions_note,
         )
-    elif report.new_rows or report.jobs_created:
+    elif report.new_rows or report.jobs_created or captions_note:
         log.info(
-            "transcript poll: %d detected, %d new, %d jobs created, %d still open (%d waiting for a call)",
+            "transcript poll: %d detected, %d new, %d jobs created, %d still open (%d waiting for a call)%s",
             report.detected,
             report.new_rows,
             report.jobs_created,
             report.still_open,
             report.waiting_for_call,
+            captions_note,
         )
     return report
 

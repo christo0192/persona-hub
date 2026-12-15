@@ -23,10 +23,11 @@ in the SQL text, because BigQuery cannot take a table name as a query parameter.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any
 
+from hub_worker.captions.ids import caption_id, is_caption_id
 from hub_worker.sources.bq_runner import (
     BigQueryRunner,
     BytesCapExceeded,
@@ -87,6 +88,33 @@ WHERE hubspot_call_datetime >= @call_window_start
 """
 
 
+# Fetch with caption keys (rows without a transcript id, `hub_worker.captions`): the same bounds and
+# filters, the real ids as before, and the rows without an id of the caption keys' calls. Used only
+# when at least one key is a caption key; otherwise the SQL above is sent unchanged.
+_FETCH_CAPTIONS_SQL = """
+SELECT call_id, transcript_id, hubspot_id, transcript_text
+FROM `{table}`
+WHERE hubspot_call_datetime >= @call_window_start
+  AND hubspot_call_datetime < @call_window_end
+  AND hubspot_id IN UNNEST(@hubspot_ids)
+  AND call_id IN UNNEST(@call_ids)
+  AND status = 'completed'
+  AND (transcript_id IN UNNEST(@transcript_ids)
+       OR (transcript_id IS NULL AND call_id IN UNNEST(@caption_call_ids)))
+"""
+
+_FETCH_CAPTIONS_OPEN_SQL = """
+SELECT call_id, transcript_id, hubspot_id, transcript_text
+FROM `{table}`
+WHERE hubspot_call_datetime >= @call_window_start
+  AND hubspot_id IN UNNEST(@hubspot_ids)
+  AND call_id IN UNNEST(@call_ids)
+  AND status = 'completed'
+  AND (transcript_id IN UNNEST(@transcript_ids)
+       OR (transcript_id IS NULL AND call_id IN UNNEST(@caption_call_ids)))
+"""
+
+
 def _detect_params(call_window_start: datetime, processed_after: datetime | None) -> list[Param]:
     return [
         Param("call_window_start", "TIMESTAMP", call_window_start),
@@ -100,10 +128,19 @@ class BigQueryTranscriptSource:
     `client`: a `bq_runner.BigQueryClient` for that built runner (tests pass a fake)."""
 
     def __init__(
-        self, settings: BigQuerySettings, client: Any | None = None, *, runner: BigQueryRunner | None = None
+        self,
+        settings: BigQuerySettings,
+        client: Any | None = None,
+        *,
+        runner: BigQueryRunner | None = None,
+        captions_mode: str = "off",
     ) -> None:
         self._settings = settings
         self._table = checked_table(settings.transcript_table)
+        # HUB_CAPTIONS_MODE (hub_worker.captions): off drops the rows without a transcript id (and
+        # counts them); dry_run and on give a completed one its synthetic id
+        self.captions_mode = captions_mode
+        self.last_detect_counts: dict[str, int] = {}
         if runner is None:
             if client is None:
                 client = LazyGoogleClient(settings.project, settings.credentials_path, settings.location)
@@ -120,18 +157,21 @@ class BigQueryTranscriptSource:
         rows = self.runner.query(
             DETECT, _DETECT_SQL.format(table=self._table), _detect_params(call_window_start, processed_after)
         )
-        return [
-            TranscriptRow(
-                call_id=str(r["call_id"]),
-                transcript_id=str(r["transcript_id"]),
-                hubspot_id=None if r["hubspot_id"] is None else str(r["hubspot_id"]),
-                status=r["status"],
-                processing_timestamp=r["processing_timestamp"],
-                source_call_at=r["hubspot_call_datetime"],
-            )
-            for r in rows
-            if r["call_id"] is not None and r["transcript_id"] is not None
-        ]
+        out, self.last_detect_counts = detect_rows(
+            (
+                (
+                    None if r["call_id"] is None else str(r["call_id"]),
+                    None if r["transcript_id"] is None else str(r["transcript_id"]),
+                    None if r["hubspot_id"] is None else str(r["hubspot_id"]),
+                    r["status"],
+                    r["processing_timestamp"],
+                    r["hubspot_call_datetime"],
+                )
+                for r in rows
+            ),
+            self.captions_mode,
+        )
+        return out
 
     def detect_dry_run(self, *, call_window_start: datetime, processed_after: datetime | None) -> int:
         """The bytes one detect query would scan, from a dry run: nothing is read or billed. The
@@ -156,12 +196,22 @@ class BigQueryTranscriptSource:
         params = [Param("call_window_start", "TIMESTAMP", call_window_start)]
         if call_window_end is not None:
             params.append(Param("call_window_end", "TIMESTAMP", call_window_end))
+        captions = sorted({k.call_id for k in keys if is_caption_id(k.transcript_id)})
         params += [
             Param("hubspot_ids", "STRING", sorted({k.hubspot_id for k in keys}), array=True),
             Param("call_ids", "STRING", sorted({k.call_id for k in keys}), array=True),
-            Param("transcript_ids", "STRING", sorted({k.transcript_id for k in keys}), array=True),
+            Param(
+                "transcript_ids",
+                "STRING",
+                sorted({k.transcript_id for k in keys if not is_caption_id(k.transcript_id)}),
+                array=True,
+            ),
         ]
-        sql = _FETCH_SQL if call_window_end is not None else _FETCH_OPEN_SQL
+        if not captions:
+            sql = _FETCH_SQL if call_window_end is not None else _FETCH_OPEN_SQL
+            return sql.format(table=self._table), params
+        params.append(Param("caption_call_ids", "STRING", captions, array=True))
+        sql = _FETCH_CAPTIONS_SQL if call_window_end is not None else _FETCH_CAPTIONS_OPEN_SQL
         return sql.format(table=self._table), params
 
     def fetch_text(
@@ -217,18 +267,64 @@ class BigQueryTranscriptSource:
         return AheadFetch(_texts(keys, rows), dry, used)
 
 
+def detect_rows(
+    rows: Iterable[tuple[str | None, str | None, str | None, str | None, datetime | None, datetime | None]],
+    mode: str,
+) -> tuple[list[TranscriptRow], dict[str, int]]:
+    """Detected rows as `TranscriptRow`s, and the counts of the rows without a transcript id.
+
+    (call id, transcript id, lead id, status, processing time, source call time) each. A row
+    without a call id is dropped. A row without a transcript id is counted: `no_id_completed`
+    (status completed) or `no_id_other`; with `mode` dry_run or on a completed one gets its caption
+    id (`hub_worker.captions.ids.caption_id`), every other one is dropped (recording it could mark
+    a call as having no transcript). A real id with the reserved caption prefix is refused and
+    counted (`reserved_prefix`)."""
+    out: list[TranscriptRow] = []
+    counts = {"no_id_completed": 0, "no_id_other": 0, "reserved_prefix": 0}
+    for call_id, transcript_id, hubspot_id, status, processed, call_at in rows:
+        if call_id is None:
+            continue
+        if transcript_id is None:
+            if status != "completed":
+                counts["no_id_other"] += 1
+                continue
+            counts["no_id_completed"] += 1
+            if mode not in ("dry_run", "on"):
+                continue
+            transcript_id = caption_id(call_id, processed)
+        elif is_caption_id(transcript_id):
+            counts["reserved_prefix"] += 1
+            continue
+        out.append(TranscriptRow(call_id, transcript_id, hubspot_id, status, processed, call_at))
+    return out, counts
+
+
 def _texts(
     keys: Sequence[TranscriptKey], rows: Sequence[dict[str, Any]]
 ) -> dict[tuple[str, str], TranscriptText]:
-    """The rows that match a key exactly (call id, transcript id and lead id), one per call."""
+    """The rows that match a key exactly (call id, transcript id and lead id), one per call. A row
+    without a transcript id is offered to every caption key of its call with the same lead id."""
     wanted = {(k.call_id, k.transcript_id): k for k in keys}
+    captions: dict[str, list[TranscriptKey]] = {}
+    for k in keys:
+        if is_caption_id(k.transcript_id):
+            captions.setdefault(k.call_id, []).append(k)
     out: dict[tuple[str, str], TranscriptText] = {}
     for r in rows:
-        key = (str(r["call_id"]), str(r["transcript_id"]))
-        if key not in wanted or str(r["hubspot_id"]) != wanted[key].hubspot_id:
-            continue
         text = r["transcript_text"] or ""
-        # several rows per call happen; keep the one with the most text (design 7.1)
-        if key not in out or len(text) > len(out[key].text):
-            out[key] = TranscriptText(key[0], key[1], wanted[key].hubspot_id, text)
+        if r["transcript_id"] is None:
+            matches = [
+                k for k in captions.get(str(r["call_id"]), ()) if k.hubspot_id == str(r["hubspot_id"])
+            ]
+        else:
+            key = (str(r["call_id"]), str(r["transcript_id"]))
+            k = wanted.get(key)
+            matches = [] if k is None or is_caption_id(k.transcript_id) else [k]
+            if k is not None and str(r["hubspot_id"]) != k.hubspot_id:
+                matches = []
+        for k in matches:
+            key = (k.call_id, k.transcript_id)
+            # several rows per call happen; keep the one with the most text
+            if key not in out or len(text) > len(out[key].text):
+                out[key] = TranscriptText(key[0], key[1], k.hubspot_id, text)
     return out

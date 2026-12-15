@@ -8,8 +8,9 @@ Modes:
                    sources are configured (never their names), when the facts sync runs, and the
                    BigQuery day account (both allowances and today's bytes, read from
                    sync_state) and the model's weekly limit floor with the saved reading (one
-                   line, read from sync_state), and the lead chat (on or off, its caps, the
-                   prompt version), then exit; runs nothing, writes nothing, takes no
+                   line, read from sync_state), the lead chat (on or off, its caps, the
+                   prompt version) and the caption transcripts' mode and limits
+                   (hub_worker.captions), then exit; runs nothing, writes nothing, takes no
                    lock, calls no model and no BigQuery
   --poll-dry-run   print what one transcript detect poll and the nightly sweep would scan, from
                    BigQuery dry runs only (no data read, nothing billed or counted), and the
@@ -66,6 +67,7 @@ from typing import Any
 
 import psycopg
 
+from hub_worker.captions.settings import load_caption_settings
 from hub_worker.config import ConfigError, Settings, facts_times, load_settings
 from hub_worker.db import SingleInstanceLock, Timeouts, connect_from, load_db_settings, transaction
 from hub_worker.db.settings import DbSettings
@@ -177,13 +179,14 @@ def build_transcript_source(env: Mapping[str, str] | None, account: Any | None =
     from hub_worker.workdays import IST
 
     s = load_bigquery_settings(env)
+    mode = load_caption_settings(env).mode  # rows without a transcript id (hub_worker.captions)
     if account is None:
-        return BigQueryTranscriptSource(s)
+        return BigQueryTranscriptSource(s, captions_mode=mode)
     runner = BigQueryRunner(
         LazyGoogleClient(s.project, s.credentials_path, s.location), s.location, s.max_bytes_billed,
         s.max_bytes_day, day_zone=IST, account=account, kind="transcripts", keep_stats=False,
     )  # fmt: skip
-    return BigQueryTranscriptSource(s, runner=runner)
+    return BigQueryTranscriptSource(s, runner=runner, captions_mode=mode)
 
 
 def build_chat_transcript_source(env: Mapping[str, str] | None, account: Any, chat: Any) -> Any:
@@ -955,6 +958,7 @@ def main(
 
             load_retention_settings(env)
             load_restore_settings(env)
+        captions = load_caption_settings(env)  # a wrong HUB_CAPTIONS_* stops the start
         sources = sources_factory(settings, env)
     except (ConfigError, PrivateContentError) as e:
         return _refuse(str(e), EXIT_CONFIG)
@@ -987,6 +991,7 @@ def main(
         print(line)
         print(describe_model_limit(settings, db))
         print(describe_chat(settings))
+        print(captions.describe())
         tx_line, tx_ok = describe_chat_transcripts(settings, db, sources)
         if chat_tx_on(settings):
             print(tx_line)

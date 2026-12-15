@@ -303,6 +303,7 @@ def run_weekly_audit(
             state = bookkeeping.get_state(conn, LANE, SOURCE)
             done = int(conn.execute(_DONE_THIS_WEEK, [week]).fetchone()[0])  # type: ignore[index]
         base = {"enabled": True, "week": week.isoformat(), "effort": effort, "wanted": settings.calls}
+        refused = [0]  # caption calls the caption reader would not hand on: skipped, counted
 
         def close(stop: str, audited: int, closed: bool = False) -> dict[str, Any]:
             measures = rolling(conn, settings)
@@ -329,6 +330,7 @@ def run_weekly_audit(
                 measures["calls"],
             )
             return {
+                **({"captions_refused": refused[0]} if refused[0] else {}),
                 "stop": stop,
                 "audited": audited,
                 "done_this_week": done + audited,
@@ -378,6 +380,9 @@ def run_weekly_audit(
                 log.error("quality audit: the transcript source failed; stopping", exc_info=True)
                 return close("transcript_source_unavailable", audited)
             found = got.get((c.call_id, c.key.transcript_id))
+            if found is not None and found.refused is not None:
+                refused[0] += 1
+                continue
             if found is None:
                 _insert(conn, week, c, deps, effort, "no_transcript", None, {})
                 audited += 1

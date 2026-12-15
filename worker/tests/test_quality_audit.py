@@ -118,3 +118,23 @@ def test_the_night_window_may_cross_midnight():
     for bad in ("9-17", "22:30-22:30", "25:00-01:00"):
         with pytest.raises(ConfigError):
             parse_window(bad)
+
+
+def test_the_replay_tools_pick_a_calls_transcript_as_the_poller_does() -> None:
+    """detect_keys ranks with the poller's rule (hub_worker.captions.ids.rank): a real id beats a
+    caption row of the call whatever the times; among caption rows the newest wins."""
+    from datetime import timedelta
+
+    from hub_worker.captions.ids import caption_id
+    from hub_worker.quality.baseline import detect_keys
+    from hub_worker.sources.memory import InMemoryTranscriptSource
+    from hub_worker.sources.transcripts import TranscriptRow
+
+    src = InMemoryTranscriptSource(captions_mode="on")
+    src.add(TranscriptRow("c1", "t-real", "L1", "completed", T - timedelta(hours=5), T))
+    src.add(TranscriptRow("c1", None, "L1", "completed", T, T), "x")  # type: ignore[arg-type]
+    src.add(TranscriptRow("c2", None, "L1", "completed", T - timedelta(hours=2), T), "x")  # type: ignore[arg-type]
+    src.add(TranscriptRow("c2", None, "L1", "completed", T - timedelta(hours=1), T), "x")  # type: ignore[arg-type]
+    keys = detect_keys(src, {"c1": ("L1", T), "c2": ("L1", T)})
+    assert keys["c1"].transcript_id == "t-real"
+    assert keys["c2"].transcript_id == caption_id("c2", T - timedelta(hours=1))
