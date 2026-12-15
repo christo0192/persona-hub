@@ -1,9 +1,9 @@
 """Reading the archive back: the proof and fetch queries pass the read-only guard, carry typed
 parameters, read one day partition by a scalar time range, fetch exactly the (lead, digest) a
-record points to, split a read refused for size, count against the day account's `archive`
-allowance only and leave half of it when proving; and the archive settings and their `--check`
-line. A fake BigQuery client; no
-network. Every name and value is invented."""
+record points to, go in queries of at most 1000 ids, never split a read refused for size, count
+against the day account's `archive` allowance only and leave half of it when proving; and the
+archive settings and their `--check` line. A fake BigQuery client; no network. Every name and
+value is invented."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from fakes.fake_bigquery import FakeBigQuery
 
-from hub_worker.archive.reader import FETCH_SQL, PROOF_SQL, ArchiveReader, build_archive_reader, by_halves
+from hub_worker.archive.reader import FETCH_SQL, PROOF_SQL, ArchiveReader, build_archive_reader, id_groups
 from hub_worker.config import ConfigError
 from hub_worker.retention.settings import ArchiveSettings, archive_check_line, load_archive_settings
 from hub_worker.sources.bq_day import ARCHIVE, DayAccount, describe
@@ -117,21 +117,16 @@ def test_reads_count_only_against_the_archive_allowance_and_proofs_leave_half_of
     assert "archive 0.090 GB of 0.100 GB (HUB_BQ_DAY_ARCHIVE_MAX_BYTES) SPENT" in describe(acct.snapshot())
 
 
-def test_a_read_refused_for_size_is_split_down_to_single_leads():
-    asked: list[list[str]] = []
-
-    def read(ids: list[str]) -> dict[str, int]:
-        asked.append(ids)
-        if len(ids) > 2 or "T-AR-BIG" in ids:
-            raise BytesCapExceeded("too big (invented)")
-        return {i: 1 for i in ids}
-
-    got, refused = by_halves(read, ["T-AR-0001", "T-AR-0002", "T-AR-BIG", "T-AR-0004", "T-AR-0005"])
-    assert set(got) == {"T-AR-0001", "T-AR-0002", "T-AR-0004", "T-AR-0005"} and refused == ["T-AR-BIG"]
-    assert asked[0] == ["T-AR-0001", "T-AR-0002", "T-AR-BIG", "T-AR-0004", "T-AR-0005"]
-    assert by_halves(read, []) == ({}, [])
-    with pytest.raises(RuntimeError):
-        by_halves(lambda ids: (_ for _ in ()).throw(RuntimeError("other")), ["T-AR-0001", "T-AR-0002"])
+def test_one_days_ids_go_in_queries_of_at_most_a_thousand_and_a_size_refusal_is_not_split():
+    ids = [f"T-AR-{i:04d}" for i in range(2500)]
+    groups = id_groups(ids)
+    assert [len(g) for g in groups] == [1000, 1000, 500] and [i for g in groups for i in g] == ids
+    assert id_groups([]) == []
+    # the estimate covers the whole day partition: a refusal reaches the caller as it is
+    fake = FakeBigQuery(dry_bytes=3 * GB)
+    with pytest.raises(BytesCapExceeded):
+        reader(fake).proofs(["T-AR-0001", "T-AR-0002"], D1)
+    assert [c.kind for c in fake.calls] == ["dry"]  # one dry run, nothing else tried
 
 
 def test_bad_arguments_and_runners_are_refused():

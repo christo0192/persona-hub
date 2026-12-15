@@ -1,8 +1,9 @@
 """The nightly persona and approach figures count leads removed with their analysis through their
-removal records while their leads are not stored, so the figures are the same before and after
-removing an invented cohort, and the same again after one of them comes back and is restored (a
-lead that is back counts from its live rows only: never twice, never from a frozen record). Real
-Postgres, role hub_worker, a fake warehouse; every id, code and text is invented."""
+removal records while their leads are not stored, or are back with the restore pending or failed
+and no live rows yet, so the figures are the same before and after removing an invented cohort,
+while one of them is back waiting for its restore, and after the restore (counted from the record
+or from the live rows, never both). Real Postgres, role hub_worker, a fake warehouse; every id,
+code and text is invented."""
 
 from __future__ import annotations
 
@@ -239,9 +240,14 @@ def test_the_figures_are_the_same_before_and_after_a_cohort_leaves_and_after_one
     )
     with transaction(wconn):
         wconn.execute("select worker.restore_mark_pending(%s)", [["T-ST-02"]])
-    # while it is back but not restored, it counts nowhere: never twice, never from a frozen record
-    pending = figures(su, wconn)[0]["P71"]
-    assert (pending["leads"], pending["enrolled"]) == (3, 0)
+    # while it is back but not restored (pending, then failed), it counts from its record, once
+    assert figures(su, wconn) == before
+    su.execute("update private.lead_retired set restore_state = 'failed', restore_error = 'read_error'"
+               " where lead_id = 'T-ST-02'")  # fmt: skip
+    assert figures(su, wconn) == before
+    su.execute("update private.lead_retired set restore_state = 'pending', restore_error = null"
+               " where lead_id = 'T-ST-02'")  # fmt: skip
+    # after the restore, from its live rows: the record is gone, never both
     assert restore_pending(wconn, reads, RestoreSettings())["restored"] == 1
     assert figures(su, wconn) == before
 

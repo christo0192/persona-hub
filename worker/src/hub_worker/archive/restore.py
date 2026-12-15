@@ -16,24 +16,27 @@ One pass (`restore_pending`):
 3. At most HUB_RESTORE_BATCH pending records, fewest tries first and then oldest asked (a lead
    that keeps failing never blocks the others), within HUB_RESTORE_DAY_MAX restores an IST day
    (counted in sync_state facts / restore), grouped by the day partition of their mark. One
-   archive read per day (`archive.reader.fetch`: exactly the row each record points to, by lead and
-   content digest, on the day account's `archive` allowance); a read the runner refuses for size is
-   split in halves down to single leads, and a lead whose own read is refused fails as
-   `read_too_large` (raise HUB_BQ_ARCHIVE_QUERY_MAX_BYTES, then `--restore-lead`).
+   archive read per day and at most 1000 leads (`archive.reader.fetch`: exactly the row each record
+   points to, by lead and content digest, on the day account's `archive` allowance), within
+   PASS_SECONDS (the pass holds the facts lock): the time is checked between reads, and the leads
+   not read wait for the next pass.
    - The day's allowance is used up or cannot be read: the pass stops, the leads wait, no try is
      counted (the next facts run tries again).
-   - Any other read error: each lead of that day counts one try (`restore_tries`) and stays
-     pending; after READ_TRIES tries it fails as `read_error`. The other days go on.
-   - Per lead: no row: failed `archive_row_missing` (an error: the proof found it before the
-     removal). The row is checked before anything is written: its content digest is the record's
-     (`digest_mismatch`), the SHA-256 of its `doc_json` is that digest (`corrupt`), the document
-     parses, is of a schema version this code reads (`schema_unknown`) and validates, and names
-     the lead (`corrupt`). Then `worker.restore_lead_analysis`, in the lead's own transaction, with
-     the archived text: the database checks its SHA-256 against the record again before parsing
-     it, and puts every analysis row back atomically or writes nothing (its refusals, such as
-     `conflict` when the lead already has analysis, fail the restore with that code; a row the
-     database rejects fails it as `rejected`). A restore that is not exact (calls missing, events
-     skipped, a call moved on) keeps its record as `partial`, with what was left out.
+   - Any other read error, a read refused for size included (`read_too_large`: the per-query cap is
+     too low for that day's partition; /healthz says so): each lead of that read counts one try
+     (`restore_tries`, with the error) and STAYS pending, its transcripts held, until the one wait,
+     HUB_RESTORE_WAIT_HOURS, runs out. Tries only order the queue. The other days go on.
+   - Per lead, a definite answer fails the restore at once: no row: failed `archive_row_missing`
+     (an error: the proof found it before the removal). The row is checked before anything is
+     written: its content digest is the record's (`digest_mismatch`), the SHA-256 of its `doc_json`
+     is that digest (`corrupt`), the document parses, is of a schema version this code reads
+     (`schema_unknown`) and validates, and names the lead (`corrupt`). Then
+     `worker.restore_lead_analysis`, in the lead's own transaction, with the archived text: the
+     database checks its SHA-256 against the record again before parsing it, and puts every analysis
+     row back atomically or writes nothing (its refusals, such as `conflict` when the lead already
+     has analysis, fail the restore with that code; a row the database rejects fails it as
+     `rejected`). A restore that is not exact (calls missing, events skipped, a call moved on) keeps
+     its record as `partial`, with what was left out.
 4. The counts (restored, exact, partial, failed by reason, rows per table, calls missing) go to the
    facts run's log and to sync_state facts / restore. No lead id is logged or stored.
 
@@ -42,13 +45,17 @@ and the same database function for one stored lead whose restore is pending or f
 while the lead has any analysis (merging is out of scope). For a `partial` record it does nothing
 (`partial`): its rows are already in place and what was left out cannot be put back without the
 missing calls; the record stays for Ops and is replaced when the lead is removed again.
+
+`drop_one` (`python -m hub_worker --restore-drop <id>`) gives up a failed or partial restore of a
+stored lead: its removal record and text-free exchanges are deleted (the archive row stays).
 """
 
 from __future__ import annotations
 
 import hashlib
+import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Protocol
@@ -56,12 +63,12 @@ from typing import Any, Protocol
 import psycopg
 
 from hub_worker.archive.doc import DocError, canonical, parse_doc, upgrade, validate
-from hub_worker.archive.reader import by_halves
+from hub_worker.archive.reader import id_groups
 from hub_worker.db import bookkeeping
 from hub_worker.db.connection import Timeouts, transaction
 from hub_worker.logs import get_logger
 from hub_worker.retention.settings import RestoreSettings
-from hub_worker.sources.bq_runner import DayAccountUnavailable, TotalBytesCapExceeded
+from hub_worker.sources.bq_runner import BytesCapExceeded, DayAccountUnavailable, TotalBytesCapExceeded
 from hub_worker.workdays import IST
 
 log = get_logger(__name__)
@@ -69,7 +76,7 @@ log = get_logger(__name__)
 STATE_LANE = "facts"
 STATE_SOURCE = "restore"  # sync_state facts / restore: today's restores and the last pass's counts
 TIMEOUTS = Timeouts(statement_ms=120_000, lock_ms=5_000, idle_in_transaction_ms=300_000)
-READ_TRIES = 5  # read errors (other than the allowance) a lead may meet before its restore fails
+PASS_SECONDS = 180  # the most a pass reads for: it holds the facts lock
 
 _EXPIRE = "select worker.restore_expire(%s)"
 _LIST = "select lead_id, archived_at, content_digest, restore_tries from worker.restore_pending_list(%s)"
@@ -149,42 +156,54 @@ class _Pass:
         self.failed[code] += 1
 
     def read_failed(self, rec: Record, code: str) -> None:
-        """One more try for a read error; the restore fails after READ_TRIES."""
-        if rec.tries + 1 >= READ_TRIES:
-            self.fail(rec.lead_id, code)
-            return
+        """One more try for a read error: the record stays pending (its transcripts held) until the
+        wait runs out; tries only order the queue."""
         with transaction(self.conn, TIMEOUTS):
             self.conn.execute(_RESULT, [rec.lead_id, "pending", code])
         self.counts["read_failed"] += 1
+        if code == "read_too_large":
+            self.counts["read_too_large"] += 1
 
-    def restore(self, records: list[Record], reader: FetchReader) -> None:
-        """One archive read per mark day (split while refused for size), then each lead."""
+    def restore(
+        self, records: list[Record], reader: FetchReader, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        """One archive read per mark day and at most 1000 leads, then each lead; reads stop when
+        PASS_SECONDS have passed (the rest wait for the next pass)."""
+        deadline = clock() + PASS_SECONDS
         by_day: dict[date, list[Record]] = {}
         for rec in records:  # the queue's order, kept inside each day
             by_day.setdefault(mark_day(rec.archived_at), []).append(rec)
-        for day, recs in by_day.items():
+        groups = [
+            (day, [r for r in recs if r.lead_id in set(ids)])
+            for day, recs in by_day.items()
+            for ids in id_groups([r.lead_id for r in recs])
+        ]
+        for day, recs in groups:
+            if clock() >= deadline:
+                self.stopped = "out_of_time"
+                return
             wanted = {r.lead_id: r.digest for r in recs}
             try:
-                fetched, too_large = by_halves(
-                    lambda ids, day=day, wanted=wanted: reader.fetch({i: wanted[i] for i in ids}, day),
-                    list(wanted),
-                )
+                fetched = reader.fetch(wanted, day)
             except (TotalBytesCapExceeded, DayAccountUnavailable) as exc:
                 self.stopped = "bq_day_spent" if isinstance(exc, TotalBytesCapExceeded) else "bq_day_unsaved"
                 log.warning("restore: the archive allowance stops the pass (%s); the leads wait",
                             self.stopped)  # fmt: skip
                 return
+            except BytesCapExceeded:  # the day's partition is over the per-query cap: no split helps
+                log.error("restore: an archive day partition is larger than HUB_BQ_ARCHIVE_QUERY_MAX_BYTES; "
+                          "%d leads wait (read_too_large)", len(recs))  # fmt: skip
+                for rec in recs:
+                    self.read_failed(rec, "read_too_large")
+                continue
             except Exception as exc:  # this day's leads count a try; the other days go on
                 log.warning("restore: an archive read for %d leads failed (%s); they stay pending",
                             len(recs), type(exc).__name__)  # fmt: skip
                 for rec in recs:
                     self.read_failed(rec, "read_error")
                 continue
-            for lead_id in too_large:
-                self.fail(lead_id, "read_too_large")
             for rec in recs:
-                if rec.lead_id not in too_large:
-                    self.one(rec.lead_id, rec.digest, fetched.get(rec.lead_id))
+                self.one(rec.lead_id, rec.digest, fetched.get(rec.lead_id))
 
     def one(self, lead_id: str, digest: str, row: Any) -> dict[str, Any] | None:
         if row is None:
@@ -244,6 +263,8 @@ def restore_pending(
     conn: psycopg.Connection,
     reader: FetchReader | None,
     settings: RestoreSettings,
+    *,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """One restore pass (module text). Returns its counts; raises only when the database cannot be
     reached (the caller logs it; the facts run before it has committed)."""
@@ -270,7 +291,7 @@ def restore_pending(
             records = [Record(r[0], r[1], r[2], int(r[3] or 0)) for r in conn.execute(_LIST, [asked])]
         out["asked"] = len(records)
         if records:
-            p.restore(records, reader)
+            p.restore(records, reader, clock)
     out.update(p.summary())
     restored = int(p.counts.get("restored", 0))
     with transaction(conn, TIMEOUTS):
@@ -314,3 +335,13 @@ def restore_one(conn: psycopg.Connection, reader: FetchReader, lead_id: str) -> 
         return {"result": "restored", **got}
     code = next(iter(p.failed), None) or (got or {}).get("error") or "rejected"
     return {"result": str(code)}
+
+
+def drop_one(conn: psycopg.Connection, lead_id: str) -> dict[str, Any]:
+    """The manual giving up (`python -m hub_worker --restore-drop <id>`) of a failed or partial
+    restore of a stored lead: deletes its removal record and text-free exchanges
+    (`worker.restore_drop`) and returns what was given up, counts only; {"dropped": false,
+    "reason": ...} for any other record."""
+    with transaction(conn, TIMEOUTS):
+        got = conn.execute("select worker.restore_drop(%s)", [lead_id]).fetchone()[0]  # type: ignore[index]
+    return dict(got or {})

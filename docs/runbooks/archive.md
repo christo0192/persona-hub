@@ -144,8 +144,12 @@ for a while (every analysed lead marked).
    `unproven` (with `too_large` and `proof_errors` by error class) and `stopped`; `proof: not
    configured` when `sources.json` has no `archive` object. Nothing is deleted. The proof query reads
    two narrow columns and the document of ONE day partition (a scalar time range on the partition
-   column), one query per mark day of a batch, split in halves while it is too large for
-   `HUB_BQ_ARCHIVE_QUERY_MAX_BYTES`, on the day account's `archive` allowance. **The night's proofs
+   column), one query per mark day and at most 1000 leads, the night's time budget checked between
+   queries, on the day account's `archive` allowance. A query refused for size is not split (its
+   estimate covers the whole day partition): that day's leads stay unproven (`too_large`) and
+   `/healthz` warns `archive_query_cap_low`. The mirror keeps each UTC day's documents under a
+   quarter of `HUB_BQ_ARCHIVE_QUERY_MAX_BYTES` (it stops sending for the night at that point:
+   `stopped: day_bytes`, the rest goes the next night), so this should not happen. **The night's proofs
    use at most half of that allowance** (`HUB_BQ_DAY_ARCHIVE_MAX_BYTES`): the other half is kept
    for the day's restores (`stopped: restore_reserve` when the proofs reach it). A proof read that
    fails is counted and the night goes on; the India-id prune runs whatever the analysed part did.
@@ -169,9 +173,12 @@ is never overwritten.
 
 **Restore** (after every facts run, `HUB_RESTORE_MODE`): a removed lead the facts sync stores again
 is marked pending; its transcripts wait (`pending_lead`, `restore_pending`). Up to
-`HUB_RESTORE_BATCH` records a pass, fewest tries first, then oldest asked; one archive read per mark
-day fetches exactly the row each record points to (lead and digest), split while too large; a lead
-whose own read is too large fails as `read_too_large`. The row is checked (digest, bytes, schema
+`HUB_RESTORE_BATCH` records a pass, fewest tries first, then oldest asked, for at most 3 minutes (the
+pass holds the facts lock); one archive read per mark day and 1000 leads fetches exactly the row
+each record points to (lead and digest). A read error, or a read refused for size
+(`read_too_large`), counts a try and the record STAYS pending, its transcripts held, until
+`HUB_RESTORE_WAIT_HOURS` run out; only a definite answer (row missing, digest mismatch, unreadable
+document, unknown schema version, conflict) fails it at once. The row is checked (digest, bytes, schema
 version) and `worker.restore_lead_analysis` checks the text's digest again before it puts every
 analysis row back in one transaction. A call that a newer transcript or state moved on is left as
 it is. A restore that is not exact (calls missing, events skipped, calls left) keeps its record as
@@ -183,9 +190,10 @@ window). The restore never runs a model and never reads a transcript.
 
 | What you see | Cause and fix |
 |---|---|
-| `/healthz` `restore_pending_long` | a restore pending for over 6 hours: `HUB_RESTORE_MODE=hold`, the archive allowance used up (`stopped: bq_day_spent`: the leads wait, no try is counted), the warehouse not answering (`restore_error: read_error`, `restore_tries` rising; after 5 tries the restore fails as `read_error`) or the archive not configured. It is retried after every facts run; after `HUB_RESTORE_WAIT_HOURS` it fails as `wait_expired` and the lead's new calls are analysed without it |
+| `/healthz` `restore_pending_long` | restores pending with 2 tries or more, or for over 6 hours: `HUB_RESTORE_MODE=hold`, the archive allowance used up (`stopped: bq_day_spent`: the leads wait, no try is counted), the warehouse not answering (`restore_error: read_error`, `restore_tries` rising) or the archive not configured. It is retried after every facts run; after `HUB_RESTORE_WAIT_HOURS` it fails as `wait_expired` and the lead's new calls are analysed without it. Fix the cause before the wait runs out |
+| `/healthz` `archive_query_cap_low` | a read-back query was refused for size (`restore_error: read_too_large`, or the night's `too_large`): `HUB_BQ_ARCHIVE_QUERY_MAX_BYTES` is too low for that day's partition. Raise it (and the day allowance if needed) before the wait runs out |
+| `/healthz` `restore_failed` / `restore_partial` (with counts) | records a person must look at: `--restore-lead <id>` tries a failed one again while the lead has no analysis; `--restore-drop <id>` gives up a failed or partial one |
 | `partial` (Ops count) | restored, but calls were missing, events skipped or calls had moved on (`restore_calls_missing`, `restore_events_skipped`); the rows that could be put back are in place. Nothing to do: `--restore-lead` does nothing for it |
-| `failed` `read_too_large` | one lead's day partition is larger than `HUB_BQ_ARCHIVE_QUERY_MAX_BYTES`: raise it for a while, then `--restore-lead` |
 | `/healthz` `restore_row_missing` | the archive no longer holds the snapshot the removal was proven against (a table recreated, rows deleted by hand). Find out why before removing more (`HUB_RETENTION_ANALYSED_MODE=dry_run`). If the row comes back, `--restore-lead` restores it |
 | `failed` `digest_mismatch` / `corrupt` / `schema_unknown` | the row is not the one proven, its bytes changed, or it is of a newer schema than this code (a rollback): deploy the right code, then `--restore-lead` |
 | `failed` `conflict` | the lead already had analysis (a new call was analysed after the wait ran out); nothing was written. Merging is not supported: the old analysis stays in the archive |
@@ -194,6 +202,17 @@ window). The restore never runs a model and never reads a transcript.
 `hub-run python -m hub_worker --restore-lead <id>` restores one stored lead whose restore is pending
 or failed, while it has no analysis row; for a `partial` record it does nothing (exit 0, and says
 so). It counts its archive bytes per process and prints codes and counts only.
+
+`hub-run python -m hub_worker --restore-drop <id>` gives up a failed or partial restore of a lead
+that is stored: it deletes the removal record and its text-free exchanges and prints what was given
+up (state, reason, tries, calls missing, events skipped, exchanges; never text or the id). The
+archive row stays. It refuses any other record (pending, or a lead that is not stored). Use it once
+the lead's old analysis is not wanted back (for example after a `conflict`): the warning clears and
+the lead may later be removed again like any other.
+
+While a lead is back and its restore is pending or failed, the nightly persona and approach figures
+count it from its removal record (until it has live rows); after `--restore-drop` it counts only
+from its live rows, or not at all until it is analysed again.
 
 The down migration of `20261224003100_retire_analysed` refuses while any analysed removal record
 exists: those records are the only list of archived leads that need a restore. **Do not roll the

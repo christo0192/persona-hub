@@ -99,12 +99,20 @@
 --   worker.retired_units(p_mature date) returns table (lead_id, persona_code, objection_theme,
 --       approach_code, exchange_id, raised_on, sale_date, outcome, has_reply)
 --       The removed leads' share of the nightly persona and approach figures, in the shape the live
---       queries give (records not under erasure, not removed, and only of leads not stored: a lead
---       that is back counts from its live rows or not at all, never twice and never frozen), so the
---       figures are the same before and after a removal.
+--       queries give (records not under erasure, not removed, of leads not stored, or stored and still
+--       waiting for their restore, pending or failed, with no live row of that figure yet: a lead
+--       counts from its record or from its live rows, never both), so the figures are the same before
+--       and after a removal and while the lead is back but not yet restored.
+--
+--   worker.restore_drop(p_lead_id text) returns jsonb
+--       Gives up a failed or partial restore of a STORED lead: deletes its removal record and its
+--       text-free exchanges and returns what was given up (state, reason, counts; no text); refuses
+--       ({dropped: false, reason}) for any other record or a lead not stored. The manual command.
 --
 --   worker.retired_counts(p_lag boolean) returns jsonb
 --       Counts for Ops and the monitor: records, analysed records, pending, pending for over 6 h,
+--       pending with 2 tries or more or for over 6 h (pending_stuck), pending because a read was too
+--       large for the per-query cap (pending_too_large),
 --       failed, partial, failed today (IST) by reason, failed for a missing archive row; with p_lag
 --       (the nightly step only) also the mirror lag: analysed leads without an archive mark, and
 --       marked leads changed since their mark.
@@ -944,7 +952,9 @@ begin
        and not r.removed
        and r.persona_code is not null
        and not exists (select 1 from private.erasure_suppression e where e.lead_id = r.lead_id)
-       and not exists (select 1 from private.lead l where l.lead_id = r.lead_id)
+       and (not exists (select 1 from private.lead l where l.lead_id = r.lead_id)
+            or (r.restore_state in ('pending', 'failed')
+                and not exists (select 1 from private.lead_persona p where p.lead_id = r.lead_id)))
      group by 1, 2, 3;
 end
 $$;
@@ -984,7 +994,9 @@ begin
       join app.persona p on p.pid = r.persona_code
      where not r.removed
        and not exists (select 1 from private.erasure_suppression e where e.lead_id = f.lead_id)
-       and not exists (select 1 from private.lead l where l.lead_id = f.lead_id)
+       and (not exists (select 1 from private.lead l where l.lead_id = f.lead_id)
+            or (r.restore_state in ('pending', 'failed')
+                and not exists (select 1 from private.objection_exchange o where o.lead_id = f.lead_id)))
        and f.approach_code is not null
        and (r.sale_date is null or f.raised_on <= r.sale_date)
        and f.raised_on <= p_mature;
@@ -1043,6 +1055,11 @@ begin
     'pending', (select count(*) from private.lead_retired r where r.restore_state = 'pending'),
     'pending_over_6h', (select count(*) from private.lead_retired r
                          where r.restore_state = 'pending' and r.restore_asked_at < now() - interval '6 hours'),
+    'pending_stuck', (select count(*) from private.lead_retired r
+                       where r.restore_state = 'pending'
+                         and (r.restore_tries >= 2 or r.restore_asked_at < now() - interval '6 hours')),
+    'pending_too_large', (select count(*) from private.lead_retired r
+                           where r.restore_state = 'pending' and r.restore_error = 'read_too_large'),
     'failed', (select count(*) from private.lead_retired r where r.restore_state = 'failed'),
     'partial', (select count(*) from private.lead_retired r where r.restore_state = 'partial'),
     'failed_today', (select coalesce(jsonb_object_agg(f.restore_error, f.n), '{}'::jsonb)
@@ -1060,6 +1077,55 @@ comment on function worker.retired_counts(boolean) is
 
 revoke all on function worker.retired_counts(boolean) from public, anon, authenticated, service_role;
 grant execute on function worker.retired_counts(boolean) to hub_worker;
+
+-- ---------------------------------------------------------------------------
+-- worker.restore_drop: giving up a failed or partial restore (the manual command)
+-- ---------------------------------------------------------------------------
+create function worker.restore_drop(p_lead_id text)
+returns jsonb
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  r           record;
+  v_exchanges integer;
+begin
+  if p_lead_id is null or p_lead_id !~ '^[A-Za-z0-9_-]{1,64}$' then
+    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_lead_id';
+  end if;
+  perform pg_catalog.pg_advisory_xact_lock(18499, 31);
+  select x.* into r from private.lead_retired x where x.lead_id = p_lead_id for update;
+  if not found or r.content_digest is null then
+    return jsonb_build_object('dropped', false, 'reason', 'no_record');
+  end if;
+  if r.restore_state is null or r.restore_state not in ('failed', 'partial') then
+    return jsonb_build_object('dropped', false, 'reason', 'not_failed_or_partial');
+  end if;
+  if not exists (select 1 from private.lead l where l.lead_id = p_lead_id) then
+    return jsonb_build_object('dropped', false, 'reason', 'lead_not_stored');
+  end if;
+  select count(*) into v_exchanges from private.retired_exchange x where x.lead_id = p_lead_id;
+  delete from private.lead_retired x where x.lead_id = p_lead_id;
+  return jsonb_build_object(
+    'dropped', true,
+    'state', r.restore_state,
+    'reason', r.restore_error,
+    'tries', r.restore_tries,
+    'calls_missing', r.restore_calls_missing,
+    'events_skipped', r.restore_events_skipped,
+    'exchanges', v_exchanges,
+    'archived_at', r.archived_at);
+end
+$$;
+
+comment on function worker.restore_drop(text) is
+  'Gives up the failed or partial restore of a stored lead: deletes its removal record and text-free '
+  'exchanges and returns what was given up, counts only (worker only).';
+
+revoke all on function worker.restore_drop(text) from public, anon, authenticated, service_role;
+grant execute on function worker.restore_drop(text) to hub_worker;
 
 -- ---------------------------------------------------------------------------
 -- Changed from 20261222002900_lead_retention

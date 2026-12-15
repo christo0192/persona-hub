@@ -16,6 +16,7 @@ end
 $$;
 
 drop function worker.retired_counts(boolean);
+drop function worker.restore_drop(text);
 drop function worker.retired_units(date);
 drop function worker.retired_persona_counts();
 drop function worker.restore_lead_analysis(text, text);

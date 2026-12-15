@@ -374,6 +374,31 @@ def test_the_night_limit_and_a_missing_table(su, worker_url):
     assert empty.loads == []
 
 
+def test_a_utc_days_documents_stay_under_a_quarter_of_the_read_back_cap(su, wconn, worker_url):
+    ids = [f"T-AR-{i:04d}" for i in range(3)]
+    for lead in ids:
+        add_analysis(su, lead)
+    size = len(snapshot_from_text(docs(wconn, ["T-AR-0000"])["T-AR-0000"]).doc_json)
+    # room for two documents a UTC day: the quarter of the cap is 2.5 documents
+    settings = ArchiveSettings(mode="on", batch=1, sweep_days=31, query_max_bytes=size * 10)
+    writer = ready_writer()
+    night = quiet_night(su, ids)
+    got = run_archive_mirror(_connect(worker_url), settings, ArchiveTables(CONFIG, writer), now=lambda: night)
+    assert (got["sent"], got["stopped"], got["finished"]) == (2, "day_bytes", False)
+    assert got["day_bytes"] == 2 * size and set(marks(su)) == {"T-AR-0000", "T-AR-0001"}
+    kept = state(su)
+    assert kept["day_bytes"] == {"day": night.date().isoformat(), "bytes": 2 * size}
+    assert kept["after_lead"] == "T-AR-0001"  # the position stays behind what was not sent
+    # a second run on the same UTC day continues the sum: nothing more goes
+    tables = ArchiveTables(CONFIG, writer)
+    again = run_archive_mirror(_connect(worker_url), settings, tables, now=lambda: night)
+    assert (again["sent"], again["stopped"]) == (0, "day_bytes") and len(writer.loads) == 2
+    # the next UTC day the rest goes
+    nxt = night + timedelta(days=31)  # the same slice of the full check, a later day
+    got = run_archive_mirror(_connect(worker_url), settings, ArchiveTables(CONFIG, writer), now=lambda: nxt)
+    assert got["sent"] == 1 and "stopped" not in got and len(marks(su)) == 3
+
+
 def test_an_invalid_document_is_counted_and_the_rest_of_its_page_goes_on(su, worker_url):
     ids = [f"T-AR-{i:04d}" for i in range(3)]
     for lead in ids:

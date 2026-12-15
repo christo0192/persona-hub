@@ -42,6 +42,12 @@ night's prunes and before the export and the removal of quiet leads. With HUB_AR
   page's marks (`worker.mark_archived`: both digests) and the positions (sync_state housekeeping
   / archive_mirror) are written in one transaction.
 
+The documents sent in one UTC day (one day partition of the archive) are kept under a quarter of
+HUB_BQ_ARCHIVE_QUERY_MAX_BYTES, so one read-back query of that day always fits its cap: before a
+page is sent, a page that would pass that sum is not sent, the night stops sending (`stopped:
+day_bytes`) and the position stays behind it, so the rest goes the next night. The sum is kept in
+the state row (`day_bytes`), so a second run on the same UTC day continues it.
+
 A lead whose document cannot be built, read or turned into a row is skipped and counted
 (`invalid`, by reason code; one log line per code, the first unexpected error with its
 traceback); the rest of its page goes on and the position moves. The night then records
@@ -204,6 +210,11 @@ class _Night:
         self.overdue = 0
         self.sweep: dict[str, Any] = {}  # the full check's progress (kept in the state row)
         self.counted: set[str] = set()  # dry run only: leads counted already tonight (nothing is marked)
+        # the documents sent in the current UTC day, kept in the state row so a second run of the
+        # same UTC day continues the sum; at most a quarter of the read-back query cap a day
+        self.day_cap = settings.query_max_bytes // 4
+        self.day_bytes: dict[str, Any] = {}
+        self.day_stopped = False
 
     # ------------------------------------------------------------------ the counts
     def summary(self) -> dict[str, Any]:
@@ -211,9 +222,12 @@ class _Night:
             "mode": self.settings.mode, **self.counts, "finished": self.finished,
             "sweep_slice": self.slice, "sweep_slices": self.slices, "sweep_finished": self.sweep_finished,
             "sweep_overdue": self.overdue, "out_of_time": self.out_of_time,
+            "day_bytes": int(self.day_bytes.get("bytes", 0) or 0),
         }  # fmt: skip
         if self.invalid_codes:
             out["invalid_codes"] = dict(sorted(self.invalid_codes.items()))
+        if self.day_stopped:
+            out["stopped"] = "day_bytes"
         if self.settings.on:
             out["load_jobs"] = list(self.jobs)
             out["erased_sent"] = self.erased
@@ -223,6 +237,8 @@ class _Night:
         return out
 
     def _room(self) -> int:
+        if self.day_stopped:
+            return 0
         return self.settings.night_max - self.counts["sent"]
 
     def _over(self) -> bool:
@@ -237,6 +253,7 @@ class _Night:
                 state = bookkeeping.get_state(conn, LANE, STATE_SOURCE)
                 erased_state = bookkeeping.get_state(conn, LANE, ERASED_SOURCE)
             self.sweep = dict(state.detail.get("sweep") or {})
+            self.day_bytes = dict(state.detail.get("day_bytes") or {})
             if self.sweep.get("slices") != self.slices:  # another number of slices: start the check clean
                 self.sweep = {"slices": self.slices, "since": self.today.isoformat()}
             sweep_failed: Exception | None = None
@@ -367,7 +384,8 @@ class _Night:
             moved = {**resume, key: after}
             self.counts["sweep_stale"] += len(send)
             # the resume point moves only with the page's marks, after its load job is done
-            self._page(conn, send, path="sweep", position={"sweep": {**self.sweep, "resume": moved}})
+            if not self._page(conn, send, path="sweep", position={"sweep": {**self.sweep, "resume": moved}}):
+                break
             resume = moved
             self.sweep["resume"] = resume
             if cut:
@@ -400,7 +418,8 @@ class _Night:
             stale = [(lead, digest is not None) for lead, _at, digest, is_stale in page if is_stale]
             self.counts["unchanged"] += len(page) - len(stale)
             position = {"after": after.isoformat(), "after_lead": after_lead}
-            self._page(conn, stale, path="mirror", position=position, listed=len(page))
+            if not self._page(conn, stale, path="mirror", position=position, listed=len(page)):
+                return
 
     # ------------------------------------------------------------------ one page
     def _page(
@@ -411,14 +430,18 @@ class _Night:
         path: str,
         position: dict[str, Any],
         listed: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Read, build and send the documents of `leads` ((lead id, has a mark)), then write their
-        marks and `position` (merged into the state row) together."""
+        marks and `position` (merged into the state row) together. False: the page would take the
+        UTC day's documents past the day's byte limit; nothing of it was sent or marked, no
+        position moved, and the night stops sending."""
         self.counts["pages"] += 1
         self.counts["considered"] += len(leads) if listed is None else listed
         marked = {lead: has_mark for lead, has_mark in leads if lead not in self.counted}
         archived_at = self.now()
         marks: list[dict[str, Any]] = []
+        reasons: Counter[str] = Counter()
+        doc_bytes = 0
         ids = list(marked)
         with open_spool() as spool:
             for start in range(0, len(ids), DOCS_AT_ONCE):
@@ -438,20 +461,34 @@ class _Night:
                         self._invalid(exc)
                         continue
                     spool.write(line)
-                    self.counts["bytes"] += len(line)
-                    self.counts[reason] += 1
+                    doc_bytes += len(snap.doc_json)
+                    reasons[reason] += 1
                     marks.append({
                         "lead_id": lead_id, "archived_at": archive_time(archived_at),
                         "analysed_at": snap.analysed_at, "digest": snap.content_digest,
                         "db_digest": db_digest(text),
                     })  # fmt: skip
+            day = archived_at.astimezone(UTC).date().isoformat()
+            used = int(self.day_bytes.get("bytes", 0) or 0) if self.day_bytes.get("day") == day else 0
+            if self.tables is not None and marks and used + doc_bytes > self.day_cap:
+                # the day partition stays small enough for one read-back query: the rest goes tomorrow
+                self.day_stopped = True
+                log.warning("archive: the documents sent this UTC day reach a quarter of "
+                            "HUB_BQ_ARCHIVE_QUERY_MAX_BYTES; the rest goes the next night "
+                            "(stopped: day_bytes)")  # fmt: skip
+                return False
+            self.counts["bytes"] += spool.tell()
+            for reason, n in reasons.items():
+                self.counts[reason] += n
             if self.tables is None:  # dry run: counted, nothing sent or marked
                 self.counts["sent"] += len(marks)
                 self.counted.update(m["lead_id"] for m in marks)
-                return
+                return True
             if marks:
                 spool.seek(0)
                 self.jobs.append(self.tables.append_snapshots(spool))
+                self.day_bytes = {"day": day, "bytes": used + doc_bytes}
+                position = {**position, "day_bytes": self.day_bytes}
         # the load job is DONE: the marks and the position, together
         with transaction(conn, TIMEOUTS):
             if marks:
@@ -463,6 +500,7 @@ class _Night:
             bookkeeping.put_state(conn, LANE, STATE_SOURCE, watermark=watermark,
                                   detail={**current.detail, **position})  # fmt: skip
         self.counts["sent"] += len(marks)
+        return True
 
     def _invalid(self, exc: BaseException) -> None:
         code = exc.code if isinstance(exc, DocError) else type(exc).__name__

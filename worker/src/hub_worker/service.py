@@ -766,6 +766,10 @@ class Service:
         try:
             with self.connect() as conn, transaction(conn):
                 figures = dict(conn.execute("select worker.retired_counts(false)").fetchone()[0] or {})  # type: ignore[index]
+                night_row = conn.execute(
+                    "select detail -> 'analysed' ->> 'too_large' from worker.sync_state"
+                    " where lane = 'housekeeping' and source = 'retention'"
+                ).fetchone()
                 night = None
                 if mirror_on:
                     row = conn.execute(
@@ -777,8 +781,13 @@ class Service:
             log.warning("monitor: the restore figures could not be read")
             return out
         out["restore_pending"] = int(figures.get("pending", 0) or 0)
-        out["restore_pending_long"] = int(figures.get("pending_over_6h", 0) or 0)
+        out["restore_pending_long"] = int(figures.get("pending_stuck", 0) or 0)
         out["restore_row_missing"] = int(figures.get("row_missing", 0) or 0)
+        out["restore_failed"] = int(figures.get("failed", 0) or 0)
+        out["restore_partial"] = int(figures.get("partial", 0) or 0)
+        out["restore_too_large"] = int(figures.get("pending_too_large", 0) or 0)
+        too_large = night_row[0] if night_row else None
+        out["proof_too_large"] = int(too_large) if too_large and str(too_large).isdigit() else 0
         if mirror_on and night:
             try:
                 last = datetime.fromisoformat(str(night))

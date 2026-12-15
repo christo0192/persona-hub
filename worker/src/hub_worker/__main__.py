@@ -26,6 +26,9 @@ Modes:
                    failed, from the warehouse archive (hub_worker.archive.restore); refused while the
                    lead has any analysis; counts its archive bytes per process; prints codes and
                    counts only; never reads a transcript and never runs a model
+  --restore-drop ID  give up the failed or partial restore of one stored lead: its removal record
+                   and text-free exchanges are deleted (the archive row stays); prints the state,
+                   the reason and the counts given up; refused for any other record
   --load-dials     (HUB_FACTS_DIALS=on only) take the lock and load every lead's dials without
                    a call row from the retention cutoff (HUB_FACTS_DIALS_KEEP_DAYS) into
                    lead_dial, one source query and one transaction per --chunk-leads leads
@@ -431,6 +434,12 @@ def _parser() -> argparse.ArgumentParser:
         "(refused while the lead has any analysis); reads the archive, never a transcript or a model",
     )
     mode.add_argument(
+        "--restore-drop",
+        metavar="LEAD_ID",
+        help="give up the failed or partial restore of one stored lead: delete its removal record "
+        "(prints what is given up; refused for any other record)",
+    )
+    mode.add_argument(
         "--poll-dry-run",
         action="store_true",
         help="print the bytes one transcript detect poll (and the nightly sweep) would scan; dry runs only",
@@ -543,6 +552,32 @@ def restore_lead(
         return 0
     out(f"restore: not restored ({result})")
     return 1
+
+
+def restore_drop(lead_id: str, db: DbSettings, *, out: Callable[[str], None] = print) -> int:
+    """`--restore-drop <id>`: give up the failed or partial restore of a STORED lead
+    (hub_worker.archive.restore, `drop_one`): its removal record and text-free exchanges are deleted;
+    prints what was given up (state, reason, counts; never text). Exit 0 dropped, 1 refused."""
+    import re
+
+    from hub_worker.archive.restore import drop_one
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", lead_id or ""):
+        return _refuse("--restore-drop needs a lead id (letters, digits, - and _)", EXIT_CONFIG)
+    try:
+        with connect_from(db) as conn:
+            got = drop_one(conn, lead_id)
+    except psycopg.Error as e:
+        return _refuse(f"the database cannot be reached ({type(e).__name__})", EXIT_UNREACHABLE)
+    if not got.get("dropped"):
+        out(f"restore drop: refused ({got.get('reason')}); only a failed or partial restore of a stored "
+            "lead can be given up")  # fmt: skip
+        return 1
+    out(f"restore drop: given up a {got.get('state')} restore (reason {got.get('reason') or 'none'}, "
+        f"{got.get('tries', 0)} tries, calls missing {got.get('calls_missing')}, events skipped "
+        f"{got.get('events_skipped')}, {got.get('exchanges', 0)} text-free exchanges); its removal record is "
+        "deleted, the archive row stays")  # fmt: skip
+    return 0
 
 
 def describe_pod_mapping(sources: Sources, db: DbSettings) -> str:
@@ -920,6 +955,8 @@ def main(
         return archive_init(settings, env)
     if args.restore_lead is not None:
         return restore_lead(args.restore_lead, db, sources)
+    if args.restore_drop is not None:
+        return restore_drop(args.restore_drop, db)
 
     if args.check:
         try:

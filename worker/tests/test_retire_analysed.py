@@ -251,3 +251,9 @@ def test_the_restore_and_archive_warnings():
         "archive_key_missing",
     ]
     assert (bad["restore_pending_long"], bad["restore_row_missing"]) == (2, 1)
+    # failed and partial records, with their counts; a read refused for size, restore or proof
+    stuck = conditions(reading(restore_failed=2, restore_partial=1), 1000.0, MonitorLimits())
+    assert stuck["warnings"] == ["restore_failed", "restore_partial"]
+    assert (stuck["restore_failed"], stuck["restore_partial"]) == (2, 1)
+    for over in ({"restore_too_large": 1}, {"proof_too_large": 4}):
+        assert conditions(reading(**over), 1000.0, MonitorLimits())["warnings"] == ["archive_query_cap_low"]

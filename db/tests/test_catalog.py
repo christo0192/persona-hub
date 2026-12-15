@@ -342,6 +342,7 @@ WORKER_FUNCTIONS = {
     "worker.restore_lead_analysis(text,text)": 2,
     "worker.restore_result(text,text,text)": 3,
     "worker.restore_expire(integer)": 1,
+    "worker.restore_drop(text)": 1,
     "worker.retired_persona_counts()": 0,
     "worker.retired_units(date)": 1,
     "worker.retired_counts(boolean)": 1,

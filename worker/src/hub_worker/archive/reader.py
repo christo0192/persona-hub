@@ -22,21 +22,23 @@ The night's proofs must leave half of the day's archive allowance (`PROOF_KEEP_S
 restores of the day always have room; a proof that would not is refused (`PollReserveRefusal`)
 without marking the allowance spent.
 
-`by_halves` runs a read over a list of leads and, when the runner refuses it for size
-(`BytesCapExceeded`), tries the two halves, down to single leads; a lead whose own read is refused
-is returned apart, for the caller to count and set aside.
+A read the runner refuses for size (`BytesCapExceeded`) is not split: the dry run estimates the
+whole day partition whatever the ids, so fewer ids would not help. The mirror keeps each day's
+partition small instead (a quarter of HUB_BQ_ARCHIVE_QUERY_MAX_BYTES of documents a UTC day), and
+a caller that still meets the refusal counts that day's leads and says the per-query cap is too
+low for that day. `id_groups` cuts one day's ids into queries of at most MAX_IDS.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 from hub_worker.config import ConfigError
 from hub_worker.sources.bq_day import ARCHIVE
-from hub_worker.sources.bq_runner import BigQueryRunner, BytesCapExceeded, Param
+from hub_worker.sources.bq_runner import BigQueryRunner, Param
 from hub_worker.sources.settings import checked_table
 
 MAX_IDS = 1000  # lead ids in one query
@@ -107,23 +109,10 @@ def _params(day: date, ids: Sequence[str], keys: Sequence[str] | None = None) ->
     return out
 
 
-def by_halves[T](
-    read: Callable[[list[str]], Mapping[str, T]], ids: Sequence[str]
-) -> tuple[dict[str, T], list[str]]:
-    """`read(ids)`, split in halves (down to single leads) while the runner refuses it for size.
-    Returns (what was read, the leads whose own read was refused)."""
+def id_groups(ids: Sequence[str]) -> list[list[str]]:
+    """The ids of one day in queries of at most MAX_IDS."""
     ids = list(ids)
-    if not ids:
-        return {}, []
-    try:
-        return dict(read(ids)), []
-    except BytesCapExceeded:
-        if len(ids) == 1:
-            return {}, ids
-    mid = len(ids) // 2
-    first, refused_first = by_halves(read, ids[:mid])
-    second, refused_second = by_halves(read, ids[mid:])
-    return {**first, **second}, refused_first + refused_second
+    return [ids[i : i + MAX_IDS] for i in range(0, len(ids), MAX_IDS)]
 
 
 class ArchiveReader:

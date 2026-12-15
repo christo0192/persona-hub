@@ -258,6 +258,7 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
         ("worker", "prune_india_ids"),
         ("worker", "prune_retention"),
         ("worker", "prune_seen"),
+        ("worker", "restore_drop"),
         ("worker", "restore_expire"),
         ("worker", "restore_lead_analysis"),
         ("worker", "restore_mark_pending"),

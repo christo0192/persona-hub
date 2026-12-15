@@ -1027,7 +1027,7 @@ def _back_many(su, wconn, leads: list[str]) -> None:
         _back(su, wconn, lead)
 
 
-def test_restore_reads_one_day_at_a_time_and_splits_a_read_too_large(su, wconn, worker_url):
+def test_restore_reads_one_day_at_a_time(su, wconn, worker_url):
     leads = ["T-RA-0001", "T-RA-0002", "T-RA-0003", "T-RA-0004"]
     reads = _many_retired(su, worker_url, leads)
     _back_many(su, wconn, leads)
@@ -1039,28 +1039,45 @@ def test_restore_reads_one_day_at_a_time_and_splits_a_read_too_large(su, wconn, 
         "update private.lead_retired set archived_at = archived_at - interval '40 days'"
         " where lead_id in ('T-RA-0003', 'T-RA-0004')"
     )
-    reads.max_ids = 1  # every read of more than one lead is refused for size
     out = restore_pending(wconn, reads, RestoreSettings())
     assert out["restored"] == 4 and out["failed"] == {}
-    days = {day for _ids, day in reads.fetch_calls}
-    assert len(days) == 2 and all(len(ids) <= 2 for ids, _ in reads.fetch_calls)
-    assert all(day in days for _ids, day in reads.fetch_calls)  # one partition per read
+    assert sorted(ids for ids, _ in reads.fetch_calls) == [
+        ["T-RA-0001", "T-RA-0002"],
+        ["T-RA-0003", "T-RA-0004"],
+    ]
+    assert len({day for _, day in reads.fetch_calls}) == 2  # one day partition a read
 
 
-def test_a_lead_whose_own_read_is_too_large_is_set_aside(su, wconn, worker_url):
+def test_a_read_refused_for_size_keeps_the_restore_pending_and_says_why(su, wconn, worker_url):
     reads = _retired(su, worker_url)
     _back(su, wconn)
-    reads.max_ids = 0
+    reads.max_ids = 0  # the day's partition is over the per-query cap: every read of it is refused
     out = restore_pending(wconn, reads, RestoreSettings())
-    assert out["failed"] == {"read_too_large": 1} and record(su)["restore_error"] == "read_too_large"
+    assert out["failed"] == {} and out["read_too_large"] == 1 and len(reads.fetch_calls) == 1  # no split
+    kept = record(su)
+    assert (kept["restore_state"], kept["restore_error"], kept["restore_tries"]) == (
+        "pending",
+        "read_too_large",
+        1,
+    )
+    with transaction(wconn):
+        counts = wconn.execute("select worker.retired_counts(false)").fetchone()[0]
+    assert counts["pending_too_large"] == 1
 
 
-def test_read_errors_are_bounded_and_a_failing_lead_never_blocks_the_others(su, wconn, worker_url):
-    from hub_worker.archive.restore import READ_TRIES
-
+def test_read_errors_keep_the_restore_pending_until_the_wait_runs_out(su, wconn, worker_url):
     leads = ["T-RA-0001", "T-RA-0002"]
     reads = _many_retired(su, worker_url, leads)
     _back_many(su, wconn, leads)
+    su.execute(
+        "insert into private.transcript_seen (call_id, transcript_id, hubspot_id, state, reason,"
+        " source_call_at, first_seen_at) values ('T-RA-0001-C9', 'T-RA-TX9', 'T-RA-0001', 'pending_lead',"
+        " 'restore_pending', now(), now() - interval '3 days')"
+    )
+    su.execute(
+        "insert into private.india_lead_id (lead_id, in_working_set, seen_at) values ('T-RA-0001',"
+        " false, now())"
+    )
     su.execute("update private.lead_retired set restore_tries = 3 where lead_id = 'T-RA-0001'")
     # the queue: fewest tries first, then oldest asked
     with transaction(wconn):
@@ -1070,14 +1087,91 @@ def test_read_errors_are_bounded_and_a_failing_lead_never_blocks_the_others(su, 
     reads.fail = TotalBytesCapExceeded("archive allowance used up (invented)")
     out = restore_pending(wconn, reads, RestoreSettings())
     assert out["stopped"] == "bq_day_spent" and record(su, "T-RA-0002")["restore_tries"] == 0
-    # any other read error: one try each, and a lead fails after READ_TRIES of them
+    # five read errors: still pending, tries counted, the transcript still held
     reads.fail_always = RuntimeError("the warehouse did not answer (invented)")
-    for _ in range(READ_TRIES):
+    for _ in range(5):
         restore_pending(wconn, reads, RestoreSettings())
-    assert record(su, "T-RA-0001")["restore_state"] == "failed"
-    assert record(su, "T-RA-0001")["restore_error"] == "read_error"
-    assert record(su, "T-RA-0002")["restore_state"] == "failed"
-    assert record(su, "T-RA-0002")["restore_tries"] == READ_TRIES - 1
+    for lead, tries in (("T-RA-0001", 8), ("T-RA-0002", 5)):
+        kept = record(su, lead)
+        assert (kept["restore_state"], kept["restore_error"], kept["restore_tries"]) == (
+            "pending",
+            "read_error",
+            tries,
+        )
+    poller.recheck_open(wconn)
+    held = su.execute("select state, reason from private.transcript_seen where call_id = 'T-RA-0001-C9'")
+    assert held.fetchone() == ("pending_lead", "restore_pending")
+    with transaction(wconn):
+        counts = wconn.execute("select worker.retired_counts(false)").fetchone()[0]
+    assert counts["pending_stuck"] == 2  # /healthz: restore_pending_long
+    # only the one wait fails it, and then the transcript goes on
+    su.execute("update private.lead_retired set restore_asked_at = now() - interval '49 hours'")
+    out = restore_pending(wconn, reads, RestoreSettings())
+    assert out["wait_expired"] == 2 and record(su, "T-RA-0001")["restore_state"] == "failed"
+    poller.recheck_open(wconn)
+    released = su.execute("select reason from private.transcript_seen where call_id = 'T-RA-0001-C9'")
+    assert released.fetchone()[0] != "restore_pending"
+
+
+def test_a_restore_pass_stops_reading_at_its_time_limit(su, wconn, worker_url):
+    from hub_worker.archive.restore import PASS_SECONDS
+
+    leads = ["T-RA-0001", "T-RA-0002"]
+    reads = _many_retired(su, worker_url, leads)
+    _back_many(su, wconn, leads)
+    su.execute(
+        "update private.lead_retired set archived_at = archived_at - interval '40 days' where"
+        " lead_id = 'T-RA-0002'"
+    )
+    for r in reads.rows:
+        if r["lead_id"] == "T-RA-0002":
+            r["archived_at"] -= timedelta(days=40)
+    ticks = iter([0.0, 0.0, PASS_SECONDS + 1.0])  # the deadline, the first day's read, then too late
+    out = restore_pending(wconn, reads, RestoreSettings(), clock=lambda: next(ticks))
+    assert (out["restored"], out["stopped"], len(reads.fetch_calls)) == (1, "out_of_time", 1)
+    assert out["pending"] == 1  # the other waits for the next pass
+
+
+def test_a_proof_refused_for_size_and_the_time_budget_leave_leads_unproven(su, wconn, worker_url):
+    analysed_lead(su, LEAD)
+    reads = mirror(su, worker_url)
+    reads.max_ids = 0
+    got = run_retention(_connect(worker_url), ON, reader=reads, archive_check=KEPT)["analysed"]
+    assert (got["too_large"], got["unproven"], got["retired"]) == (1, 1, 0) and len(reads.proof_calls) == 1
+    row = su.execute(
+        "select detail -> 'analysed' ->> 'too_large' from private.sync_state"
+        " where lane = 'housekeeping' and source = 'retention'"
+    ).fetchone()
+    assert row[0] == "1"  # read by the monitor: /healthz archive_query_cap_low
+    reads.max_ids = None
+    ticks = iter([0.0, 0.0, 9999.0, 9999.0])  # the step's deadline, the batch's look, then before the query
+    got = run_retention(_connect(worker_url), ON, reader=reads, archive_check=KEPT, clock=lambda: next(ticks))
+    assert (got["analysed"]["out_of_time"], got["analysed"]["retired"]) == (True, 0) and stored(su)
+
+
+def test_a_failed_or_partial_restore_is_given_up_by_hand_only_for_a_stored_lead(su, wconn, worker_url):
+    from hub_worker.__main__ import restore_drop
+    from hub_worker.archive.restore import drop_one
+    from hub_worker.db import load_db_settings
+
+    reads = _retired(su, worker_url)
+    assert drop_one(wconn, LEAD) == {"dropped": False, "reason": "not_failed_or_partial"}  # not even back
+    _back(su, wconn)
+    assert drop_one(wconn, LEAD)["reason"] == "not_failed_or_partial"  # pending: never dropped
+    rows, reads.rows = reads.rows, []
+    restore_pending(wconn, reads, RestoreSettings())  # failed: archive_row_missing
+    reads.rows = rows
+    lines: list[str] = []
+    db = load_db_settings({"HUB_DATABASE_URL": worker_url})
+    assert restore_drop(LEAD, db, out=lines.append) == 0
+    assert "failed restore (reason archive_row_missing" in lines[0] and "2 text-free exchanges" in lines[0]
+    assert LEAD not in lines[0]  # what is given up, never which lead or any text
+    assert (
+        record(su) is None and su.execute("select count(*) from private.retired_exchange").fetchone()[0] == 0
+    )
+    assert stored(su)  # the lead stays, only the record goes
+    assert restore_drop(LEAD, db, out=lines.append) == 1 and "refused (no_record)" in lines[-1]
+    assert drop_one(wconn, "T-RA-NONE") == {"dropped": False, "reason": "no_record"}
 
 
 # ------------------------------------------------------------------ the night keeps going

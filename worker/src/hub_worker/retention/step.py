@@ -20,26 +20,29 @@ With HUB_RETENTION_ANALYSED_MODE (leads WITH analysis), after those, in the same
 under the same hold flag, at most HUB_RETENTION_NIGHT_MAX_ANALYSED a night:
 - off: nothing.
 - dry_run / on: the candidates (`worker.retention_candidates(true, ...)`) in batches of
-  HUB_RETENTION_BATCH (at most 1000, one warehouse query each). For each batch the database says
-  which leads have an archive mark that is their current document (`worker.retire_check`: the
-  mark's database digest equals the digest of the document now); only those are asked about.
-  The proof query (`archive.reader`, read only, on the day account's `archive` allowance, leaving
-  half of it for the day's restores) lists the warehouse rows of those leads, one query per mark
-  day (split in halves while refused for size; a single lead still refused is `unproven`, counted
-  `too_large`); a lead is PROVEN when a row was written with the mark's content digest and the
-  bytes it holds now hash to that same digest. A lead with a mark that is not its current
-  document is `changed` (the next night's mirror sends it again); one without a mark, or not
-  proven, is `unproven`. dry_run counts and deletes nothing (it runs the proof query when the
-  archive is configured and says so when it is not). on hands the proven leads with their digests
-  to `worker.retire_analysed`, which locks the leads and every row their documents are built
-  from, then checks the rule, every keep reason, the proof against the mark and the mark against
-  the document again, in that one call, and only then removes a lead (with a removal record its
-  restore needs). When the archive's day allowance (or the half left for restores) is used up or
-  cannot be read, the analysed part stops for the night (`analysed.stopped`); any other proof read
-  error is caught per day, its leads counted unproven (`proof_errors` by error class), and the
-  rest goes on. With `on`, before anything, the archive table must report no table or partition
-  expiration (`archive_check`): otherwise nothing analysed is deleted that night (`stopped:
-  archive_expiring`, one error line). Nothing unproven is ever deleted.
+  HUB_RETENTION_BATCH, at most ANALYSED_BATCH_MAX (100) a batch. A batch whose delete times out, or
+  meets a deadlock or a serialization failure, is logged and counted, and the next batch runs. For
+  each batch the database says which leads have an archive mark that is their current document
+  (`worker.retire_check`: the mark's database digest equals the digest of the document now); only
+  those are asked about. The proof query (`archive.reader`, read only, on the day account's
+  `archive` allowance, leaving half of it for the day's restores) lists the warehouse rows of those
+  leads, one query per mark day and at most 1000 leads, the time budget checked between queries (a
+  query refused for size is not split, since its estimate covers the whole day partition: that day's
+  leads are `unproven`, counted `too_large`, and the per-query cap is too low for that day); a lead
+  is PROVEN when a row was written with the mark's content digest and the bytes it holds now hash to
+  that same digest. A lead with a mark that is not its current document is `changed` (the next
+  night's mirror sends it again); one without a mark, or not proven, is `unproven`. dry_run counts
+  and deletes nothing (it runs the proof query when the archive is configured and says so when it is
+  not). on hands the proven leads with their digests to `worker.retire_analysed`, which locks the
+  leads and every row their documents are built from, then checks the rule, every keep reason, the
+  proof against the mark and the mark against the document again, in that one call, and only then
+  removes a lead (with a removal record its restore needs). When the archive's day allowance (or the
+  half left for restores) is used up or cannot be read, the analysed part stops for the night
+  (`analysed.stopped`); any other proof read error is caught per day, its leads counted unproven
+  (`proof_errors` by error class), and the rest goes on. With `on`, before anything, the archive
+  table must report no table or partition expiration (`archive_check`): otherwise nothing analysed
+  is deleted that night (`stopped: archive_expiring`, one error line). Nothing unproven is ever
+  deleted.
 Then, with HUB_RETENTION_MODE on, `worker.prune_india_ids`, whether or not the analysed part ran
 or failed.
 
@@ -62,12 +65,17 @@ import psycopg
 from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
-from hub_worker.archive.reader import by_halves
+from hub_worker.archive.reader import id_groups
 from hub_worker.db import bookkeeping
 from hub_worker.db.connection import Timeouts, transaction
 from hub_worker.logs import get_logger
 from hub_worker.retention.settings import RetentionSettings
-from hub_worker.sources.bq_runner import DayAccountUnavailable, PollReserveRefusal, TotalBytesCapExceeded
+from hub_worker.sources.bq_runner import (
+    BytesCapExceeded,
+    DayAccountUnavailable,
+    PollReserveRefusal,
+    TotalBytesCapExceeded,
+)
 
 log = get_logger(__name__)
 
@@ -77,7 +85,8 @@ STATE_SOURCE = "retention"  # sync_state housekeeping / retention: the last nigh
 # is the 120 s set here (retire_leads only shortens its own lock waits to 5 s)
 SCAN_TIMEOUTS = Timeouts(statement_ms=120_000, lock_ms=5_000, idle_in_transaction_ms=300_000)
 BATCH_TIMEOUTS = Timeouts(statement_ms=120_000, lock_ms=5_000, idle_in_transaction_ms=300_000)
-PROOF_IDS_MAX = 1000  # lead ids in one warehouse proof query
+# analysed leads in one delete call: the busy check of the child rows slows with their number
+ANALYSED_BATCH_MAX = 100
 
 _CANDIDATES = "select lead_id from worker.retention_candidates(false, %s, %s)"
 _ANALYSED_CANDIDATES = "select lead_id from worker.retention_candidates(true, %s, %s)"
@@ -390,7 +399,7 @@ class _Analysed:
         with transaction(self.conn, SCAN_TIMEOUTS):
             ids = [r[0] for r in self.conn.execute(_ANALYSED_CANDIDATES, [s.night_max_analysed, self.opts])]
         self.candidates = len(ids)
-        size = min(s.batch, PROOF_IDS_MAX)
+        size = min(s.batch, ANALYSED_BATCH_MAX)
         for start in range(0, len(ids), size):
             if self.clock() >= self.deadline:
                 self.state["out_of_time"] = True
@@ -423,12 +432,22 @@ class _Analysed:
         proofs: dict[str, list[Any]] = {}
         answered: set[str] = set()
         go_on = True
-        for day, ids in sorted(by_day.items()):
+        groups = [(day, part) for day, ids in sorted(by_day.items()) for part in id_groups(ids)]
+        for day, ids in groups:
+            if go_on and self.clock() >= self.deadline:  # the time budget, between queries
+                self.state["out_of_time"], go_on = True, False
             if not go_on:
                 self.counts["unproven"] += len(ids)
                 continue
             try:
-                got, too_large = by_halves(lambda part, day=day: reader.proofs(part, day), ids)
+                got = reader.proofs(ids, day)
+            except BytesCapExceeded:  # the day's partition is over the per-query cap: no split helps
+                self.counts["too_large"] += len(ids)
+                self.counts["unproven"] += len(ids)
+                log.error("retention (analysed): an archive day partition is larger than "
+                          "HUB_BQ_ARCHIVE_QUERY_MAX_BYTES; %d leads not proven (too_large)",
+                          len(ids))  # fmt: skip
+                continue
             except PollReserveRefusal:  # half of the day's allowance is kept for the restores
                 self.state["stopped"], go_on = "restore_reserve", False
                 self.counts["unproven"] += len(ids)
@@ -447,9 +466,7 @@ class _Analysed:
                 log.warning("retention (analysed): a proof read of %d leads failed (%s); they stay",
                             len(ids), type(exc).__name__)  # fmt: skip
                 continue
-            self.counts["too_large"] += len(too_large)
-            self.counts["unproven"] += len(too_large)
-            answered.update(set(ids) - set(too_large))
+            answered.update(ids)
             proofs.update(got)
         proven: dict[str, str] = {}
         for lead_id, (_at, digest) in current.items():
@@ -475,11 +492,12 @@ class _Analysed:
             log.warning("retention (analysed): a batch of %d leads gave up (%s); the next batch runs",
                         len(proven), type(exc).__name__)  # fmt: skip
             return True
-        except pg_errors.SerializationFailure:
-            # a document changed between its check and its delete: nothing of the batch was kept
+        except (pg_errors.SerializationFailure, pg_errors.DeadlockDetected) as exc:
+            # a document changed between its check and its delete, or a writer and the delete waited on
+            # each other: nothing of the batch was kept
             self.counts["batches_changed"] += 1
-            log.warning("retention (analysed): a batch of %d leads changed during its delete; nothing of it "
-                        "was removed", len(proven))  # fmt: skip
+            log.warning("retention (analysed): a batch of %d leads was given up during its delete (%s); "
+                        "nothing of it was removed", len(proven), type(exc).__name__)  # fmt: skip
             return True
         got = dict(got or {})
         if got.get("held"):
