@@ -156,3 +156,40 @@ def test_private_files_are_written_whole(tmp_path: Path) -> None:
     cli.write_private(path, "one")
     cli.write_private(path, "two")
     assert path.read_text() == "two" and not list(path.parent.glob("*.tmp"))
+
+
+# invented names in two Indian scripts (vowel signs are marks, not letters)
+DEVANAGARI = "कोरवाली थुम्बेक"
+TAMIL = "கோர்வலி தும்பெக்"
+
+
+@pytest.mark.parametrize("label", [DEVANAGARI, TAMIL])
+def test_the_census_sees_a_name_in_an_indian_script(label: str) -> None:
+    first = label.split()[0]
+    assert [run for _, run in cli.letter_runs(f"Hi {first}, ok")] == ["Hi", first, "ok"]
+    words, capital = conv.census_words([label])
+    assert conv.census_fold(first) in words
+    masked = f"Speaker Prospect - 1 [0:00:01.000]: ok\nSpeaker Sales Rep - 1 [0:00:05.000]: thanks {first}!"
+    assert cli.census(masked, frozenset(words), frozenset(capital), frozenset()) == [(2, "label word")]
+    # a joiner inside the word keeps it one word, folded alike
+    joined = first[:2] + "\u200d" + first[2:]
+    assert cli.census(f"Speaker Prospect - 1 [0:00:01.000]: {joined}", frozenset(words), frozenset(),
+                      frozenset()) == [(1, "label word")]  # fmt: skip
+    # as a roster or listed name: counted (a script without case counts as written with a capital)
+    r = Roster([Person(1, None, (label,))], staff=StaffList([([TAMIL if label == DEVANAGARI else DEVANAGARI],
+                                                               False)], state="read"))  # fmt: skip
+    known = cli.roster_words(r, frozenset())
+    assert cli.census(f"Speaker Prospect - 1 [0:00:01.000]: {first}", frozenset(), frozenset(), known) == [
+        (1, "roster word")
+    ]
+
+
+@pytest.mark.parametrize("label", [DEVANAGARI, TAMIL])
+def test_the_scrub_removes_a_name_in_an_indian_script(label: str) -> None:
+    first, last = label.split()
+    cues = [Cue(0, "Zorvan Quillet", f"Hello {first}, is {label} the right name?"),
+            Cue(4, label, f"Yes, {first} here. {last} is my family name.")]  # fmt: skip
+    out = conv.convert(vtt(cues), people(), roster())
+    assert out.refused is None
+    assert first not in out.text and last not in out.text
+    assert "[NAME]" in out.text and "Speaker Prospect - 1 [" in out.text

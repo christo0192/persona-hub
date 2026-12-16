@@ -68,9 +68,13 @@ With an empty list every decision is exactly the one without it. With it, per sp
     without the list.
   A share is a speaker's characters over all labelled characters (labels of one speaker summed);
   without shares a share counts as 0, so a rule that needs one refuses.
-Accepted on purpose: a lead whose full name equals a listed person's, on a call with one more
-talking person who is nobody known, is taken for staff and that person for the lead. The names
-cannot tell them apart.
+Accepted on purpose, because the names cannot tell them apart:
+  - a lead whose full name equals a listed person's, on a call with one more talking person who
+    is nobody known: the lead is taken for staff and that person for the lead;
+  - a listed person who takes calls on a call where the lead stays silent and the advisor joins
+    under an unknown two-word label (a personal or family account, a nickname): the listed person
+    is taken for the advisor side and the real advisor for the lead. So `takes_calls` stays false
+    unless it is needed, and the check command writes every stand-in call for a person to read.
 
 The advisor must be identified positively, by name; the lead is the one speaker left. Anything
 uncertain is refused, never guessed. Nothing here is logged; labels and names stay in memory.
@@ -79,8 +83,9 @@ uncertain is refused, never guessed. Nothing here is logged; labels and names st
 from __future__ import annotations
 
 import re
+import threading
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -269,6 +274,7 @@ class Roster:
     ) -> None:
         self._people: dict[int, _Forms] = {}
         self._name_words: set[str] = set()
+        self._names: list[str] = []
         self.staff = staff if staff is not None else StaffList()
         for p in people:
             f = self._people.setdefault(
@@ -280,6 +286,7 @@ class Roster:
                 toks = [t for t in tokens(name, keep) if len(t) >= 2]
                 f.tokens.update(toks)
                 self._name_words.update(toks)
+                self._names.append(name)
                 if len(toks) >= 2:
                     f.aliases.add(tuple(toks))
             if f.email:
@@ -295,6 +302,10 @@ class Roster:
     def name_words(self) -> frozenset[str]:
         """The normalised words of every name, PA name and alias (not the emails): memory only."""
         return frozenset(self._name_words)
+
+    def name_texts(self) -> list[str]:
+        """Every name, PA name and alias as written (memory only: the check's census)."""
+        return list(self._names)
 
     def tokens_of(self, person_id: int | None) -> set[str]:
         f = self._people.get(person_id) if person_id is not None else None
@@ -371,6 +382,8 @@ class StaffList:
         self.ignored = 0
         self._keys: dict[tuple[str, ...], Listed] = {}
         self._labels: list[str] = []
+        self._memo: dict[Any, Any] = {}
+        self._memo_lock = threading.Lock()
         persons: list[Person] = []
         shared: set[tuple[str, ...]] = set()
         for index, (labels, takes_calls) in enumerate(people):
@@ -421,6 +434,13 @@ class StaffList:
 
     def tokens_of(self, person: int) -> set[str]:
         return self._names.tokens_of(person) if self._names is not None else set()
+
+    def memo(self, key: Any, build: Callable[[], Any]) -> Any:
+        """`build()` once per `key` for this list (the converter's forms of its labels)."""
+        with self._memo_lock:
+            if key not in self._memo:
+                self._memo[key] = build()
+            return self._memo[key]
 
 
 _NO_STAFF = StaffList()

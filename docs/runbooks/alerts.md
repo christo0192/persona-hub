@@ -313,8 +313,9 @@ and a names census: label words and staff name words left in the masked texts th
 found by an independent letter-by-letter pass. It works in any mode and records nothing.
 
 - `--write-masked N` (at most 50) writes masked texts to the private directory
-  (`gate/captions-check/masked/`): those with a census hit first (`a-flagged-*.txt`, each hit printed
-  as file and line, never the word), then a spread of clean ones (`b-clean-*.txt`). A person reads
+  (`gate/captions-check/masked/`): every call with a listed stand-in first (`a-standin-*.txt`, not
+  counted in N), then those with a census hit (`b-flagged-*.txt`, each hit printed as file and line,
+  never the word), then a spread of clean ones (`c-clean-*.txt`). A person reads
   them on the machine for names left (the census cannot see a name that is only spoken and is no
   label and no staff name); delete them afterwards.
 - `--suggest-staff` writes `gate/captions-check/staff-candidates.csv`: named labels not on the staff
@@ -337,7 +338,14 @@ A label is matched only when it normalises exactly to a listed one (word order, 
 bracketed part do not matter; a first name alone never matches). A listed speaker is always staff
 (`Sales Rep - n`, its name scrubbed as staff in every caption text), never the lead. `takes_calls`
 (default false) lets that one person be the advisor side of a call whose advisor and lead owner are
-both absent, only when the lead is a clearly different two-word name who speaks at least 10%. Each
+both absent, only when the lead is a clearly different two-word name who speaks at least 10%.
+Leave `takes_calls` false unless the person really takes calls alone: it has a known wrong case
+the rules cannot see. When the lead stays silent (staff waiting for a no-show) and the advisor
+joins under an unknown two-word label (a personal or family account, a nickname), a listed person
+who takes calls is taken for the advisor side and the real advisor for the lead, so the advisor's
+own words would be analysed as the lead's. `--check --write-masked N` therefore writes every call
+with a listed stand-in (`a-standin-*.txt`, outside N) and prints how many there are; a person reads
+every one before the captions are switched on. Each
 label needs two words of 3+ letters or must be an email; other entries are ignored and counted. The
 file is read with the roster after every facts run. No file: decisions exactly as without it. A file
 that cannot be used (not that shape, over 64 KB, more than 100 people or 6 labels for one person):
@@ -347,9 +355,10 @@ adding people, requeue `captions_lead_ambiguous` and `captions_advisor_not_found
 
 1. Deploy with the mode off. Expect `captions_unread` at once (it is the real backlog).
 2. Run `--check --suggest-staff`. The owner confirms the people in the candidates file; put the
-   staff list on the volume. Run `--check --write-masked 20`: the census must be 0 and the read
-   files clean, and the ROLES UNCLEAR share acceptable. More than a third refused: fix the rules
-   first.
+   staff list on the volume. Run `--check --write-masked 20`: the census must be 0, the read
+   files clean, every `a-standin-*` file read (the advisor's words under `Sales Rep - 1`, the
+   lead's under `Prospect - 1`), and the ROLES UNCLEAR share acceptable (a check stopped by a byte
+   limit marks it as of the part read only). More than a third refused: fix the rules first.
 3. `HUB_CAPTIONS_MODE=dry_run` for 2 to 3 days: the poll log and the sweep row show the counts; no row
    is recorded.
 4. `HUB_CAPTIONS_MODE=on` with `HUB_CAPTIONS_CATCHUP_PER_NIGHT=40` and, for the catch-up fortnight,

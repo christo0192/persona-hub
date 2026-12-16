@@ -262,7 +262,7 @@ def test_the_check_counts_the_queue_population_and_suggests_staff(wconn, su, wor
     )
     assert rows[1][:5] == ["Orvel Pobble", "3", "3", "1", "3"] and rows[1][6] == "no"
     written = sorted((private_dir / "gate" / "captions-check" / "masked").glob("*.txt"))
-    assert written and all(p.name.startswith("b-clean-") for p in written)
+    assert written and all(p.name.startswith("c-clean-") for p in written)
     for p in written:
         body = p.read_text(encoding="utf-8").lower()
         assert all(w.lower() not in body for w in NAMES)
@@ -346,6 +346,44 @@ def test_the_check_reads_in_slices_and_stops_cleanly_at_the_allowance(wconn, su,
     assert "not read for byte limits: " in text and "(the day's allowance above the poll reserve)" in text
     read = int(text.split("texts ")[1].split(" found")[0])
     assert 0 < read < 12 and f"not read for byte limits: {12 - read}" in text
+    # the share covers only the part read, and says so
+    assert f"(only the part read: {read} of 12 calls)" in text.split("ROLES UNCLEAR")[1].split("\n")[0]
+
+
+def test_every_listed_stand_in_call_is_written_first_to_be_read(wconn, su, worker_url, private_dir):
+    """A listed person who takes calls stood in: every such call is written (outside N), before
+    the census hits and the clean ones, and counted."""
+    advisor = people_world(su)
+    src = InMemoryTranscriptSource()
+    for i in range(4):
+        lead(su, f"L{i}", f"C{i}", advisor=advisor)
+        if i < 3:  # the advisor is absent; the listed colleague takes the call
+            cues = [
+                Cue(0, "Selka Trask", "Hello, I am covering for your advisor today, how can I help?"),
+                Cue(
+                    5,
+                    ("Tessa Fennick", "Ilvy Dunmere", "Faxen Lisk")[i],
+                    "Thanks. I want to switch roles soon.",
+                ),
+                Cue(10, "Selka Trask", "Great, let us look at the course and the fee together."),
+            ]
+            src.add(cap_row(f"C{i}", f"L{i}"), vtt(cues))
+        else:
+            src.add(cap_row(f"C{i}", f"L{i}"), vtt(conversation()))
+    path = staff_file(private_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "people": [{"labels": ["Selka Trask"], "takes_calls": True}]}),
+                    encoding="utf-8")  # fmt: skip
+    code, lines = run_check(private_dir, worker_url, src, write_masked=1)
+    text = "\n".join(lines)
+    assert code == 0 and "listed stand-in calls: 3 converted, 3 written to be read" in text
+    assert "written: 4 masked texts" in text and "3 with a listed stand-in" in text
+    names = sorted(p.name for p in (private_dir / "gate" / "captions-check" / "masked").glob("*.txt"))
+    assert names[:3] == ["a-standin-001.txt", "a-standin-002.txt", "a-standin-003.txt"] and len(names) == 4
+    for name in names:
+        body = (private_dir / "gate" / "captions-check" / "masked" / name).read_text(encoding="utf-8")
+        assert "selka" not in body.lower() and "trask" not in body.lower()
+    no_names(lines)
 
 
 def test_the_census_reports_a_name_left_by_file_and_line_only(
@@ -360,7 +398,7 @@ def test_the_census_reports_a_name_left_by_file_and_line_only(
     text = "\n".join(lines)
     assert code == 0 and "names census on 1 masked texts: label words left " in text
     assert "label words left 0" not in text
-    flagged = [line for line in lines if "a-flagged-001.txt line " in line]
+    flagged = [line for line in lines if "b-flagged-001.txt line " in line]
     assert flagged and all(line.strip().endswith(("(label word)", "(roster word)")) for line in flagged)
     assert "written: 2 masked texts" in text or "written: 1 masked texts" in text
     no_names(lines)

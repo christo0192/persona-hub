@@ -24,11 +24,14 @@ and the way back for calls a caption refusal left unread.
       splitting the text into letter runs, not by the scrub's or the masker's matching. Never
       prints text, a label, a name or an id. Works in any HUB_CAPTIONS_MODE; records and queues
       nothing.
-      --write-masked N writes at most N masked texts that passed the gate to the private
-      directory (`gate/captions-check/masked/`): texts with a census hit first (`a-flagged-*`),
-      then a spread of clean ones (`b-clean-*`); a hit is printed as the file and line, never the
-      word. Not covered by the census: a name only spoken that is no label and no staff name (the
-      name model and a person reading the written texts cover those).
+      --write-masked N writes masked texts that passed the gate to the private directory
+      (`gate/captions-check/masked/`): every call with a listed stand-in first (`a-standin-*`,
+      outside N, for a person to read every one before the captions are switched on), then at
+      most N: texts with a census hit (`b-flagged-*`), then a spread of clean ones (`c-clean-*`).
+      A hit is printed as the file and line, never the word. Not covered by the census: a name
+      only spoken that is no label and no staff name (the name model and a person reading the
+      written texts cover those). A check stopped by a byte limit says that its ROLES UNCLEAR
+      share is of the part read only.
       --suggest-staff writes `gate/captions-check/staff-candidates.csv`: every named label not on
       the staff list that was heard in calls of 3 or more different leads and never matched those
       calls' advisor, with the number of different leads, calls, different advisors, calls with
@@ -93,6 +96,7 @@ NO_LEAD = (roles_mod.REFUSE_SINGLE_SPEAKER, roles_mod.REFUSE_LEAD_NOT_FOUND)
 SLICE_DAYS = 7
 SLICE_KEYS = 50
 CANDIDATE_LEADS = 3  # different leads a label must be heard with to be suggested
+STANDIN_MAX = 200  # listed stand-in calls written at most (every one, in practice)
 HIT_LINES_MAX = 200  # census hit lines printed (file and line only)
 
 Out = Callable[[str], None]
@@ -229,14 +233,18 @@ def slices(keys: Sequence[TranscriptKey]) -> Iterator[list[TranscriptKey]]:
 # ------------------------------------------------------------------ the names census
 
 
-def _fold(run: str) -> str:
-    """A run of letters without accents, case-folded (the census's own folding)."""
-    return "".join(c for c in unicodedata.normalize("NFKD", run) if not unicodedata.combining(c)).casefold()
+_JOINERS = frozenset(("\u200c", "\u200d"))  # zero-width non-joiner and joiner, inside a word
+
+
+def _in_word(c: str) -> bool:
+    """A letter, a mark (a vowel sign, an accent) or a zero-width joiner: part of a word."""
+    return c.isalpha() or unicodedata.category(c).startswith("M") or c in _JOINERS
 
 
 def letter_runs(text: str) -> Iterator[tuple[int, str]]:
-    """(line number, run) for every run of letters of `text`, skipping placeholders such as
-    [NAME] or [PA_NAME]. Character by character: shares no pattern with the scrub or the masker."""
+    """(line number, run) for every run of letters of `text`, with the marks and joiners inside
+    a word (so a name in an Indian script stays one run), skipping placeholders such as [NAME] or
+    [PA_NAME]. Character by character: shares no pattern with the scrub or the masker."""
     line = 1
     run: list[str] = []
     i, n = 0, len(text)
@@ -251,7 +259,7 @@ def letter_runs(text: str) -> Iterator[tuple[int, str]]:
                     run = []
                 i = end + 1
                 continue
-        if c.isalpha():
+        if _in_word(c):
             run.append(c)
         else:
             if run:
@@ -271,8 +279,8 @@ def census(
     roster word written with a capital."""
     hits: list[tuple[int, str]] = []
     for line, run in letter_runs(text):
-        word = _fold(run)
-        upper = run[0].isupper()
+        word = conv.census_fold(run)
+        upper = not run[0].islower()  # a script without case counts as written with a capital
         if word in words or (upper and word in capital):
             hits.append((line, "label word"))
         elif upper and word in roster:
@@ -281,13 +289,18 @@ def census(
 
 
 def roster_words(roster: roles_mod.Roster, keep: frozenset[str]) -> frozenset[str]:
-    """Words of 4+ letters of every roster name, PA name, alias and listed label, without common,
-    keep, device, room and generic words."""
+    """Words of 4+ letters (after `census_fold`) of every roster name, PA name, alias and listed
+    label (an email's local part only), split as the census splits a text and as the roster
+    splits a name, without common, keep, device, room and generic words."""
     words = set(roster.name_words())
+    texts = roster.name_texts()
     for label in roster.staff.label_texts():
         words.update(roles_mod.label_info(label, keep).tokens)
-    block = STOP | keep | roles_mod.NOT_PERSON
-    return frozenset(_fold(w) for w in words if len(w) >= 4 and w.isalpha() and w not in block)
+        texts.append(label.split("@", 1)[0] if "@" in label else label)
+    words.update(run for text in texts for _, run in letter_runs(text))
+    block = {conv.census_fold(w) for w in STOP | keep | roles_mod.NOT_PERSON}
+    folded = (conv.census_fold(w) for w in words)
+    return frozenset(w for w in folded if len(w) >= 4 and w not in block)
 
 
 # ------------------------------------------------------------------ private files
@@ -370,6 +383,8 @@ class _Tally:
     roster_hits: int = 0
     roster_texts: int = 0
     written: int = 0
+    standin: int = 0  # converted calls with a listed stand-in
+    standin_written: int = 0
     flagged_written: int = 0
     clean_written: int = 0
     hit_lines: list[str] = field(default_factory=list)
@@ -499,6 +514,8 @@ def _one(
 ) -> None:
     """Count one converted text, mask it, run the gate and the census, maybe write it; drop it."""
     tally.stats.append(report.stats)
+    standin = report.stats.code is None and report.stats.listed_advisor
+    tally.standin += int(standin)
     if candidates is not None and report.detail is not None:
         candidates.add(report.key.hubspot_id, report.detail)
     t = texts.pop((report.key.call_id, report.key.transcript_id), None)
@@ -525,18 +542,25 @@ def _one(
     tally.label_texts += int(labels > 0)
     tally.roster_hits += len(hits) - labels
     tally.roster_texts += int(len(hits) > labels)
-    if tally.written >= write_masked:
+    if not write_masked:
         return
-    if hits:
+    # a call with a listed stand-in is always written (outside N), for a person to read every one
+    if standin and tally.standin_written < STANDIN_MAX:
+        tally.standin_written += 1
+        name = f"a-standin-{tally.standin_written:03d}.txt"
+    elif tally.written >= write_masked:
+        return
+    elif hits:
         tally.flagged_written += 1
-        name = f"a-flagged-{tally.flagged_written:03d}.txt"
+        tally.written += 1
+        name = f"b-flagged-{tally.flagged_written:03d}.txt"
     elif tally.clean_written < len(clean_at) and index >= clean_at[tally.clean_written]:
         tally.clean_written += 1
-        name = f"b-clean-{tally.clean_written:03d}.txt"
+        tally.written += 1
+        name = f"c-clean-{tally.clean_written:03d}.txt"
     else:
         return
     write_private(folder / "masked" / name, masked.text)
-    tally.written += 1
     for line, kind in hits:
         if len(tally.hit_lines) < HIT_LINES_MAX:
             tally.hit_lines.append(f"  {name} line {line} ({kind})")
@@ -570,9 +594,11 @@ def _report(
     out(_line("outcomes", codes))
     unclear = sum(codes[c] for c in UNCLEAR)
     no_lead = sum(codes[c] for c in NO_LEAD)
+    # stopped on a byte limit: the share is of the part read only (the oldest part of the window)
+    part = f" (only the part read: {found:,} of {keys:,} calls)" if not_read else ""
     out(f"ROLES UNCLEAR (advisor_not_found + advisor_ambiguous + advisor_weak + lead_ambiguous): "
-        f"{_ratio(unclear, len(stats))}")  # fmt: skip
-    out(f"  with single_speaker and lead_not_found added: {_ratio(unclear + no_lead, len(stats))}")
+        f"{_ratio(unclear, len(stats))}{part}")  # fmt: skip
+    out(f"  with single_speaker and lead_not_found added: {_ratio(unclear + no_lead, len(stats))}{part}")
     if staff.state == "read":
         out(f"staff list: {staff.people} people, {staff.labels} labels in use, {staff.ignored} ignored")
     elif staff.state == "unusable":
@@ -604,8 +630,10 @@ def _report(
     )
     for line in tally.hit_lines:
         out(line)
+    out(f"listed stand-in calls: {tally.standin} converted, {tally.standin_written} written to be read")
     if write_masked:
-        out(f"written: {tally.written} masked texts in the private directory (gate/{CHECK_RUN}/masked): "
+        out(f"written: {tally.written + tally.standin_written} masked texts in the private directory "
+            f"(gate/{CHECK_RUN}/masked): {tally.standin_written} with a listed stand-in, "
             f"{tally.flagged_written} with a census hit, {tally.clean_written} clean")  # fmt: skip
 
 

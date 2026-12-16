@@ -193,9 +193,16 @@ class Forms:
     joined: set[str] = field(default_factory=set)
     # the forms of the call's own labels, before the staff list's were added (the bound counts these)
     own: int | None = None
+    # (table, form) of forms only the staff list gave: left out of the scrub's patterns for a text
+    # in which they cannot match (`_Matcher`), which changes no result
+    optional: set[tuple[str, str]] = field(default_factory=set)
+    # when set, every add is recorded here as (table, form): the staff list's forms, built once
+    log: list[tuple[str, str]] | None = None
 
     def add(self, form: str, placeholder: str, *, table: str = "insensitive") -> None:
         target: dict[str, str] = getattr(self, table)
+        if self.log is not None:
+            self.log.append((table, form))
         # a staff placeholder wins over [NAME] for a form two labels share
         if target.get(form) != "[PA_NAME]":
             target[form] = placeholder
@@ -204,26 +211,64 @@ class Forms:
         return len(self.insensitive) + len(self.exact) + len(self.capital)
 
 
-class _Matcher:
-    """Finds the spans of every form in a text (the scrub; the self-check is `_left`)."""
+def _possible(form: str, present: frozenset[str]) -> bool:
+    """Whether `form` can match anywhere in texts whose letter runs (lower case) are `present`: a
+    form of plain ASCII letters matches only whole runs, word by word, so every one of its words
+    must be a run there. Any other form is kept."""
+    if not form.isascii() or _FFFD in form:
+        return True
+    return all(w.lower() in present for w in form.split(" "))
 
-    def __init__(self, forms: Forms) -> None:
+
+# letter runs every converted text may hold besides the speech's own: the role labels and the
+# placeholders (the self-check scans the whole output)
+_OUTPUT_RUNS = frozenset(("speaker", "sales", "rep", "prospect", "unknown", "name", "pa"))
+
+
+def _present(texts: Iterable[str]) -> frozenset[str] | None:
+    """The letter runs (lower case) of `texts` as the scrub sees them, with `_OUTPUT_RUNS`; None
+    when a run is not plain ASCII even after folding (then no form is left out)."""
+    seen: set[str] = set(_OUTPUT_RUNS)
+    for text in texts:
+        runs = _WORDS.findall(text)
+        if not all(r.isascii() for r in runs):
+            runs = _WORDS.findall(_folded(text))
+            if not all(r.isascii() for r in runs):
+                return None
+        seen.update(r.lower() for r in runs)
+    return frozenset(seen)
+
+
+class _Matcher:
+    """Finds the spans of every form in a text (the scrub; the self-check is `_left`). `present`:
+    the letter runs of every text this matcher will scan (`_present`); a staff-list form that
+    cannot match in them is left out of the patterns (an alternative that matches nowhere changes
+    no match). None: every form is in."""
+
+    def __init__(self, forms: Forms, present: frozenset[str] | None = None) -> None:
         if (len(forms) if forms.own is None else forms.own) > MAX_FORMS:
             raise _Malformed
         self.forms = forms
+        skip = forms.optional if present is not None else set()
         # one pattern per placeholder and case rule; staff forms first, so a shared form is [PA_NAME]
         self._patterns: list[tuple[re.Pattern[str], str]] = []
         for placeholder in ("[PA_NAME]", "[NAME]"):
-            for table, flags, capital in (
-                (forms.insensitive, re.IGNORECASE, False), (forms.exact, 0, False), (forms.capital, 0, True)
+            for name, table, flags, capital in (
+                ("insensitive", forms.insensitive, re.IGNORECASE, False), ("exact", forms.exact, 0, False),
+                ("capital", forms.capital, 0, True),
             ):  # fmt: skip
-                words = [f for f, p in table.items() if p == placeholder]
+                words = [
+                    f
+                    for f, p in table.items()
+                    if p == placeholder and ((name, f) not in skip or _possible(f, present))  # type: ignore[arg-type]
+                ]
                 if not words:
                     continue
                 alts = "|".join(_piece(f, capital=capital) for f in sorted(words, key=lambda f: (-len(f), f)))
                 self._patterns.append((re.compile(rf"{_BOUND_L}(?:{alts}){_BOUND_R}", flags), placeholder))
         # forms of letters only, for spoken words holding the replacement character
         self._plain = [f for f in forms.insensitive if _FFFD not in f and " " not in f]
+        self._broken_hits: dict[str, str | None] = {}  # a broken word -> its first form (any call)
 
     def spans(self, text: str) -> list[tuple[int, int, str]]:
         folded = _folded(text)
@@ -232,20 +277,26 @@ class _Matcher:
             for m in pattern.finditer(folded):
                 found.append((m.start(), m.end(), placeholder))
         if self._plain and _FFFD in folded:
-            broken: dict[str, re.Pattern[str]] = {}
+            broken: set[str] = set()
             for m in _WORDS.finditer(folded):
                 word = m.group(0)
                 if _FFFD not in word or sum(c != _FFFD for c in word) < 2 or len(word) > 60:
                     continue
-                rx = broken.get(word)
-                if rx is None:
+                if word not in broken:
                     if len(broken) >= MAX_BROKEN_WORDS:
                         raise _Malformed
+                    broken.add(word)
+                if word in self._broken_hits:
+                    hit = self._broken_hits[word]
+                else:
                     rx = re.compile(
                         "".join(_WILD if c == _FFFD else re.escape(c) for c in word), re.IGNORECASE
                     )
-                    broken[word] = rx
-                hit = next((f for f in self._plain if rx.fullmatch(f)), None)
+                    # a form it can match is as long as its letters, plus up to two per broken one
+                    lo = sum(c != _FFFD for c in word)
+                    hi = lo + 2 * word.count(_FFFD)
+                    hit = next((f for f in self._plain if lo <= len(f) <= hi and rx.fullmatch(f)), None)
+                    self._broken_hits[word] = hit
                 if hit is not None:
                     found.append((m.start(), m.end(), self.forms.insensitive[hit]))
         found.sort(key=lambda s: (s[0], -s[1]))
@@ -297,7 +348,20 @@ def _left(out: str, forms: Forms) -> bool:
     and no whitespace-separated chunk of the speech, stripped to its letters, is a label word of 4+
     letters (with a possessive 's or not) or holds a label's letters run together. Simpler than
     the scrub on purpose, so a mistake in one is caught by the other."""
-    words, capital, joined = forms.check, forms.check_capital, forms.joined
+    words, capital = forms.check, forms.check_capital
+    # the joined strings by their first six letters (each holds six or more): "is any of them in
+    # these letters" becomes a look-up per position instead of a scan of every string
+    by_head: dict[str, list[str]] = {}
+    short: list[str] = []
+    for j in forms.joined:
+        (by_head.setdefault(j[:6], []) if len(j) >= 6 else short).append(j)
+
+    def holds_joined(letters: str) -> bool:
+        if any(j in letters for j in short):
+            return True
+        heads = (by_head.get(letters[i : i + 6], ()) for i in range(len(letters) - 5))
+        return any(letters.startswith(j, i) for i, found in enumerate(heads) for j in found)
+
     for line in out.split("\n"):
         m = _ROLE_LINE.match(line)
         if m is None:
@@ -309,7 +373,7 @@ def _left(out: str, forms: Forms) -> bool:
             # a possessive ("Mira's", "Mira’s") also when the scrub missed it; a plural ("marks")
             # is a word of its own, never a name
             stem = letters[:-1] if _POSSESSIVE_END.search(chunk) else letters
-            if letters in words or stem in words or any(j in letters for j in joined):
+            if letters in words or stem in words or holds_joined(letters):
                 return True
             if (letters in capital or stem in capital) and next(c for c in chunk if c.isalpha()).isupper():
                 return True
@@ -365,57 +429,104 @@ def _suspect_forms(prefix: str, keep: frozenset[str]) -> list[str]:
     return out
 
 
+def _add_label(forms: Forms, label: str, placeholder: str, keep: frozenset[str]) -> None:
+    """Every form of one label into `forms`, with its self-check words."""
+    insensitive, capital, exact = _label_forms(label, keep)
+    for f in insensitive:
+        forms.add(f, placeholder)
+        letters = _letters(f)
+        if " " in f and len(letters) >= 6:
+            forms.joined.add(letters)
+        elif " " not in f and len(letters) >= 4:
+            forms.check.add(letters)
+    for f in capital:
+        forms.add(f, placeholder, table="capital")
+        if len(_letters(f)) >= 4:
+            forms.check_capital.add(_letters(f))
+    for f in exact:
+        forms.add(f, placeholder, table="exact")
+
+
+@dataclass(frozen=True)
+class ListedForms:
+    """The staff list's forms, built once per list and keep words (`listed_forms`): every add in
+    order, and the self-check's words. Memory only."""
+
+    adds: tuple[tuple[str, str], ...] = field(repr=False)
+    check: frozenset[str] = field(repr=False)
+    check_capital: frozenset[str] = field(repr=False)
+    joined: frozenset[str] = field(repr=False)
+
+
+def listed_forms(staff: roles_mod.StaffList, keep: frozenset[str] = frozenset()) -> ListedForms | None:
+    """The staff list's forms, cached on the list (None when it holds no label)."""
+    labels = staff.label_texts()
+    if not labels:
+        return None
+
+    def build() -> ListedForms:
+        forms = Forms(log=[])
+        for label in labels:
+            _add_label(forms, label, "[PA_NAME]", keep)
+        return ListedForms(tuple(forms.log or ()), frozenset(forms.check), frozenset(forms.check_capital),
+                           frozenset(forms.joined))  # fmt: skip
+
+    return staff.memo(("forms", keep), build)
+
+
 def name_forms(
     labels: Iterable[str],
     staff: Iterable[str] = (),
     keep: frozenset[str] = frozenset(),
     suspects: Iterable[str] = (),
-    listed: Sequence[str] = (),
+    listed: Sequence[str] | ListedForms | None = (),
 ) -> Forms:
     """The forms of every label, whatever its kind; `staff` labels' forms become [PA_NAME], all
     others [NAME]. Device, brand, room, month and common words are forms written with a capital
     only; the words of `NEVER_SCRUBBED` are never forms. `listed`: the confirmed staff list's
-    labels, whose forms become [PA_NAME] too, outside the bound on forms."""
+    forms (`listed_forms`) or labels, whose forms become [PA_NAME] too, outside the bound on
+    forms; the forms only the list gives are marked `optional`."""
     staff_set = set(staff)
     forms = Forms()
-
-    def add_label(label: str, placeholder: str) -> None:
-        insensitive, capital, exact = _label_forms(label, keep)
-        for f in insensitive:
-            forms.add(f, placeholder)
-            letters = _letters(f)
-            if " " in f and len(letters) >= 6:
-                forms.joined.add(letters)
-            elif " " not in f and len(letters) >= 4:
-                forms.check.add(letters)
-        for f in capital:
-            forms.add(f, placeholder, table="capital")
-            if len(_letters(f)) >= 4:
-                forms.check_capital.add(_letters(f))
-        for f in exact:
-            forms.add(f, placeholder, table="exact")
-
     for label in labels:
-        add_label(label, "[PA_NAME]" if label in staff_set else "[NAME]")
+        _add_label(forms, label, "[PA_NAME]" if label in staff_set else "[NAME]", keep)
     for prefix in suspects:
         for f in _suspect_forms(prefix, keep):
             forms.add(f, "[NAME]")
-    if listed:
+    if isinstance(listed, ListedForms):
+        forms.own = len(forms)
+        for table, f in listed.adds:
+            if f not in getattr(forms, table):
+                forms.optional.add((table, f))
+            forms.add(f, "[PA_NAME]", table=table)
+        forms.check |= listed.check
+        forms.check_capital |= listed.check_capital
+        forms.joined |= listed.joined
+    elif listed:
         forms.own = len(forms)
         for label in listed:
-            add_label(label, "[PA_NAME]")
+            _add_label(forms, label, "[PA_NAME]", keep)
     return forms
+
+
+def census_fold(word: str) -> str:
+    """A word as the names census compares it, in a label and in a text alike: character by
+    character as the scrub folds it (an accented letter to its base letter, every mark, such as a
+    vowel sign, to `_MARK_AS`), anything else that is not a letter dropped (a joiner, the
+    replacement character), case-folded. So "José" is "jose", and a name in an Indian script keeps
+    a letter for each of its vowel signs."""
+    return "".join(c for c in map(_fold_char, word) if c.isalpha()).casefold()
 
 
 def census_words(labels: Iterable[str], keep: frozenset[str] = frozenset()) -> tuple[set[str], set[str]]:
     """The label words of 3+ letters the scrub treats as name forms: (case-insensitive ones,
-    capital-only ones), folded and lower case, without the words that are never scrubbed."""
+    capital-only ones), as `census_fold` gives them, without the words that are never scrubbed."""
     words: set[str] = set()
     capital: set[str] = set()
     for label in labels:
         insensitive, cap, _ = _label_forms(label, keep)
-        words.update(w for f in insensitive if " " not in f and len(w := _letters(f)) >= 3)
-        capital.update(w for f in cap if len(w := _letters(f)) >= 3)
+        words.update(w for f in insensitive if " " not in f and len(w := census_fold(f)) >= 3)
+        capital.update(w for f in cap if len(w := census_fold(f)) >= 3)
     return words - NEVER_SCRUBBED, capital - NEVER_SCRUBBED - words
 
 
@@ -530,9 +641,11 @@ def _convert(
     if decision.refused is not None:
         return replace(_refused(decision.refused, fmt, chars_in, **base), detail=seen)
     staff = [label for label, role in decision.roles.items() if role != roles_mod.LEAD]
-    forms = name_forms(labels, staff, keep, parsed.suspects, roster.staff.label_texts())
+    forms = name_forms(labels, staff, keep, parsed.suspects, listed_forms(roster.staff, keep))
     try:
-        matcher = _Matcher(forms)
+        # the staff list's forms that cannot match in this call's speech (nor in its output) are
+        # left out of the patterns: the same spans, without scanning for hundreds of absent names
+        matcher = _Matcher(forms, _present(s.text for s in segments) if forms.optional else None)
         scrubbed = 0
         clean: list[Segment] = []
         for seg in segments:
