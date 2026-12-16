@@ -250,6 +250,8 @@ def test_the_worker_can_call_only_its_own_narrow_functions(su):
         ("worker", "export_rows"),
         ("worker", "lead_load_claim"),
         ("worker", "lead_load_counts"),
+        ("worker", "lead_load_decline"),
+        ("worker", "lead_load_extend"),
         ("worker", "lead_load_fail"),
         ("worker", "lead_load_finish"),
         ("worker", "lead_load_mark_loaded"),

@@ -61,10 +61,15 @@ class Conn:
     info = Info()
 
     def __init__(self, *, claim: list[tuple] = (), scope: dict[str, int] | None = None,
-                 counts: dict[str, Any] | None = None) -> None:  # fmt: skip
+                 counts: dict[str, Any] | None = None, lost: set[str | None] = frozenset(),
+                 marked: int = 1, erased: bool = False, declined: int = 0) -> None:  # fmt: skip
         self.claim = list(claim)
         self.scope = scope or {}
         self.counts = {"loaded": 0, "queued": 1, **(counts or {})}
+        self.lost = set(lost)  # leads (None: the whole claim) a reclaim took back
+        self.marked = marked
+        self.erased = erased
+        self.declined = declined
         self.calls: list[tuple[str, list]] = []
 
     def __enter__(self) -> Conn:
@@ -81,7 +86,8 @@ class Conn:
         params = list(params or [])
         for name in ("lead_load_reclaim", "lead_load_counts", "lead_load_claim", "lead_load_scope",
                      "lead_load_finish", "lead_load_fail", "lead_load_mark_loaded", "restore_record",
-                     "sync_state"):  # fmt: skip
+                     "sync_state", "lead_load_extend", "lead_load_decline",
+                     "erasure_suppression"):  # fmt: skip
             if name in sql:
                 self.calls.append((name, params))
                 break
@@ -95,6 +101,14 @@ class Conn:
             return Cursor([(self.scope.get(params[1], 0),)])
         if "restore_record" in sql:
             return Cursor([])
+        if "lead_load_extend" in sql:
+            return Cursor([(0 if params[1] in self.lost else 1,)])
+        if "lead_load_decline" in sql:
+            return Cursor([(self.declined,)])
+        if "lead_load_mark_loaded" in sql:
+            return Cursor([(self.marked,)])
+        if "erasure_suppression" in sql:
+            return Cursor([(1,)] if self.erased else [])
         if "select now()" in sql:
             return Cursor([(NOW,)])
         return Cursor([(1,)])
@@ -251,6 +265,56 @@ def test_a_write_error_fails_that_lead_only(monkeypatch: pytest.MonkeyPatch) -> 
     assert [p[1] for p in conn.named("lead_load_finish")] == [B] and got.loaded == 1
 
 
+def test_out_of_scope_co_askers_are_answered_before_any_store(stored) -> None:
+    conn = Conn(claim=[group(A), group(None)], scope={A: 1}, declined=1)
+    loader(conn, Source({A})).tick()
+    names = [n for n, _ in conn.calls]
+    assert conn.named("lead_load_decline") == [["test-worker", A, "out_of_scope"]]
+    assert names.index("lead_load_decline") < names.index("lead_load_mark_loaded")
+    assert stored == [A]
+
+
+def test_a_lead_whose_requests_a_reclaim_took_back_is_not_stored(stored) -> None:
+    conn = Conn(claim=[group(A), group(B)], scope={A: 1, B: 1}, lost={A})
+    got = loader(conn, Source({A, B})).tick()
+    assert stored == [B] and got.lost == 1 and got.loaded == 1
+    assert [p[1] for p in conn.named("lead_load_finish")] == [B]
+
+
+def test_no_calls_are_read_when_the_whole_claim_was_taken_back(stored) -> None:
+    conn = Conn(claim=[group(A)], scope={A: 1}, lost={None})
+    source = Source({A})
+    loader(conn, source).tick()
+    assert source.reads == [("leads", [A])] and stored == [] and not conn.named("lead_load_finish")
+
+
+def test_the_store_rolls_back_when_no_request_is_marked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(facts_sync, "lead_owner", lambda conn, row, status_map: (11, 12))
+    monkeypatch.setattr(facts_sync, "store_one_lead", lambda *a: True)
+    conn = Conn(claim=[group(A)], scope={A: 1}, marked=0)
+    got = loader(conn, Source({A})).tick()
+    assert got.lost == 1 and got.loaded == 0
+    assert not conn.named("lead_load_finish") and not conn.named("lead_load_fail")
+
+
+def test_an_erasure_seen_last_rolls_the_store_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(facts_sync, "lead_owner", lambda conn, row, status_map: (11, 12))
+    monkeypatch.setattr(facts_sync, "store_one_lead", lambda *a: True)
+    conn = Conn(claim=[group(A)], scope={A: 1}, erased=True)
+    got = loader(conn, Source({A})).tick()
+    assert got.loaded == 0 and conn.named("lead_load_finish") == [["test-worker", A, "erased", None]]
+
+
+def test_the_restore_beats(stored, monkeypatch: pytest.MonkeyPatch) -> None:
+    beats: list[str] = []
+    conn = Conn(claim=[group(A)], scope={A: 1})
+    ld = loader(conn, Source({A}))
+    monkeypatch.setattr(ld, "_restore_now", lambda c, lead: beats.append("restore") or "none")
+    ld.tick(lambda: beats.append("beat"))
+    i = beats.index("restore")
+    assert "beat" in beats[:i] and "beat" in beats[i:]
+
+
 def test_publish_off_once() -> None:
     conn = Conn()
     ld = loader(conn, Source(set()))
@@ -332,4 +396,3 @@ def test_health_conditions() -> None:
         lead_load_on=True, lead_load_failed_today=3, lead_load_loaded_today=4, lead_load_probe_max=7,
         lead_load_oldest_queued_s=4000, in_window=False))  # fmt: skip
     assert warnings == []
-

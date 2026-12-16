@@ -358,6 +358,8 @@ WORKER_FUNCTIONS = {
     # counts, retention)
     "worker.lead_load_claim(text,integer,integer,integer)": 4,
     "worker.lead_load_scope(text,text,bigint,bigint)": 4,
+    "worker.lead_load_extend(text,text,integer)": 3,
+    "worker.lead_load_decline(text,text,text)": 3,
     "worker.lead_load_mark_loaded(text,text)": 2,
     "worker.lead_load_finish(text,text,text,text)": 4,
     "worker.lead_load_fail(text,text,text,boolean,boolean)": 5,

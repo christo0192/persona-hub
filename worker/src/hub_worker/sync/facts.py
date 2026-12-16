@@ -1782,8 +1782,13 @@ def write_calls_only(
 
 
 _LEAD_STORED = "select 1 from worker.lead where lead_id = %s"
-_LEAD_ERASED = "select 1 from worker.erasure_suppression where lead_id = %s"
+LEAD_ERASED = "select 1 from worker.erasure_suppression where lead_id = %s"
 _CALL_LEADS = "select call_id, lead_id from worker.call where call_id = any(%s)"
+# a loaded lead's India id: added when absent; an existing row (and its working-set flag) is left
+_INDIA_ADD = """
+insert into worker.india_lead_id (lead_id, in_working_set, seen_at) values (%s, false, %s)
+on conflict (lead_id) do nothing
+"""
 
 
 def person_teams(conn: psycopg.Connection) -> tuple[dict[int, int | None], dict[int, str]]:
@@ -1819,11 +1824,13 @@ def store_one_lead(
 ) -> bool:
     """Store ONE lead that is not stored, with its whole call history, outside a facts run, in the
     caller's transaction, with the facts run's own writers (a lead the person asked to load again,
-    sync.lead_load). Returns False, writing nothing, when the lead is stored already or under
-    erasure.
+    sync.lead_load). Returns False, writing nothing but the teams lock, when the lead is stored
+    already or under erasure.
 
-    Written: the lead row (`_lead_values`, `lead_row_hash`, the run's upsert), its India id (outside
-    the working set), its removal record resolved as a facts run resolves it (an analysed record
+    The teams lock comes first, as in a fixed run, so an admin's team change never runs beside this
+    write (admins only try the lock) and the owner's manager read here is the one stored. Written:
+    the lead row (`_lead_values`, `lead_row_hash`, the run's upsert), its India id (added when absent,
+    outside the working set), its removal record resolved as a facts run resolves it (an analysed record
     becomes pending for the restore, an unanalysed one is cleared), its calls (`_write_calls` for this
     lead only; a call id stored under another lead is left to the fixed runs) and, with `dials` (None:
     the dials are off), its dials with its whole history as the window (`_write_dials`). Nothing of
@@ -1833,7 +1840,8 @@ def store_one_lead(
     lead_id = (row.lead_id or "").strip()
     if not _LEAD_ID_RE.fullmatch(lead_id):
         raise ValueError("store_one_lead: the row has no valid lead id")
-    if conn.execute(_LEAD_ERASED, [lead_id]).fetchone() or conn.execute(_LEAD_STORED, [lead_id]).fetchone():
+    conn.execute(_LOCK_TEAMS)
+    if conn.execute(LEAD_ERASED, [lead_id]).fetchone() or conn.execute(_LEAD_STORED, [lead_id]).fetchone():
         return False
     row = replace(row, lead_id=lead_id)
     one = {lead_id}
@@ -1841,7 +1849,7 @@ def store_one_lead(
     manager_of, team_pod_of = person_teams(conn)
     values = _lead_values(row, owner_of, manager_of, StatusMapper(status_map), team_pod_of)
     conn.execute(_LEAD_UPSERT, [lead_id, *(values[c] for c in LEAD_FACT_COLUMNS), lead_row_hash(values), now])
-    conn.execute(_INDIA_UPSERT, [now, [lead_id], [False]])
+    conn.execute(_INDIA_ADD, [lead_id, now])
     marked = _mark_restore_pending(conn, one)
     if marked:
         report.counts["restore_marked_pending"] = marked

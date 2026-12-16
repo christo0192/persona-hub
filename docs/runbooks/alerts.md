@@ -620,7 +620,8 @@ says who: find the user on the Admin page's access log.
 Warnings on `/healthz`, never a 503, and nothing while it is off:
 
 - `lead_load_failing`: at least 3 loads failed today and no fewer than were loaded. Look for
-  `lead load:` lines in the worker's log (a BigQuery or database error, by its type only).
+  `lead load:` lines in the worker's log (a BigQuery or database error, by its type only). A line
+  "left after a reclaim" means a tick outlasted its lease: the lead is taken again by a later tick.
 - `lead_load_probe`: one person got 8 or more "not available" answers today. It can be a pasted list
   of old ids, or someone trying ids. Admin, Access log, action "Asked to load a lead" shows who.
 - `lead_load_queue_old`: a request has waited over 30 minutes in working hours. A long facts run

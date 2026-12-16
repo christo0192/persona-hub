@@ -63,7 +63,7 @@ export type LoadView =
   | { kind: "offered" }
   | { kind: "asking" }
   | { kind: LeadLoadState; analysis?: LeadLoadAnalysis | null }
-  | { kind: "user_day_cap" | "busy" | "rate_limited" }
+  | { kind: "user_day_cap" | "busy" | "rate_limited" | "off" }
   | { kind: "error"; message: string };
 
 export type LoadAction = "load" | "check" | "open" | "leads" | "retry" | null;
@@ -144,6 +144,8 @@ export function loadWords(view: LoadView, leadId: string, offerTitle: string, ho
       };
     case "busy":
       return { title: "Many leads are loading", body: "Try again in a few minutes.", action: "retry" };
+    case "off":
+      return { title: "Loading is off", body: "Loading older leads is switched off at the moment.", action: "leads" };
     case "failed":
       return { title: "The lead could not be loaded", body: "Try again in a few minutes.", action: "retry" };
     case "expired":
@@ -164,7 +166,8 @@ export function refusedView(reason: LeadLoadReason | null): LoadView {
   if (reason === "user_day_cap") return { kind: "user_day_cap" };
   if (reason === "busy") return { kind: "busy" };
   if (reason === "limit") return { kind: "limit" };
-  return { kind: "not_available" };
+  // role or off: switched off since the status was read
+  return { kind: "off" };
 }
 
 /** api.lead_load_status, asked only where the offer would show (`enabled`). */

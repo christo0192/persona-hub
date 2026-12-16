@@ -488,15 +488,79 @@ def test_the_prune_keeps_open_requests(as_user, su):
     assert worker(su, "select worker.prune_lead_load(1)") == {"lead_load_request": 0}
 
 
-def test_an_erasure_deletes_the_requests_of_that_lead(as_user, su):
+def erase(su, lead: str) -> None:
+    su.execute("insert into private.erasure_suppression (lead_id, requested_by) values (%s, 'fixture')", [lead])
+
+
+def test_an_erasure_while_polled_reads_like_an_id_never_held(as_user, world, su):
+    held = ask(as_user, "pa_a1", OTHER_REMOVED)["request_id"]
+    never = ask(as_user, "pa_a1", NEVER)["request_id"]
+    claim(su)
+    scope(su, OTHER_REMOVED, world.person_ids["pa_b1"], None)
+    queued_held = ask(as_user, "pa_a2", OTHER_STORED)["request_id"]
+    erase(su, OTHER_REMOVED)
+    erase(su, OTHER_STORED)
+    # no id is left; the running request is answered at once, the queued one waits as not held
+    for rid in (held, queued_held):
+        got = row(su, rid)
+        assert (got["lead_id"], got["held"], got["in_scope"]) == (None, False, None)
+    assert (row(su, held)["state"], row(su, held)["outcome"]) == ("done", "not_available")
+    assert row(su, held)["release_at"] == row(su, never)["release_at"]
+    assert row(su, queued_held)["state"] == "queued"
+    # the same answers as the id never held, before and after the release
+    assert poll(as_user, "pa_a1", held) == poll(as_user, "pa_a1", never) == {"state": "loading"}
+    finish(su, None, "not_held")
+    release_now(su)
+    assert poll(as_user, "pa_a1", held) == poll(as_user, "pa_a1", never) == {"state": "not_available"}
+    # the rows stay: the day's asks are not given back
+    assert su.execute("select count(*) from private.lead_load_request").fetchone()[0] == 3
+    assert su.execute("select count(*) from private.lead_load_request r where r::text like %s",
+                      [f"%{OTHER_REMOVED}%"]).fetchone()[0] == 0
+
+
+def test_an_erasure_ends_the_keep_reason(world, su):
+    lead = "9100000022"
+    store(su, lead, world.person_ids["pa_a1"], world.person_ids["mgr_a"], entry="2026-01-05")
+    su.execute("""insert into private.lead_load_request (user_id, lead_id, held, client_key, ask_day, state,
+                      outcome, in_scope, finished_at, done_day)
+                  values (%s, %s, true, gen_random_uuid(), '2026-12-02', 'done', 'loaded', true, now(),
+                          '2026-12-02')""",
+               [world.users["pa_a1"].user_id, lead])
+    erase(su, lead)
+    reason = su.execute("select keep_reason from private.retention_scan(array[%s], date '2026-12-02', 2, 60, 7, true)",
+                        [lead]).fetchone()[0]
+    assert reason is None
+    assert su.execute("select outcome, lead_id from private.lead_load_request").fetchone() == ("not_available", None)
+
+
+def test_declined_askers_are_answered_and_left_alone_by_a_retry(as_user, world, su):
+    mine = ask(as_user, "pa_a1", MINE_REMOVED)["request_id"]
+    other = ask(as_user, "pa_b1", MINE_REMOVED)["request_id"]
+    claim(su)
+    assert scope(su, MINE_REMOVED, world.person_ids["pa_a1"], world.person_ids["mgr_a"]) == 1
+    assert worker(su, "select worker.lead_load_decline(%s, %s, 'out_of_scope')", [WORKER, MINE_REMOVED]) == 1
+    assert (row(su, other)["state"], row(su, other)["outcome"]) == ("done", "not_available")
+    assert worker(su, "select worker.lead_load_fail(%s, %s, 'write_error', true, false)", [WORKER, MINE_REMOVED]) == 1
+    assert row(su, mine)["state"] == "queued" and row(su, other)["state"] == "done"
+    su.execute("update private.lead_load_request set lease_until = now() - interval '1 second' where state = 'running'")
+    assert worker(su, "select worker.lead_load_reclaim(14)")["requeued"] == 0
+    release_now(su)
+    assert poll(as_user, "pa_b1", other) == {"state": "not_available"}
+
+
+def test_extend_renews_only_this_workers_running_requests(as_user, su):
     ask(as_user, "pa_a1", OTHER_REMOVED)
     ask(as_user, "pa_a1", NEVER)
-    with su.transaction(force_rollback=True):
-        su.execute("insert into private.erasure_suppression (lead_id, requested_by) values (%s, 'fixture')",
-                   [OTHER_REMOVED])
-        assert su.execute("select count(*) from private.lead_load_request where lead_id = %s",
-                          [OTHER_REMOVED]).fetchone()[0] == 0
-        assert su.execute("select count(*) from private.lead_load_request").fetchone()[0] == 1
+    claim(su)
+    assert worker(su, "select worker.lead_load_extend(%s, %s, 1800)", [WORKER, OTHER_REMOVED]) == 1
+    assert worker(su, "select worker.lead_load_extend(%s, null, 1800)", [WORKER]) == 2
+    assert worker(su, "select worker.lead_load_extend('someone-else', null, 1800)") == 0
+    su.execute("update private.lead_load_request set lease_until = now() - interval '1 second'")
+    worker(su, "select worker.lead_load_reclaim(14)")
+    assert worker(su, "select worker.lead_load_extend(%s, null, 1800)", [WORKER]) == 0
+    for bad in (59, 1801, None):
+        with pytest.raises(psycopg.errors.InvalidParameterValue):
+            worker(su, "select worker.lead_load_extend(%s, null, %s)", [WORKER, bad])
 
 
 def test_counts_hold_no_id_and_count_the_probe(as_user, su):

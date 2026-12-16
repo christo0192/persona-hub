@@ -1260,11 +1260,26 @@ The caller's own request, else `not_found`. `{state, analysis?, opens_at?}`:
 A loaded lead is kept `HUB_LEAD_LOAD_KEEP_DAYS` (14), then the nightly step may remove it again unless
 it became active.
 
+An asker who may not open a lead loaded for someone else in the same batch is answered before that
+lead is stored. A lead put under erasure keeps no id in its requests: they read exactly as an id
+never held (a request being loaded is answered `not_available` at once, still released at its
+release time), so they end the keep reason and still count in the asker's day.
+
+### The worker's functions
+
+`lead_load_claim`, `lead_load_scope`, `lead_load_extend(p_worker_id, p_lead_id or null for all,
+p_lease_s 60-1800)` (renews this worker's lease before each lookup, store and restore; 0 means a
+reclaim took the requests back and the lead is left), `lead_load_decline` (the askers out of scope of
+a lead about to be loaded), `lead_load_mark_loaded` (in the store's transaction: 0 rolls the store
+back), `lead_load_finish`, `lead_load_fail`, `lead_load_reclaim`, `lead_load_counts`,
+`prune_lead_load`. Each lookup and the restore's archive read wait at most 120 s a call.
+
 ### Deploy and rollback
 
 Database, then worker, then web. To switch it off at once:
 `update private.app_flag set value = '[]' where name = 'lead_load_roles';`. Run the down migration
-before the one of 20261219002600. Leads already loaded stay ordinary stored leads.
+before the one of 20261219002600. Leads already loaded stay ordinary stored leads. The down migration
+puts the access-log action check back NOT VALID, so the `lead_load` rows already written stay.
 
 ## Not built yet
 

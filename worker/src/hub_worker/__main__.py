@@ -278,6 +278,7 @@ def default_sources(settings: Settings, env: Mapping[str, str] | None) -> Source
         archive=build_archive(settings, env),
         archive_reader=build_reader(archive_config, env, account),
         lead_lookup=build_lookup_source(settings, env, account) if loads else None,
+        lead_archive_reader=build_lead_archive_reader(archive_config, env, account) if loads else None,
     )
 
 
@@ -301,6 +302,20 @@ def build_reader(config: Any | None, env: Mapping[str, str] | None, account: Any
     conn = load_bq_connection(env)
     client = LazyGoogleClient(conn.project, conn.credentials_path, conn.location)
     return ArchiveReader(BigQueryRunner(client, conn.location, query, query, kind=ARCHIVE), config.table)
+
+
+def build_lead_archive_reader(config: Any | None, env: Mapping[str, str] | None, account: Any) -> Any | None:
+    """The lead loads' own archive reader (sync.lead_load's restore of a loaded lead): the same queries
+    and allowance as `build_reader`, but each call waits at most `sync.lead_load.READ_TIMEOUT_S`, as
+    it runs while the facts lock is held. None without the `archive` object."""
+    if config is None:
+        return None
+    from hub_worker.archive.reader import build_archive_reader
+    from hub_worker.retention.settings import load_archive_read_limits
+    from hub_worker.sync.lead_load import READ_TIMEOUT_S
+
+    query = load_archive_read_limits(env)[1]
+    return build_archive_reader(config.table, query, env, account, timeout_s=READ_TIMEOUT_S)
 
 
 def build_archive(settings: Settings, env: Mapping[str, str] | None, writer: Any | None = None) -> Any | None:

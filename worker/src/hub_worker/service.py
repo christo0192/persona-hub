@@ -245,6 +245,10 @@ class Sources:
     # the lead loads' lookups (sync.lead_load): a facts source on the day account's `lookup`
     # allowance, built only with HUB_LEAD_LOAD on and `sources.json`; None: no lead is loaded
     lead_lookup: Any | None = None
+    # the lead loads' archive reader: the archive read-back with a bounded wait per call (the restore
+    # of a loaded lead runs under the facts lock); None: a loaded lead's restore waits for the pass
+    # after the next facts run
+    lead_archive_reader: Any | None = None
 
 
 class MaskerCache:
@@ -357,7 +361,7 @@ class Service:
                 work_start=settings.work_start,
                 work_stop=settings.work_stop,
                 account=sources.bq_day,
-                archive_reader=sources.archive_reader,
+                archive_reader=sources.lead_archive_reader,
                 write_timeouts=Timeouts.from_settings(db, facts=True),
             )
         self._lead_load_off_published = False
@@ -987,9 +991,9 @@ class Service:
             queue.reclaim_expired(conn, max_attempts=self.settings.analysis_max_attempts)
         if self.lead_loader is not None:
             # lead loads whose lease passed go back to the queue (or fail after two tries); queued
-            # ones expire after 14 hours
-            with self.connect() as conn, transaction(conn):
-                conn.execute("select worker.lead_load_reclaim(%s)", [LEAD_LOAD_EXPIRE_HOURS])
+            # ones expire after 14 hours. Guarded: a problem here never skips the chat's reclaim
+            self._chat_step("lead load reclaim", self._reclaim_lead_loads,
+                            absent="the lead load functions are not installed")  # fmt: skip
         if self.chat_runner is not None:
             # chat requests whose lease passed fail as worker_lost (never re-queued); queued ones
             # left by a worker that is down expire
@@ -1224,6 +1228,12 @@ class Service:
         """worker.prune_call_list(): deletes the call list's ticks of IST days more than 7 days ago."""
         with transaction(conn):
             row = conn.execute("select worker.prune_call_list()").fetchone()
+        got = None if row is None else row[0]
+        return dict(got) if isinstance(got, dict) else {}
+
+    def _reclaim_lead_loads(self, conn: psycopg.Connection) -> dict[str, Any]:
+        with transaction(conn):
+            row = conn.execute("select worker.lead_load_reclaim(%s)", [LEAD_LOAD_EXPIRE_HOURS]).fetchone()
         got = None if row is None else row[0]
         return dict(got) if isinstance(got, dict) else {}
 

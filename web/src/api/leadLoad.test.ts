@@ -77,7 +77,9 @@ describe("the words of every state", () => {
       body: "It may not exist, it may belong to someone outside your team, or it was never in this dashboard.",
       action: "leads",
     });
-    expect(refusedView("role")).toEqual({ kind: "not_available" });
+    expect(refusedView("role")).toEqual({ kind: "off" });
+    expect(refusedView("off")).toEqual({ kind: "off" });
+    expect(words({ kind: "off" }).title).toBe("Loading is off");
   });
 
   it("has a title, a body and an action for each state", () => {

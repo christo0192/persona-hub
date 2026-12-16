@@ -95,6 +95,8 @@ drop function if exists api.lead_load_poll(bigint);
 
 drop function if exists worker.lead_load_claim(text, integer, integer, integer);
 drop function if exists worker.lead_load_scope(text, text, bigint, bigint);
+drop function if exists worker.lead_load_extend(text, text, integer);
+drop function if exists worker.lead_load_decline(text, text, text);
 drop function if exists worker.lead_load_mark_loaded(text, text);
 drop function if exists worker.lead_load_finish(text, text, text, text);
 drop function if exists worker.lead_load_fail(text, text, text, boolean, boolean);

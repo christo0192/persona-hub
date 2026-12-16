@@ -4,8 +4,12 @@
  * page's own words) while the status loads, and instead of the offer when loading is off for the
  * person or for everyone, or the status cannot be read. Every answer that the lead is not there
  * reads the same, whatever the reason.
+ *
+ * Focus: the ask's button stays the same element while the request loads (aria-disabled, not
+ * replaced), so keyboard focus stays on it; when the panel reaches any other state and focus was in
+ * the panel (or nowhere), it moves to the panel's heading, which a screen reader then reads.
  */
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { loadWords, offerShown, useLeadLoad, useLeadLoadStatus, type LoadAction } from "../../api/leadLoad";
 import { EmptyState } from "../../components/States";
@@ -29,6 +33,18 @@ export function LoadLeadPanel({
 }) {
   const status = useLeadLoadStatus(true);
   const load = useLeadLoad(leadId);
+  const box = useRef<HTMLDivElement>(null);
+  const kind = load.view.kind;
+  useEffect(() => {
+    const el = box.current;
+    if (!el || kind === "offered" || kind === "asking" || kind === "loading") return;
+    const active = document.activeElement;
+    if (active && active !== document.body && !el.contains(active)) return;
+    const heading = el.querySelector<HTMLElement>("h1, h2");
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.focus();
+  }, [kind]);
   if (!status.isSuccess || !offerShown(status.data)) return <>{fallback}</>;
   const words = loadWords(load.view, leadId, title, status.data.reason === "hours");
 
@@ -64,8 +80,9 @@ export function LoadLeadPanel({
           </Link>
         );
       default:
+        // the same element as the ask's button, so focus stays on it while the request loads
         return words.busy ? (
-          <button type="button" className="btn btn-p" disabled>
+          <button type="button" className="btn btn-p" aria-disabled="true" onClick={() => undefined} data-testid="load-lead">
             Loading
           </button>
         ) : null;
@@ -73,7 +90,7 @@ export function LoadLeadPanel({
   };
 
   return (
-    <div data-testid="load-lead-panel" data-state={load.view.kind} aria-live="polite">
+    <div ref={box} data-testid="load-lead-panel" data-state={kind} aria-live="polite">
       <EmptyState page={page} icon="search" title={words.title} body={words.body} actions={action(words.action)} />
     </div>
   );

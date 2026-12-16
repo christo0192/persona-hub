@@ -60,11 +60,32 @@ describe("the lead-not-found page", () => {
     const panel = await screen.findByTestId("load-lead-panel");
     expect(panel).toHaveTextContent(OFFER_BODY);
     expect(panel).not.toHaveTextContent("it returns after its next call");
-    fireEvent.click(within(panel).getByRole("button", { name: "Load this lead" }));
+    const button = within(panel).getByRole("button", { name: "Load this lead" });
+    button.focus();
+    fireEvent.click(button);
     expect(await screen.findByText(NOT_AVAILABLE_TITLE)).toBeInTheDocument();
+    // the final answer takes focus to its heading
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { name: NOT_AVAILABLE_TITLE })));
     expect(screen.getByTestId("load-lead-panel")).toHaveTextContent("it was never in this dashboard");
     expect(asked).toHaveLength(1);
     expect(asked[0]).toMatchObject({ p_lead_id: ID });
+  });
+
+  it("keeps focus on the same button while the request loads", async () => {
+    const api = fakeApi({
+      open_lead: notFound,
+      lead_load_status: () => OPEN,
+      lead_load_ask: () => ({ request_id: 7, state: "queued", status: OPEN }),
+      lead_load_poll: (): LeadLoadPollResult => ({ state: "loading" }),
+    });
+    renderApp(`/leads/${ID}`, { api });
+    const button = await screen.findByRole("button", { name: "Load this lead" });
+    button.focus();
+    fireEvent.click(button);
+    expect(await screen.findByText(`Loading lead ${ID}`)).toBeInTheDocument();
+    await waitFor(() => expect(button).toHaveAttribute("aria-disabled", "true"));
+    expect(button).toHaveTextContent("Loading");
+    expect(document.activeElement).toBe(button);
   });
 
   it("opens the loaded lead in place with its line above it", async () => {

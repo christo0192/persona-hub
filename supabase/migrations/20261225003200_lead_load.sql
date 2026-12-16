@@ -35,7 +35,9 @@
 -- is fenced on state running and the caller's worker id; never a user id):
 --   worker.lead_load_claim(p_worker_id text, p_lease_s integer, p_max_leads integer, p_floor_s integer)
 --   worker.lead_load_scope(p_worker_id text, p_lead_id text, p_owner bigint, p_manager bigint)
+--   worker.lead_load_extend(p_worker_id text, p_lead_id text, p_lease_s integer)
 --   worker.lead_load_mark_loaded(p_worker_id text, p_lead_id text)
+--   worker.lead_load_decline(p_worker_id text, p_lead_id text, p_reason text)
 --   worker.lead_load_finish(p_worker_id text, p_lead_id text, p_reason text, p_analysis text)
 --   worker.lead_load_fail(p_worker_id text, p_lead_id text, p_reason text, p_retry boolean, p_batch boolean)
 --   worker.lead_load_reclaim(p_expire_hours integer)
@@ -49,8 +51,9 @@
 -- (lead_load 10, lead_load_poll 1200 an hour), the flag lead_load_roles ([]: off for everyone at
 -- once), api.admin_access_log accepts lead_load (body otherwise unchanged), private.retention_scan
 -- gains the keep reason `loaded` (after `user`: a request whose outcome is loaded keeps the lead
--- until worker.prune_lead_load deletes it), and the trigger lead_load_erased deletes the request
--- rows of a lead put under erasure.
+-- until worker.prune_lead_load deletes it), and the trigger lead_load_erased makes the requests
+-- of a lead put under erasure like those of an id never held (no id, held false; a running one
+-- answered not_available at once), so no keep reason survives and no answer changes.
 
 set role hub_api;
 
@@ -609,6 +612,65 @@ end
 $$;
 
 -- ---------------------------------------------------------------------------
+-- worker.lead_load_extend
+-- ---------------------------------------------------------------------------
+-- Renews the lease of this worker's running requests of the lead (p_lead_id null: all of them) to
+-- p_lease_s (60 to 1800) from now. Returns how many: 0 means a reclaim took them back, and the
+-- worker leaves that lead (or the whole claim) alone.
+create function worker.lead_load_extend(p_worker_id text, p_lead_id text, p_lease_s integer)
+returns integer
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_n integer;
+begin
+  if p_worker_id is null or p_lease_s is null or p_lease_s not between 60 and 1800 then
+    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_worker_id, p_lease_s';
+  end if;
+  update private.lead_load_request r
+     set lease_until = now() + make_interval(secs => p_lease_s)
+   where r.state = 'running' and r.worker_id = p_worker_id and (p_lead_id is null or r.lead_id = p_lead_id);
+  get diagnostics v_n = row_count;
+  return v_n;
+end
+$$;
+
+-- ---------------------------------------------------------------------------
+-- worker.lead_load_decline
+-- ---------------------------------------------------------------------------
+-- This worker's running requests of the lead whose asker may not open it (in_scope false) become
+-- done, not_available with p_reason, before the lead is stored for the others, so they are answered
+-- with the other answers that need no store. Returns how many.
+create function worker.lead_load_decline(p_worker_id text, p_lead_id text, p_reason text)
+returns integer
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_n integer;
+begin
+  if p_worker_id is null or p_lead_id is null then
+    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_lead_id';
+  end if;
+  if p_reason is null or p_reason !~ '^[a-z][a-z0-9_]{0,39}$' then
+    raise exception 'invalid_argument' using errcode = '22023', detail = 'p_reason';
+  end if;
+  update private.lead_load_request r
+     set state = 'done', finished_at = now(), done_day = private.today_ist(),
+         outcome = 'not_available', reason = p_reason
+   where r.lead_id = p_lead_id and r.state = 'running' and r.worker_id = p_worker_id
+     and r.in_scope is false and r.outcome is null;
+  get diagnostics v_n = row_count;
+  return v_n;
+end
+$$;
+
+-- ---------------------------------------------------------------------------
 -- worker.lead_load_mark_loaded
 -- ---------------------------------------------------------------------------
 -- Called inside the write transaction that stores the lead: the in-scope requests get outcome
@@ -834,8 +896,13 @@ end
 $$;
 
 -- ---------------------------------------------------------------------------
--- The erasure trigger: a lead put under erasure loses its requests (and so its keep reason)
+-- The erasure trigger: a lead put under erasure keeps no id in its requests
 -- ---------------------------------------------------------------------------
+-- Each request of the lead becomes one of an id never held: no id, held false, no scope or
+-- analysis, so the keep reason `loaded` ends. A queued one is then claimed as not held; a running
+-- one is answered at once (done, not_available, not_held), keeping its release time, as a not-held
+-- request of the same claim is; a final one keeps its state, a loaded one reads not_available. The
+-- rows stay, so the asker's day count does not change.
 create function private.lead_load_erase()
 returns trigger
 language plpgsql
@@ -843,7 +910,14 @@ security definer
 set search_path = ''
 as $$
 begin
-  delete from private.lead_load_request r where r.lead_id = new.lead_id;
+  update private.lead_load_request r
+     set lead_id = null, held = false, in_scope = null, analysis = null,
+         state = case when r.state = 'running' then 'done' else r.state end,
+         outcome = case when r.state = 'running' or r.outcome = 'loaded' then 'not_available' else r.outcome end,
+         reason = case when r.state = 'running' then 'not_held' else r.reason end,
+         finished_at = case when r.state = 'running' then now() else r.finished_at end,
+         done_day = case when r.state = 'running' then private.today_ist() else r.done_day end
+   where r.lead_id = new.lead_id;
   return null;
 end
 $$;
@@ -1085,6 +1159,8 @@ grant execute on function api.lead_load_poll(bigint) to authenticated;
 
 revoke all on function worker.lead_load_claim(text, integer, integer, integer) from public, anon, authenticated, service_role;
 revoke all on function worker.lead_load_scope(text, text, bigint, bigint) from public, anon, authenticated, service_role;
+revoke all on function worker.lead_load_extend(text, text, integer) from public, anon, authenticated, service_role;
+revoke all on function worker.lead_load_decline(text, text, text) from public, anon, authenticated, service_role;
 revoke all on function worker.lead_load_mark_loaded(text, text) from public, anon, authenticated, service_role;
 revoke all on function worker.lead_load_finish(text, text, text, text) from public, anon, authenticated, service_role;
 revoke all on function worker.lead_load_fail(text, text, text, boolean, boolean)
@@ -1094,6 +1170,8 @@ revoke all on function worker.lead_load_counts() from public, anon, authenticate
 revoke all on function worker.prune_lead_load(integer) from public, anon, authenticated, service_role;
 grant execute on function worker.lead_load_claim(text, integer, integer, integer) to hub_worker;
 grant execute on function worker.lead_load_scope(text, text, bigint, bigint) to hub_worker;
+grant execute on function worker.lead_load_extend(text, text, integer) to hub_worker;
+grant execute on function worker.lead_load_decline(text, text, text) to hub_worker;
 grant execute on function worker.lead_load_mark_loaded(text, text) to hub_worker;
 grant execute on function worker.lead_load_finish(text, text, text, text) to hub_worker;
 grant execute on function worker.lead_load_fail(text, text, text, boolean, boolean) to hub_worker;

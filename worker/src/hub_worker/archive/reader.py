@@ -171,11 +171,17 @@ def _row(r: Mapping[str, Any]) -> ArchivedRow:
 
 
 def build_archive_reader(
-    table: str, query_max_bytes: int, env: Mapping[str, str] | None, account: Any
+    table: str,
+    query_max_bytes: int,
+    env: Mapping[str, str] | None,
+    account: Any,
+    *,
+    timeout_s: float | None = None,
 ) -> ArchiveReader:
     """The reader on the read key (HUB_BQ_CREDENTIALS, HUB_BQ_PROJECT, HUB_BQ_LOCATION), counting
-    against `account`'s archive allowance, which the account must hold. Nothing connects until
-    the first query."""
+    against `account`'s archive allowance, which the account must hold. `timeout_s`: the most each
+    call may wait (None: the client's own limit, as for the nightly proof and the restore pass).
+    Nothing connects until the first query."""
     from hub_worker.sources.bq_runner import LazyGoogleClient
     from hub_worker.sources.settings import load_bq_connection
     from hub_worker.workdays import IST
@@ -184,7 +190,8 @@ def build_archive_reader(
         raise ConfigError("the archive reader needs a day account with the archive allowance")
     conn = load_bq_connection(env)
     runner = BigQueryRunner(
-        LazyGoogleClient(conn.project, conn.credentials_path, conn.location), conn.location, query_max_bytes,
+        LazyGoogleClient(conn.project, conn.credentials_path, conn.location, timeout_s=timeout_s),
+        conn.location, query_max_bytes,
         account.limit(ARCHIVE), day_zone=IST, account=account, kind=ARCHIVE,
     )  # fmt: skip
     return ArchiveReader(runner, table)
