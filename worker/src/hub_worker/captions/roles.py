@@ -47,6 +47,35 @@ Deciding (`decide`), per speaker (labels that normalise alike are one speaker):
     or in another script: the roles could be swapped).
   A -> Sales Rep - 1; S -> Sales Rep - 2, 3 ... in order of first speech; U -> Prospect - 1.
 
+The confirmed staff list (`StaffList`, optional, kept by the owner on the private volume): display
+labels of people who work for the company but are not on the roster, each person with whether they
+may take a call in place of an absent advisor (`takes_calls`). A label is listed only when its
+normalised key (`LabelInfo.key`) equals a listed label's key exactly; never by a prefix, one shared
+word or a weak match. A listed label must be an email label or hold two words of 3+ letters; any
+other entry is ignored and counted. A key listed under two people stays staff but takes no call.
+With an empty list every decision is exactly the one without it. With it, per speaker (L = listed):
+  - a listed speaker that does not match the call's advisor is staff (`Sales Rep - n`, its names
+    scrubbed as staff), never the lead: the advisor and listed speakers only -> lead_not_found;
+  - no speaker matching the advisor or the owner: the one listed speaker with `takes_calls` stands
+    in (none, or two or more -> advisor_not_found). Then the other staff may only be listed people
+    without `takes_calls`, the lead must be clear, match no listed person, be very clear also
+    against the stand-in's own names, and speak at least `LISTED_LEAD_SHARE` of the labelled
+    characters; anything else -> advisor_not_found (the code it would have without the list);
+  - the advisor matched strongly with more staff: each of them must be the lead's active owner or
+    listed; when one is listed the lead must also match no listed person and speak at least
+    `LISTED_LEAD_SHARE`; else lead_ambiguous;
+  - a weak advisor match or the owner standing in: a listed speaker is more staff, so refused as
+    without the list.
+  A share is a speaker's characters over all labelled characters (labels of one speaker summed);
+  without shares a share counts as 0, so a rule that needs one refuses.
+Accepted on purpose, because the names cannot tell them apart:
+  - a lead whose full name equals a listed person's, on a call with one more talking person who
+    is nobody known: the lead is taken for staff and that person for the lead;
+  - a listed person who takes calls on a call where the lead stays silent and the advisor joins
+    under an unknown two-word label (a personal or family account, a nickname): the listed person
+    is taken for the advisor side and the real advisor for the lead. So `takes_calls` stays false
+    unless it is needed, and the check command writes every stand-in call for a person to read.
+
 The advisor must be identified positively, by name; the lead is the one speaker left. Anything
 uncertain is refused, never guessed. Nothing here is logged; labels and names stay in memory.
 """
@@ -54,8 +83,9 @@ uncertain is refused, never guessed. Nothing here is logged; labels and names st
 from __future__ import annotations
 
 import re
+import threading
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -111,6 +141,13 @@ REFUSE_LEAD_AMBIGUOUS = "captions_lead_ambiguous"
 
 ADVISOR = "Sales Rep - 1"
 LEAD = "Prospect - 1"
+
+# the staff list: the lead's least share of the labelled characters when a listed person is on the
+# call, and the bounds of the file (a larger or longer one is not used at all)
+LISTED_LEAD_SHARE = 0.10
+STAFF_MAX_BYTES = 65_536
+STAFF_MAX_PEOPLE = 100
+STAFF_MAX_LABELS = 6  # per person
 
 
 def clean(text: str) -> str:
@@ -229,10 +266,16 @@ class _Forms:
 
 
 class Roster:
-    """Every person's tokens, built once per roster read."""
+    """Every person's tokens, built once per roster read; `staff` is the confirmed staff list read
+    with it (empty: decisions exactly as without one)."""
 
-    def __init__(self, people: Iterable[Person], keep: frozenset[str] = frozenset()) -> None:
+    def __init__(
+        self, people: Iterable[Person], keep: frozenset[str] = frozenset(), staff: StaffList | None = None
+    ) -> None:
         self._people: dict[int, _Forms] = {}
+        self._name_words: set[str] = set()
+        self._names: list[str] = []
+        self.staff = staff if staff is not None else StaffList()
         for p in people:
             f = self._people.setdefault(
                 p.person_id, _Forms((p.email or "").strip().lower() or None, p.active)
@@ -242,6 +285,8 @@ class Roster:
                     continue
                 toks = [t for t in tokens(name, keep) if len(t) >= 2]
                 f.tokens.update(toks)
+                self._name_words.update(toks)
+                self._names.append(name)
                 if len(toks) >= 2:
                     f.aliases.add(tuple(toks))
             if f.email:
@@ -253,6 +298,14 @@ class Roster:
 
     def ids(self) -> list[int]:
         return list(self._people)
+
+    def name_words(self) -> frozenset[str]:
+        """The normalised words of every name, PA name and alias (not the emails): memory only."""
+        return frozenset(self._name_words)
+
+    def name_texts(self) -> list[str]:
+        """Every name, PA name and alias as written (memory only: the check's census)."""
+        return list(self._names)
 
     def tokens_of(self, person_id: int | None) -> set[str]:
         f = self._people.get(person_id) if person_id is not None else None
@@ -294,6 +347,105 @@ class Roster:
         return any(self.match(label, pid) is not None for pid in self._people)
 
 
+def listable(info: LabelInfo) -> bool:
+    """A label the staff list may hold: an email label, or one with two words of 3+ letters."""
+    if info.kind == "anonymous":
+        return False
+    return info.email is not None or sum(1 for t in info.tokens if len(t) >= 3) >= 2
+
+
+@dataclass(frozen=True)
+class Listed:
+    """One listed key: the person it belongs to (an index in the list) and whether that person may
+    take a call in place of an absent advisor (False when the key is listed under two people)."""
+
+    person: int
+    takes_calls: bool
+
+
+class StaffList:
+    """The confirmed staff list (module text): built from `(labels, takes_calls)` per person. Holds
+    labels in memory only. `state` is `none` (no file), `read` or `unusable` (the file could not
+    be used: `error` is the exception type); counts are safe to print, labels never."""
+
+    def __init__(
+        self,
+        people: Iterable[tuple[Sequence[str], bool]] = (),
+        keep: frozenset[str] = frozenset(),
+        *,
+        state: str = "none",
+        error: str | None = None,
+    ) -> None:
+        self.state = state
+        self.error = error
+        self.people = 0
+        self.ignored = 0
+        self._keys: dict[tuple[str, ...], Listed] = {}
+        self._labels: list[str] = []
+        self._memo: dict[Any, Any] = {}
+        self._memo_lock = threading.Lock()
+        persons: list[Person] = []
+        shared: set[tuple[str, ...]] = set()
+        for index, (labels, takes_calls) in enumerate(people):
+            self.people += 1
+            own: list[str] = []
+            names: list[str] = []
+            for label in labels:
+                info = label_info(label, keep)
+                if len(label) > LABEL_MAX or not listable(info):
+                    self.ignored += 1
+                    continue
+                own.append(label)
+                # an email label's name is its local part (the domain is no one's name)
+                names.append(label if info.email is None else " ".join(info.tokens))
+                key = info.key
+                have = self._keys.get(key)
+                if have is not None and have.person != index:
+                    shared.add(key)
+                elif have is None:
+                    self._keys[key] = Listed(index, bool(takes_calls))
+            self._labels += own
+            persons.append(Person(index, None, tuple(names)))
+        for key in shared:  # listed under two people: still staff, never a stand-in
+            self._keys[key] = Listed(self._keys[key].person, False)
+        self._names = Roster(persons, keep, staff=_NO_STAFF) if persons else None
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+    @property
+    def labels(self) -> int:
+        """How many listed labels are in use."""
+        return len(self._labels)
+
+    def label_texts(self) -> list[str]:
+        """The listed labels in use (memory only: the scrub's forms, the check's census)."""
+        return list(self._labels)
+
+    def get(self, info: LabelInfo) -> Listed | None:
+        """The listing of a label, by exact key only."""
+        if not self._keys or info.kind == "anonymous":
+            return None
+        return self._keys.get(info.key)
+
+    def any_match(self, info: LabelInfo) -> bool:
+        """A label that matches any listed person's names, even weakly (as the roster matches)."""
+        return self._names is not None and self._names.any_match(info)
+
+    def tokens_of(self, person: int) -> set[str]:
+        return self._names.tokens_of(person) if self._names is not None else set()
+
+    def memo(self, key: Any, build: Callable[[], Any]) -> Any:
+        """`build()` once per `key` for this list (the converter's forms of its labels)."""
+        with self._memo_lock:
+            if key not in self._memo:
+                self._memo[key] = build()
+            return self._memo[key]
+
+
+_NO_STAFF = StaffList()
+
+
 @dataclass(frozen=True)
 class RoleDecision:
     """The roles of a call's labels, or the refusal code. `roles` maps each display label to its
@@ -305,12 +457,14 @@ class RoleDecision:
     owner_fallback: bool = False
     weak_advisor: bool = False
     staff: int = 0  # speakers taken for more staff (Sales Rep - 2 ...)
+    listed_staff: int = 0  # listed speakers other than the advisor side
+    listed_advisor: bool = False  # a listed person stood in for the advisor
 
 
-def decide(
-    labels: Sequence[str], people: CallPeople, roster: Roster, keep: frozenset[str] = frozenset()
-) -> RoleDecision:
-    """The roles of `labels` (the distinct display labels, in order of first speech): module text."""
+def _speakers(
+    labels: Sequence[str], keep: frozenset[str]
+) -> tuple[dict[tuple[str, ...], list[str]], dict[tuple[str, ...], LabelInfo]]:
+    """The speakers of `labels`: labels that normalise alike are one speaker."""
     groups: dict[tuple[str, ...], list[str]] = {}
     infos: dict[tuple[str, ...], LabelInfo] = {}
     for label in labels:
@@ -318,8 +472,27 @@ def decide(
         key = info.key if info.kind != "anonymous" else ("~" + " ".join(fold(label[:LABEL_MAX]).split()),)
         groups.setdefault(key, []).append(label)
         infos.setdefault(key, info)
+    return groups, infos
+
+
+def decide(
+    labels: Sequence[str],
+    people: CallPeople,
+    roster: Roster,
+    keep: frozenset[str] = frozenset(),
+    *,
+    shares: Mapping[str, float] | None = None,
+) -> RoleDecision:
+    """The roles of `labels` (the distinct display labels, in order of first speech): module text.
+    `shares`: each label's share of the labelled characters (only the staff list's rules use it)."""
+    groups, infos = _speakers(labels, keep)
     speakers = list(groups)
     n = len(speakers)
+    staff_list = roster.staff
+    listed = {k: staff_list.get(infos[k]) for k in speakers}
+
+    def share(k: tuple[str, ...]) -> float:
+        return sum(shares.get(label, 0.0) for label in groups[k]) if shares else 0.0
 
     def refuse(code: str, **kw: Any) -> RoleDecision:
         return RoleDecision(code, speakers=n, **kw)
@@ -327,22 +500,37 @@ def decide(
     strength = {k: roster.match(infos[k], people.advisor_id) for k in speakers}
     advisor = [k for k in speakers if strength[k] is not None]
     fallback = False
+    stand_in: Listed | None = None
     if not advisor:
         owner = roster.stand_in(people.owner_id)
         advisor = [k for k in speakers if roster.strong_any(infos[k], owner)]
-        if len(advisor) != 1:
+        if not advisor:
+            # neither the advisor nor the owner: the one listed speaker who takes calls
+            takers = [k for k in speakers if (x := listed[k]) is not None and x.takes_calls]
+            if len(takers) != 1:
+                return refuse(REFUSE_ADVISOR_NOT_FOUND)
+            advisor = takers
+            stand_in = listed[takers[0]]
+        elif len(advisor) != 1:
             return refuse(REFUSE_ADVISOR_NOT_FOUND)
-        strength[advisor[0]] = "strong"
-        fallback = True
+        else:
+            strength[advisor[0]] = "strong"
+            fallback = True
     if len(advisor) > 1:
         return refuse(REFUSE_ADVISOR_AMBIGUOUS)
     a = advisor[0]
+    if stand_in is not None:
+        return _listed_stand_in(a, stand_in, speakers, groups, infos, listed, share, roster, people)
     weak = strength[a] == "weak"
     if n == 1:
         return refuse(REFUSE_SINGLE_SPEAKER, owner_fallback=fallback, weak_advisor=weak)
-    staff = [k for k in speakers if k != a and roster.strong_any(infos[k])]
+    on_list = [k for k in speakers if k != a and listed[k] is not None]
+    # a listed speaker is staff, never the lead (it does not match the advisor: `a` is the only one)
+    staff = [k for k in speakers if k != a and (listed[k] is not None or roster.strong_any(infos[k]))]
     rest = [k for k in speakers if k != a and k not in staff]
-    flags = {"owner_fallback": fallback, "weak_advisor": weak, "staff": len(staff)}
+    flags: dict[str, Any] = {"owner_fallback": fallback, "weak_advisor": weak, "staff": len(staff)}
+    if on_list:
+        flags["listed_staff"] = len(on_list)
     if not rest:
         return refuse(REFUSE_LEAD_NOT_FOUND, **flags)
     if len(rest) > 1:
@@ -356,27 +544,111 @@ def decide(
             return refuse(REFUSE_ADVISOR_WEAK, **flags)
     elif staff:
         owner = roster.stand_in(people.owner_id)
-        if not clear or not all(roster.strong_any(infos[k], owner) for k in staff):
+        if not clear or not all(listed[k] is not None or roster.strong_any(infos[k], owner) for k in staff):
+            return refuse(REFUSE_LEAD_AMBIGUOUS, **flags)
+        if on_list and (staff_list.any_match(lead) or share(rest[0]) < LISTED_LEAD_SHARE):
             return refuse(REFUSE_LEAD_AMBIGUOUS, **flags)
     elif roster.match(lead, people.advisor_id) is not None:
         return refuse(REFUSE_ADVISOR_AMBIGUOUS, **flags)
+    return _decided(a, staff, rest[0], groups, n, **flags)
+
+
+def _decided(
+    a: tuple[str, ...],
+    more: Sequence[tuple[str, ...]],
+    lead: tuple[str, ...],
+    groups: Mapping[tuple[str, ...], list[str]],
+    n: int,
+    **flags: Any,
+) -> RoleDecision:
+    """The roles: `a` the advisor, `more` the other staff in order of first speech, `lead` the lead."""
     roles: dict[str, str] = {}
     for label in groups[a]:
         roles[label] = ADVISOR
-    for i, k in enumerate(staff, start=2):
+    for i, k in enumerate(more, start=2):
         for label in groups[k]:
             roles[label] = f"Sales Rep - {i}"
-    for label in groups[rest[0]]:
+    for label in groups[lead]:
         roles[label] = LEAD
-    return RoleDecision(None, roles, n, fallback, weak, len(staff))
+    return RoleDecision(None, roles, n, **flags)
 
 
-def _very_clear(lead: LabelInfo, roster: Roster, people: CallPeople) -> bool:
+def _listed_stand_in(
+    a: tuple[str, ...],
+    stand_in: Listed,
+    speakers: Sequence[tuple[str, ...]],
+    groups: Mapping[tuple[str, ...], list[str]],
+    infos: Mapping[tuple[str, ...], LabelInfo],
+    listed: Mapping[tuple[str, ...], Listed | None],
+    share: Any,
+    roster: Roster,
+    people: CallPeople,
+) -> RoleDecision:
+    """A listed person who takes calls stands in for the absent advisor (module text). Every
+    refusal is advisor_not_found, the code the call has without the list."""
+    n = len(speakers)
+    others = [k for k in speakers if k != a]
+    staff = [k for k in others if listed[k] is not None]
+    rest = [k for k in others if listed[k] is None]
+    flags: dict[str, Any] = {"staff": len(staff), "listed_staff": len(staff), "listed_advisor": True}
+    refused = RoleDecision(REFUSE_ADVISOR_NOT_FOUND, speakers=n, **flags)
+    # only listed people who do not take calls may be there besides the lead; roster staff may not
+    if len(rest) != 1 or any((x := listed[k]) is None or x.takes_calls for k in staff):
+        return refused
+    if any(roster.strong_any(infos[k]) and listed[k] is None for k in others):
+        return refused
+    lead = infos[rest[0]]
+    clear = lead.kind == "named" and not roster.any_match(lead) and not roster.staff.any_match(lead)
+    own = roster.staff.tokens_of(stand_in.person)
+    if not (clear and _very_clear(lead, roster, people, own)) or share(rest[0]) < LISTED_LEAD_SHARE:
+        return refused
+    return _decided(a, staff, rest[0], groups, n, **flags)
+
+
+def _very_clear(lead: LabelInfo, roster: Roster, people: CallPeople, also: Iterable[str] = ()) -> bool:
     """At least two name words of 3+ letters, none a prefix of (or prefixed by) a 3+ letter word of
-    the advisor's or the owner's names: a nickname or a shortened staff name is never the lead."""
+    the advisor's or the owner's names (or of `also`, a stand-in's own names): a nickname or a
+    shortened staff name is never the lead."""
     words = [t for t in lead.tokens if len(t) >= 3]
     if len(words) < 2:
         return False
-    names = roster.tokens_of(people.advisor_id) | roster.tokens_of(people.owner_id)
+    names = roster.tokens_of(people.advisor_id) | roster.tokens_of(people.owner_id) | set(also)
     anchors = [x for x in names if len(x) >= 3]
     return not any(w.startswith(x) or x.startswith(w) for w in words for x in anchors)
+
+
+@dataclass(frozen=True)
+class Seen:
+    """One speaker of a call as the check command counts it (memory only, never printed): its first
+    display label, its key, kind, share of the labelled characters, its match to the call's
+    advisor, whether it strongly matches anyone on the roster and whether it is listed."""
+
+    label: str = field(repr=False)
+    key: tuple[str, ...] = field(repr=False)
+    kind: str
+    share: float
+    advisor: str | None
+    on_roster: bool
+    listed: bool
+
+
+def speakers_seen(
+    labels: Sequence[str],
+    people: CallPeople,
+    roster: Roster,
+    keep: frozenset[str] = frozenset(),
+    shares: Mapping[str, float] | None = None,
+) -> tuple[Seen, ...]:
+    """The speakers of `labels` with what the check command needs to suggest staff labels."""
+    groups, infos = _speakers(labels, keep)
+    out = []
+    for k, labs in groups.items():
+        info = infos[k]
+        out.append(
+            Seen(
+                labs[0], k, info.kind, sum((shares or {}).get(x, 0.0) for x in labs),
+                roster.match(info, people.advisor_id), roster.strong_any(info),
+                roster.staff.get(info) is not None,
+            )
+        )  # fmt: skip
+    return tuple(out)

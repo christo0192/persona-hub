@@ -36,7 +36,7 @@ from typing import Any
 import psycopg
 
 from hub_worker.analysis.pipeline import Deps
-from hub_worker.captions.reader import CaptionReader, DbPeople
+from hub_worker.captions.reader import CaptionReader, DbPeople, staff_file
 from hub_worker.captions.settings import load_caption_settings
 from hub_worker.config import ConfigError, Settings, load_settings
 from hub_worker.db import connect_from, load_db_settings, transaction
@@ -116,9 +116,8 @@ def caption_source(source: Any, env: Mapping[str, str], settings: Settings) -> A
     caption text is converted and scrubbed before anything here sees it (hub_worker.captions)."""
     db = load_db_settings(env)
     keep = MaskWords.load(settings.private_dir).keep
-    return CaptionReader(
-        source, load_caption_settings(env), DbPeople(lambda: connect_from(db), lambda: keep), lambda: keep
-    )
+    people = DbPeople(lambda: connect_from(db), lambda: keep, staff_file(settings.private_dir))
+    return CaptionReader(source, load_caption_settings(env), people, lambda: keep)
 
 
 def build_masker(
