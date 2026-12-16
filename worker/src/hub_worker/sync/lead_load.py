@@ -345,6 +345,9 @@ class LeadLoader:
             return
         try:
             with beater.stage("lead load write"), transaction(conn, self.write_timeouts):
+                # the whole claim's lease, so a lead late in a large batch keeps its requests; it also
+                # locks the request rows before the lead's, the order an erasure takes them in
+                self._extend(conn, None)
                 now = conn.execute("select now()").fetchone()[0]  # type: ignore[index]
                 stored = facts_sync.store_one_lead(
                     conn, row, calls, dials, self.status_map, self.facts_settings, now, written
