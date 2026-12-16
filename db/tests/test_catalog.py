@@ -29,6 +29,8 @@ EXPECTED_API = {
     "admin_teams", "admin_decide_pod", "admin_set_team_source", "admin_apply_teams",
     # 20261219002600_exports
     "export_leads_start", "export_leads_page", "export_lead_start",
+    # 20261225003200_lead_load
+    "lead_load_status", "lead_load_ask", "lead_load_poll",
 }
 
 API_ROLES = ("anon", "authenticated", "service_role")
@@ -84,7 +86,8 @@ def test_api_function_rules(su, name):
     decl = match.group("decl")
     assert "private." not in decl.replace("private.access_ctx", "").replace("private.lead%rowtype", "").replace(
         "private.call%rowtype", ""
-    ).replace("private.chat_request%rowtype", ""), f"{signature}: the declare section must not read anything"
+    ).replace("private.chat_request%rowtype", "").replace(
+        "private.lead_load_request%rowtype", ""), f"{signature}: the declare section must not read anything"
     assert ":=" not in decl, f"{signature}: no initialisers in the declare section"
     assert re.match(
         r"\s*v\s*:=\s*private\.current_access\(\)\s*;\s*perform\s+private\.rate_check\(v,\s*'[a-z_]+'\)\s*;",
@@ -97,7 +100,8 @@ LEAD_FUNCTIONS = {"list_leads", "search_leads", "home_counts", "open_lead", "lea
                   "me", "lead_filter_options", "home_breakdown", "personas", "persona_page",
                   "chat_open", "chat_ask", "chat_poll", "chat_clear",
                   "call_list", "call_list_team", "lead_brief", "call_list_mark",
-                  "export_leads_start", "export_leads_page", "export_lead_start"}
+                  "export_leads_start", "export_leads_page", "export_lead_start",
+                  "lead_load_ask", "lead_load_poll"}
 
 
 @pytest.mark.parametrize("name", sorted(LEAD_FUNCTIONS))
@@ -107,6 +111,10 @@ def test_lead_functions_filter_through_in_scope(su, name):
         # their leads come only from the row source, whose every row passes private.in_scope
         assert "private.export_lead_rows(" in src and "from private.lead " not in src
         src = su.execute("select prosrc from pg_proc where proname = 'export_lead_rows'").fetchone()[0].lower()
+    if name == "lead_load_poll":
+        # its answer, ready included, comes only from the answer helper, which judges the stored lead
+        assert "private.lead_load_answer(" in src
+        src = su.execute("select prosrc from pg_proc where proname = 'lead_load_answer'").fetchone()[0].lower()
     assert "private.in_scope(" in src
 
 
@@ -346,6 +354,16 @@ WORKER_FUNCTIONS = {
     "worker.retired_persona_counts()": 0,
     "worker.retired_units(date)": 1,
     "worker.retired_counts(boolean)": 1,
+    # 20261225003200: loading a removed lead again (claim, scope, keep reason, finish, fail, reclaim,
+    # counts, retention)
+    "worker.lead_load_claim(text,integer,integer,integer)": 4,
+    "worker.lead_load_scope(text,text,bigint,bigint)": 4,
+    "worker.lead_load_mark_loaded(text,text)": 2,
+    "worker.lead_load_finish(text,text,text,text)": 4,
+    "worker.lead_load_fail(text,text,text,boolean,boolean)": 5,
+    "worker.lead_load_reclaim(integer)": 1,
+    "worker.lead_load_counts()": 0,
+    "worker.prune_lead_load(integer)": 1,
 }
 
 

@@ -51,7 +51,12 @@ first); no measurement, or a limit of 0, warns nothing (`hub_worker.db_size`). A
   (hub_worker.captions) add `captions_unread` (the last sweep left more than
   HUB_CAPTIONS_UNREAD_WARN rows without a transcript id unread) and `captions_refused_high` (with
   HUB_CAPTIONS_MODE on, over a quarter of at least 10 caption jobs of the last 7 days refused), with
-  their figures once a sweep counted them; never a 503.
+  their figures once a sweep counted them; never a 503. With the lead loads on (HUB_LEAD_LOAD=on):
+  `lead_load_failing` (today at least 3 loads failed and no fewer than were loaded),
+  `lead_load_probe` (one person got 8 or more "not available" answers today: someone may be trying
+  ids; the count only, never who), `lead_load_queue_old` (a request has waited over 30 minutes in
+  working hours) and `lead_load_sweep_overlap` (HUB_SWEEP_DAYS reaches a loaded lead's old calls),
+  with their figures; nothing while they are off; never a 503.
 
 The body holds names of loops and conditions, ages in seconds, counts, rates and the pause time
 only, never lead data and never who. Any other path is 404. Requests are not logged.
@@ -74,6 +79,7 @@ from hub_worker.sources.bq_day import CHAT as BQ_CHAT
 from hub_worker.sources.bq_day import GB as BQ_GB
 from hub_worker.sources.bq_day import HIGH_SHARE as BQ_HIGH_SHARE
 from hub_worker.sources.bq_day import KINDS as BQ_KINDS
+from hub_worker.sources.bq_day import LOOKUP as BQ_LOOKUP
 from hub_worker.sources.bq_day import DaySnapshot
 
 HEALTH_PATH = "/healthz"
@@ -84,7 +90,8 @@ WARNINGS = (
     "model_floor_reached", "model_limit_unread", "chat_failing", "chat_prompt_invalid",
     "restore_pending_long", "restore_failed", "restore_partial", "restore_row_missing",
     "archive_query_cap_low", "archive_mirror_overdue", "archive_key_missing", "captions_unread",
-    "captions_refused_high",
+    "captions_refused_high", "lead_load_failing", "lead_load_probe", "lead_load_queue_old",
+    "lead_load_sweep_overlap",
 )  # fmt: skip
 INFO = ("model_paused", "chat_closed", "chat_bq_spent")
 
@@ -200,6 +207,15 @@ class MonitorReading:
     captions_mode: str | None = None
     captions_refused_7d: int | None = None
     captions_finished_7d: int | None = None
+    # the lead loads, read only while HUB_LEAD_LOAD is on: today's loads and failures, the most "not
+    # available" answers one person got today, the oldest queued request's age, and whether
+    # HUB_SWEEP_DAYS reaches a loaded lead's old calls
+    lead_load_on: bool = False
+    lead_load_loaded_today: int = 0
+    lead_load_failed_today: int = 0
+    lead_load_probe_max: int = 0
+    lead_load_oldest_queued_s: int = 0
+    lead_load_sweep_overlap: bool = False
 
 
 # chat_failing: at least this many failed chat requests today, and at least half of the runs
@@ -231,6 +247,36 @@ def captions_conditions(reading: MonitorReading, unread_warn: int) -> tuple[list
         body["captions_finished_7d"] = finished
         body["captions_refused_7d"] = refused
     return warnings, body
+
+
+# lead_load_failing: at least this many failed loads today, and no fewer than were loaded
+LEAD_LOAD_FAILING_MIN = 3
+# lead_load_probe: one person with this many "not available" answers today
+LEAD_LOAD_PROBE_MIN = 8
+# lead_load_queue_old: a request queued this long in working hours
+LEAD_LOAD_QUEUE_OLD_S = 1800
+
+
+def lead_load_conditions(reading: MonitorReading) -> tuple[list[str], dict[str, Any]]:
+    """The lead loads' warnings and figures; nothing at all while they are off."""
+    if not reading.lead_load_on:
+        return [], {}
+    warnings: list[str] = []
+    failed, loaded = reading.lead_load_failed_today, reading.lead_load_loaded_today
+    if failed >= LEAD_LOAD_FAILING_MIN and failed >= loaded:
+        warnings.append("lead_load_failing")
+    if reading.lead_load_probe_max >= LEAD_LOAD_PROBE_MIN:
+        warnings.append("lead_load_probe")
+    if reading.in_window and reading.lead_load_oldest_queued_s > LEAD_LOAD_QUEUE_OLD_S:
+        warnings.append("lead_load_queue_old")
+    if reading.lead_load_sweep_overlap:
+        warnings.append("lead_load_sweep_overlap")
+    return warnings, {
+        "lead_load_loaded_today": loaded,
+        "lead_load_failed_today": failed,
+        "lead_load_probe_max": reading.lead_load_probe_max,
+        "lead_load_oldest_queued_s": reading.lead_load_oldest_queued_s,
+    }
 
 
 def retention_conditions(reading: MonitorReading) -> tuple[list[str], dict[str, Any]]:
@@ -358,10 +404,13 @@ def conditions(reading: MonitorReading | None, now: float, limits: MonitorLimits
     warnings.extend(kept_warnings)
     caption_warnings, caption_body = captions_conditions(reading, limits.captions_unread_warn)
     warnings.extend(caption_warnings)
+    load_warnings, load_body = lead_load_conditions(reading)
+    warnings.extend(load_warnings)
     return {
         **chat_body,
         **kept_body,
         **caption_body,
+        **load_body,
         "warnings": warnings,
         "info": info,
         "facts_age_s": facts_age if reading.facts_configured else None,
@@ -406,6 +455,9 @@ def evaluate(
             extra[f"bq_{BQ_CHAT}_limit_gb"] = round(snap.limits[BQ_CHAT] / BQ_GB, 3)
             if snap.spent.get(BQ_CHAT):
                 extra = {**extra, "info": [*extra["info"], "chat_bq_spent"]}
+        if BQ_LOOKUP in snap.limits:  # the lead loads' own allowance: figures only
+            extra[f"bq_{BQ_LOOKUP}_used_gb"] = round(snap.used[BQ_LOOKUP] / BQ_GB, 3)
+            extra[f"bq_{BQ_LOOKUP}_limit_gb"] = round(snap.limits[BQ_LOOKUP] / BQ_GB, 3)
     guard = model_limit() if model_limit is not None else None
     if guard is not None and guard.on:
         limit_warnings, limit_body = model_limit_conditions(guard, now)

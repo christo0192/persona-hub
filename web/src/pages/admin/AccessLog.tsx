@@ -29,6 +29,7 @@ export const ACTION_LABEL: Record<AccessLogAction, string> = {
   chat_answer: "Chat answer",
   chat_read: "Chat history read",
   chat_clear: "Chat cleared",
+  lead_load: "Asked to load a lead",
 };
 
 interface Filters {

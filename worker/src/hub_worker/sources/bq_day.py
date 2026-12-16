@@ -15,6 +15,9 @@ allowances live inside the one account, so one kind of read cannot starve the ot
 - `archive` (only in an account given its limit): the read-back queries of the warehouse
   archive (`HUB_BQ_DAY_ARCHIVE_MAX_BYTES`, hub_worker.archive.reader), counted only there in the
   same way as chat's.
+- `lookup` (only in a worker with HUB_LEAD_LOAD on): the reads of a lead a person asked to load
+  again (sync.lead_load; `HUB_BQ_DAY_LOOKUP_MAX_BYTES`), counted only there, so a load can never
+  take a byte of the facts runs' allowance, and a refused load touches nothing else.
 
 Rules:
 - Every query is dry-run first; a query that would take its allowance past the limit, or any
@@ -69,13 +72,16 @@ FACTS = "facts"
 TRANSCRIPTS = "transcripts"
 CHAT = "chat"
 ARCHIVE = "archive"
+LOOKUP = "lookup"
 KINDS = (FACTS, TRANSCRIPTS)  # every account has these two
-ALL_KINDS = (FACTS, TRANSCRIPTS, CHAT, ARCHIVE)  # an account may add chat's and the archive's allowance
+# an account may add chat's, the archive's and the lead loads' allowance
+ALL_KINDS = (FACTS, TRANSCRIPTS, CHAT, ARCHIVE, LOOKUP)
 SETTING = {
     FACTS: "HUB_BQ_DAY_MAX_BYTES",
     TRANSCRIPTS: "HUB_BQ_TRANSCRIPT_DAY_MAX_BYTES",
     CHAT: "HUB_BQ_CHAT_DAY_MAX_BYTES",
     ARCHIVE: "HUB_BQ_DAY_ARCHIVE_MAX_BYTES",
+    LOOKUP: "HUB_BQ_DAY_LOOKUP_MAX_BYTES",
 }
 # where the day is kept: an existing row type the worker may insert and update (worker.sync_state)
 STATE_LANE = "facts"

@@ -36,6 +36,9 @@ import type {
   ChatClearResult,
   ChatOpen,
   ChatPollResult,
+  LeadLoadAskResult,
+  LeadLoadPollResult,
+  LeadLoadStatus,
   PersonaPage,
   PersonasResult,
   PersonRow,
@@ -91,6 +94,12 @@ export const api = {
     write<ChatAskResult>("chat_ask", a, o),
   chat_poll: (a: { p_request_id: number }, o?: CallOptions) => call<ChatPollResult>("chat_poll", a, o),
   chat_clear: (a: { p_lead_id: string }, o?: CallOptions) => write<ChatClearResult>("chat_clear", a, o),
+
+  // ---- load this lead (20261225003200); the caller's own requests only ----
+  lead_load_status: (o?: CallOptions) => call<LeadLoadStatus>("lead_load_status", {}, o),
+  lead_load_ask: (a: { p_lead_id: string; p_client_key: string }, o?: CallOptions) =>
+    write<LeadLoadAskResult>("lead_load_ask", a, o),
+  lead_load_poll: (a: { p_request_id: number }, o?: CallOptions) => call<LeadLoadPollResult>("lead_load_poll", a, o),
 
   // ---- admin and leadership (20261202000500, 20261203000700) ----
   admin_list_leadership: (o?: CallOptions) => call<LeadershipEntry[]>("admin_list_leadership", {}, o),

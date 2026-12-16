@@ -614,3 +614,20 @@ The access log records every lead opened. Once a minute the worker counts, throu
 `worker.lead_open_burst`, how many users opened more than `HUB_HEALTH_LEAD_OPENS_MAX` (200)
 leads in the last hour; `/healthz` then warns `lead_open_burst` (table above). The count never
 says who: find the user on the Admin page's access log.
+
+## Load this lead (`HUB_LEAD_LOAD=on`)
+
+Warnings on `/healthz`, never a 503, and nothing while it is off:
+
+- `lead_load_failing`: at least 3 loads failed today and no fewer than were loaded. Look for
+  `lead load:` lines in the worker's log (a BigQuery or database error, by its type only).
+- `lead_load_probe`: one person got 8 or more "not available" answers today. It can be a pasted list
+  of old ids, or someone trying ids. Admin, Access log, action "Asked to load a lead" shows who.
+- `lead_load_queue_old`: a request has waited over 30 minutes in working hours. A long facts run
+  holds the lock, or the day's lookup allowance is spent (`bq_lookup_used_gb`, `bq_lookup_limit_gb`).
+- `lead_load_sweep_overlap`: `HUB_SWEEP_DAYS` reaches calls as old as a removed lead's newest call,
+  so a loaded lead's old transcripts may be analysed. Expected while the sweep is raised for a
+  catch-up; otherwise lower it.
+
+Switch it off at once, with no deploy:
+`update private.app_flag set value = '[]' where name = 'lead_load_roles';`

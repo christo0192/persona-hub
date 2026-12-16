@@ -1318,7 +1318,10 @@ def test_the_down_file_keeps_audit_rows_and_the_up_file_puts_everything_back(as_
     later = "20261214002100_chat_transcripts.sql"  # builds on this migration: down first, up last
     # 20261219002600 adds a rate action the restored check would refuse: down first, up last too
     exports = "20261219002600_exports.sql"
+    # 20261225003200 adds two more rate actions and an access-log action: down before exports
+    lead_load = "20261225003200_lead_load.sql"
     with su.transaction(force_rollback=True):
+        su.execute((ROOT / "supabase" / "migrations_down" / lead_load).read_text(encoding="utf-8"))
         su.execute((ROOT / "supabase" / "migrations_down" / exports).read_text(encoding="utf-8"))
         su.execute((ROOT / "supabase" / "migrations_down" / later).read_text(encoding="utf-8"))
         su.execute(DOWN.read_text(encoding="utf-8"))

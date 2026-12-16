@@ -1,5 +1,5 @@
-"""Settings for the transcript poller, the facts sync and the calls refresh, read like
-`hub_worker.config`."""
+"""Settings for the transcript poller, the facts sync, the calls refresh and the lead loads, read
+like `hub_worker.config`."""
 
 from __future__ import annotations
 
@@ -147,4 +147,56 @@ def load_calls_refresh_settings(env: Mapping[str, str] | None = None) -> CallsRe
             env, "HUB_CALLS_REFRESH_RUN_RESERVE_BYTES", 4_500_000_000, 1_000_000_000, 50_000_000_000
         ),
         dials=dials == "on",
+    )
+
+
+@dataclass(frozen=True)
+class LeadLoadSettings:
+    """Load this lead (sync.lead_load): a person asks for a lead the dashboard no longer keeps, and
+    the worker looks it up again. Off unless HUB_LEAD_LOAD=on; the database flag lead_load_roles
+    decides who may ask."""
+
+    on: bool = False
+    # seconds between ticks, in working hours
+    every_s: float = 30.0
+    # leads claimed in one tick (one pair of reads serves them all)
+    batch: int = 25
+    # leads loaded in one IST day, everyone together, and asks of one person in one IST day
+    day_max: int = 40
+    user_day_max: int = 10
+    # days a finished request is kept: a loaded lead's grace before the nightly step may remove it
+    keep_days: int = 14
+    # no answer that the lead is not available before this many seconds after the worker took it
+    release_s: int = 90
+
+
+def load_lead_load_settings(env: Mapping[str, str] | None = None) -> LeadLoadSettings:
+    env = os.environ if env is None else env
+    mode = (_get(env, "HUB_LEAD_LOAD", "off") or "off").lower()
+    if mode not in ("on", "off"):
+        raise ConfigError(f"HUB_LEAD_LOAD must be on or off, got {mode!r}")
+    return LeadLoadSettings(
+        on=mode == "on",
+        every_s=float(_int(env, "HUB_LEAD_LOAD_EVERY_S", 30, 10, 120)),
+        batch=_int(env, "HUB_LEAD_LOAD_BATCH", 25, 1, 50),
+        day_max=_int(env, "HUB_LEAD_LOAD_DAY_MAX", 40, 0, 500),
+        user_day_max=_int(env, "HUB_LEAD_LOAD_USER_DAY_MAX", 10, 1, 50),
+        keep_days=_int(env, "HUB_LEAD_LOAD_KEEP_DAYS", 14, 1, 31),
+        release_s=_int(env, "HUB_LEAD_LOAD_RELEASE_S", 90, 30, 300),
+    )
+
+
+def lead_load_sweep_problem(retention: RetentionSettings, poller: PollerSettings) -> str | None:
+    """Why a loaded lead's old transcripts could reach the model, or None. A removed lead had no call
+    for HUB_RETENTION_QUIET_DAYS, checked again HUB_RETENTION_GRACE_DAYS earlier, so all its calls
+    are older than their sum; the nightly sweep records transcripts of the last HUB_SWEEP_DAYS. A
+    `--check` line and a /healthz warning say so; it never stops the worker."""
+    oldest = retention.quiet_days + retention.grace_days
+    sweep = poller.sweep_window.days
+    if oldest > sweep:
+        return None
+    return (
+        f"HUB_SWEEP_DAYS ({sweep}) reaches calls as old as the newest call of a removed lead "
+        f"(HUB_RETENTION_QUIET_DAYS + HUB_RETENTION_GRACE_DAYS = {oldest}): a loaded lead's old "
+        "transcripts may be recorded by the nightly sweep"
     )
