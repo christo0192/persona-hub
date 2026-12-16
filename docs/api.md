@@ -60,6 +60,8 @@ A refused call writes nothing: no rate count, no log row, no change.
 | `admin` | 300 | every `admin_*` function (shared) |
 | `chat` | 10 | `chat_ask` (a refused ask counts too, and so does a retry of the same ask: the limit is checked before the client key) |
 | `chat_poll` | 1200 | `chat_poll` |
+| `lead_load` | 10 | `lead_load_ask` (checked first, so a refused ask and a retry count too) |
+| `lead_load_poll` | 1200 | `lead_load_poll`, `lead_load_status` |
 | `chat_read` | 300 | `chat_open`, `chat_clear` (shared) |
 | `export` | 20 | `export_leads_start`, `export_lead_start` (shared; a start over the cap is an answer, not an error, so it counts) |
 
@@ -933,7 +935,7 @@ while every fact it cites is current.
 p_action default null, p_cursor default null, p_size int default 50)` → `{rows, next_cursor}`,
 newest first. Dates are IST days, inclusive. `p_action` is one of `list, search, open_lead,
 lead_activity, call_card, mark_promise, export, signin, admin, chat_ask, chat_answer, chat_read,
-chat_clear`. Each row `id, at, user_id, email,
+chat_clear, lead_load`. Each row `id, at, user_id, email,
 name, app_role, action, lead_id, filters, rows_returned`. Reading the log is itself logged.
 
 ### Users and people (admin)
@@ -1210,6 +1212,74 @@ data then comes from `open_lead` and every page of `lead_activity`.
 Database first, then the web (its buttons call these functions). Roll back the web first, then the
 down migration, which drops the functions, the run table, the two flags and the rate action and keeps
 the access-log rows. Export can be switched off at once, without a deploy, by setting `export_roles` to `[]`.
+
+## Load this lead (20261225003200)
+
+A lead the nightly step removed can be asked for again by its exact id. The worker looks it up,
+stores it with its whole call history and puts saved analysis back (never a model run). Off while
+the flag `lead_load_roles` is `[]` or the worker runs without `HUB_LEAD_LOAD=on`.
+
+**Every negative is the same answer.** An id the dashboard never held, an erased id, someone else's
+stored lead and someone else's removed lead all end `not_available`, never before the request's
+release time, so neither the answer nor its timing says that a lead exists. `ready` is decided at
+read time by the rule of `open_lead`. **What was typed is kept only when the dashboard holds that
+id**: otherwise the request and the access log hold no id.
+
+### `lead_load_status()`
+
+`{available, reason, opens_at}`. `reason`: `role`, `off` (hide the offer for both), `limit` (the
+day's loads or lookup allowance are spent), `user_day_cap`, `busy` (too many open requests), `hours`
+(outside working hours: accepted, loads after `opens_at`), `worker_down` (accepted), or null. Not
+logged.
+
+### `lead_load_ask(p_lead_id text, p_client_key uuid)`
+
+`p_lead_id`: 7 to 12 digits, else `invalid_argument` and nothing is stored. Refused while writes are
+paused. Returns `{request_id, state, status}`:
+
+- `queued`: poll `request_id`. A retry with the same client key returns the same request;
+- `ready`: the caller can open the lead now (`request_id` null);
+- `refused`: see `status.reason` (`request_id` null).
+
+Logged as `lead_load` with `{request_id}`, `{ready: true}` or `{refused: reason}`.
+
+### `lead_load_poll(p_request_id bigint)`
+
+The caller's own request, else `not_found`. `{state, analysis?, opens_at?}`:
+
+| state | meaning | poll again |
+|---|---|---|
+| `loading`, `slow` | waiting or being loaded; `slow` from 3 minutes after the ask | yes |
+| `paused` | the worker is not running in working hours | yes, slowly |
+| `asleep` | outside working hours; `opens_at` | no |
+| `limit` | the day's limit is reached; the request waits until `opens_at` or runs out after 14 hours | no |
+| `ready` | open the lead; `analysis` is `restored`, `partial`, `restoring`, `none` (never analysed) or null | no |
+| `not_available` | no lead with this id that the caller can open | no |
+| `failed`, `expired` | ask again | no |
+
+A loaded lead is kept `HUB_LEAD_LOAD_KEEP_DAYS` (14), then the nightly step may remove it again unless
+it became active.
+
+An asker who may not open a lead loaded for someone else in the same batch is answered before that
+lead is stored. A lead put under erasure keeps no id in its requests: they read exactly as an id
+never held (a request being loaded is answered `not_available` at once, still released at its
+release time), so they end the keep reason and still count in the asker's day.
+
+### The worker's functions
+
+`lead_load_claim`, `lead_load_scope`, `lead_load_extend(p_worker_id, p_lead_id or null for all,
+p_lease_s 60-1800)` (renews this worker's lease before each lookup, store and restore; 0 means a
+reclaim took the requests back and the lead is left), `lead_load_decline` (the askers out of scope of
+a lead about to be loaded), `lead_load_mark_loaded` (in the store's transaction: 0 rolls the store
+back), `lead_load_finish`, `lead_load_fail`, `lead_load_reclaim`, `lead_load_counts`,
+`prune_lead_load`. Each lookup and the restore's archive read wait at most 120 s a call.
+
+### Deploy and rollback
+
+Database, then worker, then web. To switch it off at once:
+`update private.app_flag set value = '[]' where name = 'lead_load_roles';`. Run the down migration
+before the one of 20261219002600. Leads already loaded stay ordinary stored leads. The down migration
+puts the access-log action check back NOT VALID, so the `lead_load` rows already written stay.
 
 ## Not built yet
 

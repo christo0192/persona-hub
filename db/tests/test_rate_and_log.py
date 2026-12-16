@@ -38,7 +38,9 @@ LIMITS = {"list": 600, "search": 300, "home": 600, "open": 300, "calls": 600, "m
           # 20261213002000_lead_chat
           "chat": 10, "chat_poll": 1200, "chat_read": 300,
           # 20261219002600_exports
-          "export": 20}
+          "export": 20,
+          # 20261225003200_lead_load
+          "lead_load": 10, "lead_load_poll": 1200}
 LOGGED = {
     "list_leads": "list", "search_leads": "search", "open_lead": "open_lead", "lead_activity": "lead_activity",
     "call_card": "call_card", "mark_promise": "mark_promise",

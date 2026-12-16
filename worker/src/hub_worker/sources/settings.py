@@ -165,6 +165,20 @@ def chat_day_max_bytes(env: Mapping[str, str] | None = None) -> int:
     return _int(env, "HUB_BQ_CHAT_DAY_MAX_BYTES", CHAT_DAY_MAX_BYTES_DEFAULT, 0, 20_000_000_000)
 
 
+# The lead loads (sync.lead_load): their own allowance of the day account, so a load can never take
+# bytes the fixed facts runs need. One loaded lead reads the leads lookup and the calls lookup, about
+# 2.5 GB together; 25 GB is about 9 loads asked one by one a day, more when asks share a tick.
+LOOKUP_DAY_MAX_BYTES_DEFAULT = 25_000_000_000
+
+
+def lookup_day_max_bytes(env: Mapping[str, str] | None = None) -> int:
+    """HUB_BQ_DAY_LOOKUP_MAX_BYTES: the `lookup` allowance of the day account (3 to 50 GB)."""
+    env = os.environ if env is None else env
+    return _int(
+        env, "HUB_BQ_DAY_LOOKUP_MAX_BYTES", LOOKUP_DAY_MAX_BYTES_DEFAULT, 3_000_000_000, 50_000_000_000
+    )
+
+
 @dataclass(frozen=True)
 class FactsQuerySettings:
     # design 4.7: every facts query is capped (5 GB)

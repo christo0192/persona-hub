@@ -838,8 +838,11 @@ export type AccessAction =
  * admin page's label map is keyed by AccessAction; until it labels these, it shows the code. */
 export type ChatAccessAction = "chat_ask" | "chat_answer" | "chat_read" | "chat_clear";
 
+/** An ask to load a lead again (20261225003200). */
+export type LeadLoadAccessAction = "lead_load";
+
 /** Every action api.admin_access_log accepts as p_action and may return. */
-export type AccessLogAction = AccessAction | ChatAccessAction;
+export type AccessLogAction = AccessAction | ChatAccessAction | LeadLoadAccessAction;
 
 export interface AccessLogRow {
   id: number;
@@ -1441,4 +1444,50 @@ export interface SetTeamSourceResult extends TeamsApplied {
   from: TeamSource;
   source: TeamSource;
   leads_changing: number;
+}
+
+// ---------------------------------------------------------------------------
+// Load this lead (20261225003200): lead_load_status, lead_load_ask, lead_load_poll
+// ---------------------------------------------------------------------------
+
+/** Why loading is not offered or not open (`status.reason`). role and off: no offer at all. hours and
+ * worker_down still accept an ask (it loads later). */
+export type LeadLoadReason = "role" | "off" | "limit" | "user_day_cap" | "busy" | "hours" | "worker_down";
+
+/** private.lead_load_status: never depends on the lead id. */
+export interface LeadLoadStatus {
+  available: boolean;
+  reason: LeadLoadReason | null;
+  /** limit, user_day_cap: tomorrow's start; hours: the next start */
+  opens_at: IsoTime | null;
+}
+
+export interface LeadLoadAskResult {
+  request_id: number | null;
+  /** ready: the lead is stored and the caller may open it (no request); refused: see status.reason */
+  state: "queued" | "ready" | "refused";
+  status: LeadLoadStatus;
+}
+
+/** The analysis a loaded lead got back; null when the request had none to report. */
+export type LeadLoadAnalysis = "restored" | "partial" | "restoring" | "none";
+
+export type LeadLoadState =
+  | "loading"
+  | "slow"
+  | "asleep"
+  | "paused"
+  | "limit"
+  | "ready"
+  | "not_available"
+  | "failed"
+  | "expired";
+
+/** One request as its asker sees it: never its lead, reason or scope. */
+export interface LeadLoadPollResult {
+  state: LeadLoadState;
+  /** ready only */
+  analysis?: LeadLoadAnalysis | null;
+  /** asleep and limit: when loading opens */
+  opens_at?: IsoTime | null;
 }

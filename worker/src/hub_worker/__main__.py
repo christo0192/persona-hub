@@ -9,9 +9,10 @@ Modes:
                    BigQuery day account (both allowances and today's bytes, read from
                    sync_state) and the model's weekly limit floor with the saved reading (one
                    line, read from sync_state), the lead chat (on or off, its caps, the
-                   prompt version) and the caption transcripts' mode and limits
-                   (hub_worker.captions), then exit; runs nothing, writes nothing, takes no
-                   lock, calls no model and no BigQuery
+                   prompt version), the caption transcripts' mode and limits
+                   (hub_worker.captions) and the lead loads (HUB_LEAD_LOAD: on or off, its caps,
+                   and a line when HUB_SWEEP_DAYS reaches a loaded lead's old calls), then exit;
+                   runs nothing, writes nothing, takes no lock, calls no model and no BigQuery
   --poll-dry-run   print what one transcript detect poll and the nightly sweep would scan, from
                    BigQuery dry runs only (no data read, nothing billed or counted), and the
                    day's polls at that size; needs only the BigQuery and working-hours settings
@@ -119,17 +120,20 @@ def startup_check(settings: Settings, *, spacy_loader: Callable[[str], tuple[Any
         raise ConfigError("; ".join(problems))
 
 
-def build_day_account(env: Mapping[str, str] | None, *, chat: bool = False, archive: bool = False) -> Any:
+def build_day_account(
+    env: Mapping[str, str] | None, *, chat: bool = False, archive: bool = False, lookup: bool = False
+) -> Any:
     """The long-running worker's BigQuery day account (sources.bq_day): the facts and the
     transcript allowances of one IST day, saved in sync_state after every query that used bytes
     and read back at start. With `chat` (the lead chat's transcripts on) it also holds chat's own
     allowance (HUB_BQ_CHAT_DAY_MAX_BYTES); with `archive` (the private sources file names the
-    archive) the archive read-back's (HUB_BQ_DAY_ARCHIVE_MAX_BYTES). Nothing connects until it is
-    first read or saved."""
+    archive) the archive read-back's (HUB_BQ_DAY_ARCHIVE_MAX_BYTES); with `lookup` (HUB_LEAD_LOAD
+    on) the lead loads' (HUB_BQ_DAY_LOOKUP_MAX_BYTES). Nothing connects until it is first read or
+    saved."""
     from hub_worker.db import connect_from, load_db_settings
     from hub_worker.retention.settings import load_archive_read_limits
-    from hub_worker.sources.bq_day import ARCHIVE, CHAT, DayAccount, SyncStateStore
-    from hub_worker.sources.settings import chat_day_max_bytes, load_day_limits
+    from hub_worker.sources.bq_day import ARCHIVE, CHAT, LOOKUP, DayAccount, SyncStateStore
+    from hub_worker.sources.settings import chat_day_max_bytes, load_day_limits, lookup_day_max_bytes
     from hub_worker.workdays import IST
 
     db = load_db_settings(env)
@@ -138,6 +142,8 @@ def build_day_account(env: Mapping[str, str] | None, *, chat: bool = False, arch
         limits[CHAT] = chat_day_max_bytes(env)
     if archive:
         limits[ARCHIVE] = load_archive_read_limits(env)[0]
+    if lookup:
+        limits[LOOKUP] = lookup_day_max_bytes(env)
     return DayAccount(limits, SyncStateStore(lambda: connect_from(db)), zone=IST)
 
 
@@ -165,6 +171,32 @@ def build_facts_source(
     runner = BigQueryRunner(
         client, conn.location, limits.max_bytes_per_query, limits.max_bytes_day, day_zone=IST,
         account=account, kind="facts",
+    )  # fmt: skip
+    return BigQueryFactsSource(config, runner, limits)
+
+
+def build_lookup_source(settings: Settings, env: Mapping[str, str] | None, account: Any) -> Any | None:
+    """The lead loads' source (sync.lead_load): the facts source's own queries (`lookup_leads`,
+    `lookup_calls`) on a runner that counts ONLY against the day account's `lookup` allowance
+    (HUB_BQ_DAY_LOOKUP_MAX_BYTES), with the facts queries' per-query cap, and a client that lets
+    each call wait at most `sync.lead_load.READ_TIMEOUT_S`. None without `sources.json`."""
+    from hub_worker.sources.bigquery_facts import BigQueryFactsSource
+    from hub_worker.sources.bq_day import LOOKUP
+    from hub_worker.sources.bq_runner import BigQueryRunner, LazyGoogleClient
+    from hub_worker.sources.facts_config import load_facts_sources
+    from hub_worker.sources.settings import load_bq_connection, load_facts_query_settings
+    from hub_worker.sync.lead_load import READ_TIMEOUT_S
+    from hub_worker.workdays import IST
+
+    config = load_facts_sources(settings.private_dir)
+    if config is None:
+        return None
+    conn = load_bq_connection(env)
+    limits = load_facts_query_settings(env)
+    client = LazyGoogleClient(conn.project, conn.credentials_path, conn.location, timeout_s=READ_TIMEOUT_S)
+    runner = BigQueryRunner(
+        client, conn.location, limits.max_bytes_per_query, account.limit(LOOKUP), day_zone=IST,
+        account=account, kind=LOOKUP, keep_stats=False,
     )  # fmt: skip
     return BigQueryFactsSource(config, runner, limits)
 
@@ -231,10 +263,12 @@ def default_sources(settings: Settings, env: Mapping[str, str] | None) -> Source
     configured."""
     from hub_worker.app_export import build_export
     from hub_worker.archive.config import load_archive_config
+    from hub_worker.sync.settings import load_lead_load_settings
 
     tx = chat_tx_on(settings)
     archive_config = load_archive_config(settings.private_dir)
-    account = build_day_account(env, chat=tx, archive=archive_config is not None)
+    loads = load_lead_load_settings(env).on
+    account = build_day_account(env, chat=tx, archive=archive_config is not None, lookup=loads)
     return Sources(
         transcripts=build_transcript_source(env, account),
         facts=build_facts_source(settings, env, account),
@@ -243,6 +277,8 @@ def default_sources(settings: Settings, env: Mapping[str, str] | None) -> Source
         chat_transcripts=build_chat_transcript_source(env, account, settings.chat) if tx else None,
         archive=build_archive(settings, env),
         archive_reader=build_reader(archive_config, env, account),
+        lead_lookup=build_lookup_source(settings, env, account) if loads else None,
+        lead_archive_reader=build_lead_archive_reader(archive_config, env, account) if loads else None,
     )
 
 
@@ -266,6 +302,20 @@ def build_reader(config: Any | None, env: Mapping[str, str] | None, account: Any
     conn = load_bq_connection(env)
     client = LazyGoogleClient(conn.project, conn.credentials_path, conn.location)
     return ArchiveReader(BigQueryRunner(client, conn.location, query, query, kind=ARCHIVE), config.table)
+
+
+def build_lead_archive_reader(config: Any | None, env: Mapping[str, str] | None, account: Any) -> Any | None:
+    """The lead loads' own archive reader (sync.lead_load's restore of a loaded lead): the same queries
+    and allowance as `build_reader`, but each call waits at most `sync.lead_load.READ_TIMEOUT_S`, as
+    it runs while the facts lock is held. None without the `archive` object."""
+    if config is None:
+        return None
+    from hub_worker.archive.reader import build_archive_reader
+    from hub_worker.retention.settings import load_archive_read_limits
+    from hub_worker.sync.lead_load import READ_TIMEOUT_S
+
+    query = load_archive_read_limits(env)[1]
+    return build_archive_reader(config.table, query, env, account, timeout_s=READ_TIMEOUT_S)
 
 
 def build_archive(settings: Settings, env: Mapping[str, str] | None, writer: Any | None = None) -> Any | None:
@@ -657,6 +707,32 @@ def describe_chat(settings: Settings) -> str:
     )
 
 
+def describe_lead_load(env: Mapping[str, str] | None, sources: Sources) -> list[str]:
+    """`--check`: the lead loads (HUB_LEAD_LOAD): on or off, the caps and whether their source is
+    configured; plus a line when HUB_SWEEP_DAYS reaches a loaded lead's old calls (never an error).
+    The database flag lead_load_roles decides who may ask; it is not read here."""
+    from hub_worker.retention.settings import load_retention_settings
+    from hub_worker.sync.settings import (
+        lead_load_sweep_problem,
+        load_lead_load_settings,
+        load_poller_settings,
+    )
+
+    s = load_lead_load_settings(env)
+    if not s.on:
+        return ["lead load: off (HUB_LEAD_LOAD)"]
+    source = "configured" if sources.lead_lookup is not None else "NOT configured (needs sources.json)"
+    lines = [
+        f"lead load: on, every {s.every_s:g} s, batch {s.batch}, day {s.day_max}, "
+        f"per person {s.user_day_max}, kept {s.keep_days} days, release after {s.release_s} s; "
+        f"source {source}"
+    ]
+    problem = lead_load_sweep_problem(load_retention_settings(env), load_poller_settings(env))
+    if problem is not None:
+        lines.append(f"lead load: warning: {problem}")
+    return lines
+
+
 def describe_chat_transcripts(settings: Settings, db: DbSettings, sources: Sources) -> tuple[str, bool]:
     """`--check`: the lead chat's call transcripts: on or off, prompt v2, the store's size and
     chat's BigQuery allowance today (read only; counts only). (line, False when prompt v2 cannot
@@ -991,6 +1067,8 @@ def main(
         print(line)
         print(describe_model_limit(settings, db))
         print(describe_chat(settings))
+        for lead_load_line in describe_lead_load(env, sources):
+            print(lead_load_line)
         print(captions.describe())
         tx_line, tx_ok = describe_chat_transcripts(settings, db, sources)
         if chat_tx_on(settings):

@@ -2,7 +2,8 @@
  * Search (/search?q=): api.search_leads, 50 results a page with keyset "Load more". Matches a lead
  * id or words in the analysed quotes and summaries of the leads the caller can see; the top-bar
  * search box routes here. What matched is shown as the API returns it (the lead id, or a snippet
- * with the matched words highlighted).
+ * with the matched words highlighted). A query that is one lead id with no row of exactly that id
+ * gets the offer to load the lead again (LoadLeadPanel), when loading is on for the person.
  */
 import { useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
@@ -16,7 +17,9 @@ import { Icon } from "../../components/Icon";
 import { PageHeader } from "../../components/PageHeader";
 import { EmptyState, ErrorBlock, LoadingBlock } from "../../components/States";
 import { fmt, pl } from "../../lib/format";
+import { offerFor } from "../../api/leadLoad";
 import { useCurrentUser } from "../../shell/MeContext";
+import { LoadLeadPanel } from "../lead/LoadLeadPanel";
 import { LeadLink, PersonaCell, StatusCell, leadHref } from "../leads/cells";
 import { SEARCH_MIN_CHARS, cleanQuery, snippetParts } from "./snippet";
 import "../../styles/lists.css";
@@ -79,6 +82,7 @@ function Results({ me, q }: { me: Me; q: string }) {
   }, [me.role, names]);
 
   const waitingOnLimit = list.isPending && list.failureReason?.kind === "rate_limited";
+  const offer = list.isSuccess && !list.hasNextPage ? offerFor(q, list.rows) : null;
 
   let body;
   if (waitingOnLimit) {
@@ -96,13 +100,14 @@ function Results({ me, q }: { me: Me; q: string }) {
   } else if (list.isError && !list.rows.length) {
     body = <ErrorBlock error={list.error} onRetry={() => void list.refetch()} title={list.error?.kind === "rate_limited" ? "Too many searches in the last hour" : undefined} />;
   } else if (!list.rows.length) {
-    body = (
+    const empty = (
       <EmptyState
         icon="search"
         title={`No leads match "${q}"`}
         body="Search looks at lead IDs and at words in the analysed calls of the leads you can see. Try a shorter part of the ID or other words."
       />
     );
+    body = offer ? <LoadLeadPanel key={offer} leadId={offer} title={`No leads match "${q}"`} fallback={empty} /> : empty;
   } else {
     body = (
       <>
@@ -124,6 +129,11 @@ function Results({ me, q }: { me: Me; q: string }) {
         {list.isError ? (
           <div className="card-f">
             <ErrorBlock error={list.error} onRetry={() => void list.refetch()} title="More results did not load" />
+          </div>
+        ) : null}
+        {offer ? (
+          <div className="card-f">
+            <LoadLeadPanel key={offer} leadId={offer} title={`No lead with the ID ${offer}`} fallback={null} />
           </div>
         ) : null}
       </>

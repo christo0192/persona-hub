@@ -12,13 +12,15 @@
  * api.mark_promise (owner and manager only), api.persona_page (the playbook), api.personas and
  * app.taxonomy_label (names and labels). Ask Luna (chat/LeadChat.tsx) adds its own launcher and
  * popover when chat is on for the person. A lead that does not exist and a lead outside the
- * caller's scope show the same page.
+ * caller's scope show the same page; for an id of the loadable shape it offers to load the lead again
+ * (LoadLeadPanel), and once loaded the page opens the lead with the panel's line above it.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { AppError } from "../../api/errors";
 import { api } from "../../api/functions";
+import { loadableId } from "../../api/leadLoad";
 import type { OpenLead } from "../../api/types";
 import { PageHeader, usePageTitle } from "../../components/PageHeader";
 import { EmptyState, ErrorBlock, LoadingBlock } from "../../components/States";
@@ -28,6 +30,7 @@ import { useCurrentUser } from "../../shell/MeContext";
 import { useActivityPages } from "./Activity";
 import { CaseBar } from "./CaseBar";
 import { ExportLeadButton } from "./ExportLeadButton";
+import { LoadLeadPanel } from "./LoadLeadPanel";
 import { LeadChat } from "./chat/LeadChat";
 import { canMarkPromises, type DialFilter } from "./logic";
 import { CallsTab } from "./tabs/CallsTab";
@@ -58,6 +61,8 @@ export function LeadPage() {
     queryKey: openLeadKey(leadId),
     queryFn: ({ signal }) => api.open_lead({ p_lead_id: leadId }, { signal }),
   });
+  // the line of a lead just loaded again, shown above it for this visit
+  const [loaded, setLoaded] = useState<{ leadId: string; note: string } | null>(null);
 
   if (q.isPending) {
     return (
@@ -71,30 +76,49 @@ export function LeadPage() {
   }
   if (q.isError) {
     // invalid_input: an id that cannot be a lead id. It is "not found" for the person too.
-    if (q.error.kind === "not_found" || q.error.kind === "invalid_input") return <LeadNotFound />;
+    if (q.error.kind === "not_found" || q.error.kind === "invalid_input") {
+      const onOpen = (note: string) => {
+        setLoaded({ leadId, note });
+        void q.refetch();
+      };
+      return <LeadNotFound key={leadId} leadId={leadId} onOpen={onOpen} />;
+    }
     return <LeadError error={q.error} onRetry={() => void q.refetch()} leadId={leadId} />;
   }
   // keyed by lead: filters, folded rows and loaded activity pages belong to one lead
-  return <LeadRecord key={q.data.lead.lead_id} data={q.data} />;
+  const record = <LeadRecord key={q.data.lead.lead_id} data={q.data} />;
+  if (loaded?.leadId !== q.data.lead.lead_id) return record;
+  return (
+    <>
+      <p className="callout" role="status" data-testid="lead-loaded-note">
+        Lead loaded. {loaded.note}
+      </p>
+      {record}
+    </>
+  );
 }
 
 export { LeadPage as Component };
 
-function LeadNotFound() {
+function LeadNotFound({ leadId, onOpen }: { leadId: string; onOpen: (note: string) => void }) {
   usePageTitle("Lead not found");
+  const plain = (
+    <EmptyState
+      page
+      icon="search"
+      title="Lead not found"
+      body="There is no lead with this ID that you can open. Check the ID, or find the lead in the leads list. An older lead with no recent activity may no longer be kept in the dashboard; it returns after its next call, form or sale."
+      actions={
+        <Link className="btn btn-p" to="/leads">
+          Go to leads
+        </Link>
+      }
+    />
+  );
+  const id = loadableId(leadId);
   return (
     <div data-testid="lead-not-found">
-      <EmptyState
-        page
-        icon="search"
-        title="Lead not found"
-        body="There is no lead with this ID that you can open. Check the ID, or find the lead in the leads list. An older lead with no recent activity may no longer be kept in the dashboard; it returns after its next call, form or sale."
-        actions={
-          <Link className="btn btn-p" to="/leads">
-            Go to leads
-          </Link>
-        }
-      />
+      {id ? <LoadLeadPanel page leadId={id} title="Lead not found" fallback={plain} onOpen={onOpen} /> : plain}
     </div>
   );
 }

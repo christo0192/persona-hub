@@ -39,13 +39,16 @@ log = get_logger(__name__)
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,39}")
 
 # design 7.12 loop table
-LOOP_NAMES = ("poller", "job_runner", "facts_sync", "codex_health", "lease_reclaimer", "monitor", "chat")
+LOOP_NAMES = (
+    "poller", "job_runner", "facts_sync", "codex_health", "lease_reclaimer", "monitor", "lead_load", "chat",
+)  # fmt: skip
 CHAT_EVERY_S = 2.0  # the lead chat's loop when idle (HUB_CHAT_EVERY_S)
 POLLER_EVERY_S = 300.0  # 7.3: every 5 minutes
 JOB_RUNNER_EVERY_S = 5.0  # "continuous": the real body works its queue with 2 slots per tick
 CODEX_HEALTH_EVERY_S = 900.0  # 7.9: every 15 minutes
 LEASE_RECLAIMER_EVERY_S = 60.0  # 7.12: every minute
 MONITOR_EVERY_S = 60.0  # reads what /healthz reports as warnings (design 4.7 alerts)
+LEAD_LOAD_EVERY_S = 30.0  # the lead loads (sync.lead_load; HUB_LEAD_LOAD_EVERY_S)
 # design 7 "scheduled work, no model": the nightly housekeeping list, in order; plus the nightly
 # production access check of design 10.2 and the weekly quality audit of design 7.8 (the one step
 # that may call the model; off unless HUB_QUALITY_AUDIT is on). archive_mirror
@@ -360,6 +363,7 @@ def default_loops(
     bodies: Mapping[str, LoopBody] | None = None,
     *,
     facts_stale: Callable[[], bool] | None = None,
+    lead_load_every_s: float = LEAD_LOAD_EVERY_S,
 ) -> list[Loop]:
     """The design 7.12 loop set. Bodies not given are placeholders that do nothing. The facts
     sync runs at `facts_times(settings)` (HUB_FACTS_AT, or every full hour). `facts_stale`
@@ -383,6 +387,7 @@ def default_loops(
         Loop("codex_health", body["codex_health"], every_s=CODEX_HEALTH_EVERY_S),
         Loop("lease_reclaimer", body["lease_reclaimer"], every_s=LEASE_RECLAIMER_EVERY_S, in_window=False),
         Loop("monitor", body["monitor"], every_s=MONITOR_EVERY_S, in_window=False),
+        Loop("lead_load", body["lead_load"], every_s=lead_load_every_s),
         Loop("chat", body["chat"], every_s=settings.chat.every_s if settings.chat else CHAT_EVERY_S),
     ]
 

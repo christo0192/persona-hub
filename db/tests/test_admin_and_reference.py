@@ -167,6 +167,8 @@ PRIVATE_TABLES = [
     "lead_archive_mark",
     # 20261224003100_retire_analysed: the text-free exchanges of leads removed with their analysis
     "retired_exchange",
+    # 20261225003200_lead_load: the asks to load a lead again (the id only when the dashboard holds it)
+    "lead_load_request",
 ]
 
 

@@ -26,6 +26,10 @@ Loops (the table of design 7.12):
   schedule: the facts_stale limit /healthz uses and the facts times), which api.data_freshness
   reads for the app's data-age line (`facts_schedule`). With chat on it also reads today's chat
   runs and failures (`chat_failing`) and why chat is closed (`chat_closed`);
+- lead_load, every HUB_LEAD_LOAD_EVERY_S seconds in working hours (sync.lead_load): loads a lead a
+  person asked to see again, under the facts lock (when a fixed run or a calls refresh holds it, the
+  tick only publishes its status row), on the day account's `lookup` allowance
+  (`Sources.lead_lookup`). With HUB_LEAD_LOAD off it only publishes {"on": false} once;
 - chat, every HUB_CHAT_EVERY_S seconds in working hours (chat.runner): answers lead-chat
   questions with its own slot and model runner, under the same weekly limit floor. With HUB_CHAT
   off (the default) it only publishes {"on": false} to sync_state once; the reclaimer then does
@@ -48,7 +52,9 @@ never run yet), and last the removal of quiet leads that were never analysed and
 with no lead (retention.step; off unless HUB_RETENTION_MODE is dry_run or on). The night's
 `sync_run` row carries each step's counts. Whatever the chat switches say,
 the chat steps of the prune end with the transcript store's retention (worker.prune_chat_tx), and
-then the call list's "Called" ticks are pruned (worker.prune_call_list), guarded the same way.
+then the call list's "Called" ticks are pruned (worker.prune_call_list), guarded the same way, and
+the lead loads' requests (worker.lead_load_reclaim, then worker.prune_lead_load: finished requests
+kept HUB_LEAD_LOAD_KEEP_DAYS, which ends a loaded lead's grace before the removal step runs).
 
 The weekly limit floor (model_limit, HUB_MODEL_WEEKLY_MIN_LEFT_PCT): one `LimitGuard` per process,
 shared by every model call: the job runner's model runner, its health probe and the quality
@@ -134,7 +140,15 @@ from hub_worker.sync import poller
 from hub_worker.sync.beat import STAGE_MAX_S
 from hub_worker.sync.calls_refresh import CallsRefresher, check_settings, why_not_started
 from hub_worker.sync.facts import run_facts_sync
-from hub_worker.sync.settings import load_calls_refresh_settings, load_facts_settings, load_poller_settings
+from hub_worker.sync.lead_load import EXPIRE_HOURS as LEAD_LOAD_EXPIRE_HOURS
+from hub_worker.sync.lead_load import LeadLoader
+from hub_worker.sync.settings import (
+    lead_load_sweep_problem,
+    load_calls_refresh_settings,
+    load_facts_settings,
+    load_lead_load_settings,
+    load_poller_settings,
+)
 from hub_worker.workdays import IST
 
 log = get_logger(__name__)
@@ -228,6 +242,13 @@ class Sources:
     # is removed, the fetch of a restore), on the read key and the day account's `archive`
     # allowance; built whenever the `archive` object exists. None: nothing is proven or restored
     archive_reader: Any | None = None
+    # the lead loads' lookups (sync.lead_load): a facts source on the day account's `lookup`
+    # allowance, built only with HUB_LEAD_LOAD on and `sources.json`; None: no lead is loaded
+    lead_lookup: Any | None = None
+    # the lead loads' archive reader: the archive read-back with a bounded wait per call (the restore
+    # of a loaded lead runs under the facts lock); None: a loaded lead's restore waits for the pass
+    # after the next facts run
+    lead_archive_reader: Any | None = None
 
 
 class MaskerCache:
@@ -321,6 +342,29 @@ class Service:
                 write_timeouts=Timeouts.from_settings(db, facts=True),
             )
         self.status_map = StatusMap.load(settings.private_dir)
+        # the lead loads (sync.lead_load), off unless HUB_LEAD_LOAD=on and the lookup source exists
+        self.lead_load_settings = load_lead_load_settings(env)
+        self.lead_load_sweep = lead_load_sweep_problem(self.facts_settings.retention, self.poller_settings)
+        self.lead_loader: LeadLoader | None = None
+        if self.lead_load_settings.on and sources.lead_lookup is None:
+            log.error("lead load: HUB_LEAD_LOAD is on but no lookup source is configured; it stays off")
+        elif self.lead_load_settings.on:
+            if self.lead_load_sweep is not None:
+                log.warning("lead load: %s", self.lead_load_sweep)
+            self.lead_loader = LeadLoader(
+                lambda: self.connect(),
+                sources.lead_lookup,
+                self.lead_load_settings,
+                self.facts_settings,
+                self.status_map,
+                worker_id=queue.make_worker_id(),
+                work_start=settings.work_start,
+                work_stop=settings.work_stop,
+                account=sources.bq_day,
+                archive_reader=sources.lead_archive_reader,
+                write_timeouts=Timeouts.from_settings(db, facts=True),
+            )
+        self._lead_load_off_published = False
         self.model = model or CodexRunner(settings)
         # the weekly limit floor: one guard for every model call of this process, its state saved
         self.limit_guard: LimitGuard | None = None
@@ -569,6 +613,27 @@ class Service:
         finally:
             self._facts_lock.release()
 
+    def run_lead_load(self, ctx: LoopContext) -> None:
+        """The lead loads' turn (sync.lead_load): only while no fixed facts run or calls refresh holds
+        the facts lock; otherwise the status row alone. Off (or on without a lookup source): once,
+        the status row says off."""
+        loader = self.lead_loader
+        if loader is None:
+            if not self._lead_load_off_published:
+                with self.connect() as conn, transaction(conn):
+                    bookkeeping.put_state(conn, "facts", "lead_load", watermark=None, detail={"on": False})
+                self._lead_load_off_published = True
+            return
+        if ctx.stopping():
+            return
+        if not self._facts_lock.acquire(blocking=False):
+            loader.publish_only()
+            return
+        try:
+            loader.tick(ctx.beat)
+        finally:
+            self._facts_lock.release()
+
     def _take_facts_lock(self, ctx: LoopContext) -> bool:
         """Wait for the facts lock (a calls refresh may hold it for one read). The wait beats the
         loop's heartbeat for at most `facts_lock_beat_max_s` (the longest stage), then stops beating
@@ -767,6 +832,7 @@ class Service:
             db_size_bytes=int(size_bytes) if size_bytes is not None else None,
             db_size_age_s=age(size_at, from_start=False),
             **self._chat_reading(in_window),
+            **self._lead_load_reading(),
             **self._retention_reading(now),
             **self._captions_reading(),
         )
@@ -800,6 +866,28 @@ class Service:
                                "chat_reason": reason}  # fmt: skip
         if tx_invalid:  # HUB_CHAT_TX=on and prompt v2 cannot be used: chat runs on v1
             out["chat_prompt_invalid"] = True
+        return out
+
+    def _lead_load_reading(self) -> dict[str, Any]:
+        """With the lead loads on: today's counts (worker.lead_load_counts; counts only, never an id or
+        a person) and whether HUB_SWEEP_DAYS reaches a loaded lead's old calls. Off: nothing. A failed
+        read is logged and reads as nothing but the switch."""
+        if self.lead_loader is None:
+            return {}
+        out: dict[str, Any] = {
+            "lead_load_on": True,
+            "lead_load_sweep_overlap": self.lead_load_sweep is not None,
+        }
+        try:
+            with self.connect() as conn, transaction(conn):
+                counts = dict(conn.execute("select worker.lead_load_counts()").fetchone()[0] or {})  # type: ignore[index]
+        except psycopg.Error:
+            log.warning("monitor: the lead load figures could not be read")
+            return out
+        out["lead_load_loaded_today"] = int(counts.get("loaded", 0) or 0)
+        out["lead_load_failed_today"] = int(counts.get("failed", 0) or 0)
+        out["lead_load_probe_max"] = int(counts.get("probe_max", 0) or 0)
+        out["lead_load_oldest_queued_s"] = int(counts.get("oldest_queued_s", 0) or 0)
         return out
 
     def _captions_reading(self) -> dict[str, Any]:
@@ -901,6 +989,11 @@ class Service:
             return
         with self.connect() as conn:
             queue.reclaim_expired(conn, max_attempts=self.settings.analysis_max_attempts)
+        if self.lead_loader is not None:
+            # lead loads whose lease passed go back to the queue (or fail after two tries); queued
+            # ones expire after 14 hours. Guarded: a problem here never skips the chat's reclaim
+            self._chat_step("lead load reclaim", self._reclaim_lead_loads,
+                            absent="the lead load functions are not installed")  # fmt: skip
         if self.chat_runner is not None:
             # chat requests whose lease passed fail as worker_lost (never re-queued); queued ones
             # left by a worker that is down expire
@@ -920,9 +1013,11 @@ class Service:
                 "codex_health": self.check_model,
                 "lease_reclaimer": self.reclaim,
                 "monitor": self.read_monitor,
+                "lead_load": self.run_lead_load,
                 "chat": self.run_chat,
             },
             facts_stale=self.facts_stale,
+            lead_load_every_s=self.lead_load_settings.every_s,
         )
 
     # ------------------------------------------------------------ housekeeping
@@ -1117,6 +1212,13 @@ class Service:
             "call list prune", self.prune_call_list, absent="worker.prune_call_list is not installed"
         )
         out["call_list_done"] = int(ticks.get("call_list_done", 0) or 0)
+        # the lead loads' requests (worker.lead_load_reclaim, worker.prune_lead_load), guarded the same
+        # way and run whatever HUB_LEAD_LOAD says (absent: the functions are not installed)
+        loads, out["lead_load_prune"] = self._chat_step(
+            "lead load prune", self.prune_lead_load, absent="the lead load functions are not installed"
+        )
+        out["lead_load_request"] = int(loads.get("lead_load_request", 0) or 0)
+        out["lead_load_keep_days"] = self.lead_load_settings.keep_days
         if out["chat_prune"] == "ok":
             log.info("chat prune: %d requests, %d user days, %d usage days deleted (kept %d days)",
                      out["chat_request"], out["chat_user_day"], out["chat_usage"], keep)  # fmt: skip
@@ -1126,6 +1228,23 @@ class Service:
         """worker.prune_call_list(): deletes the call list's ticks of IST days more than 7 days ago."""
         with transaction(conn):
             row = conn.execute("select worker.prune_call_list()").fetchone()
+        got = None if row is None else row[0]
+        return dict(got) if isinstance(got, dict) else {}
+
+    def _reclaim_lead_loads(self, conn: psycopg.Connection) -> dict[str, Any]:
+        with transaction(conn):
+            row = conn.execute("select worker.lead_load_reclaim(%s)", [LEAD_LOAD_EXPIRE_HOURS]).fetchone()
+        got = None if row is None else row[0]
+        return dict(got) if isinstance(got, dict) else {}
+
+    def prune_lead_load(self, conn: psycopg.Connection) -> dict[str, Any]:
+        """worker.lead_load_reclaim (requests a stopped worker left open expire), then
+        worker.prune_lead_load: finished requests older than HUB_LEAD_LOAD_KEEP_DAYS go, and with them
+        a loaded lead's keep reason (the removal step runs after this one)."""
+        with transaction(conn):
+            conn.execute("select worker.lead_load_reclaim(%s)", [LEAD_LOAD_EXPIRE_HOURS])
+            keep = self.lead_load_settings.keep_days
+            row = conn.execute("select worker.prune_lead_load(%s)", [keep]).fetchone()
         got = None if row is None else row[0]
         return dict(got) if isinstance(got, dict) else {}
 

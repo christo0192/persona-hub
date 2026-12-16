@@ -1781,6 +1781,101 @@ def write_calls_only(
     return touched
 
 
+_LEAD_STORED = "select 1 from worker.lead where lead_id = %s"
+LEAD_ERASED = "select 1 from worker.erasure_suppression where lead_id = %s"
+_CALL_LEADS = "select call_id, lead_id from worker.call where call_id = any(%s)"
+# a loaded lead's India id: added when absent; an existing row (and its working-set flag) is left
+_INDIA_ADD = """
+insert into worker.india_lead_id (lead_id, in_working_set, seen_at) values (%s, false, %s)
+on conflict (lead_id) do nothing
+"""
+
+
+def person_teams(conn: psycopg.Connection) -> tuple[dict[int, int | None], dict[int, str]]:
+    """Each person's team manager and team pod, as a facts run reads them after its teams apply."""
+    manager_of: dict[int, int | None] = {}
+    team_pod_of: dict[int, str] = {}
+    for pid, manager, team_pod in conn.execute(_PERSON_TEAMS).fetchall():
+        manager_of[pid] = manager
+        if team_pod:
+            team_pod_of[pid] = team_pod
+    return manager_of, team_pod_of
+
+
+def lead_owner(
+    conn: psycopg.Connection, row: LeadRow, status_map: StatusMap
+) -> tuple[int | None, int | None]:
+    """(owner, manager) the facts writer would store for `row` now: its own `_lead_values` over the
+    stored owner aliases (`stored_owner_lookup`) and the people's teams."""
+    manager_of, team_pod_of = person_teams(conn)
+    values = _lead_values(row, stored_owner_lookup(conn), manager_of, StatusMapper(status_map), team_pod_of)
+    return values["owner_person_id"], values["manager_person_id"]
+
+
+def store_one_lead(
+    conn: psycopg.Connection,
+    row: LeadRow,
+    calls: list[CallRow],
+    dials: list[CallRow] | None,
+    status_map: StatusMap,
+    settings: FactsSettings,
+    now: datetime,
+    report: FactsReport,
+) -> bool:
+    """Store ONE lead that is not stored, with its whole call history, outside a facts run, in the
+    caller's transaction, with the facts run's own writers (a lead the person asked to load again,
+    sync.lead_load). Returns False, writing nothing but the teams lock, when the lead is stored
+    already or under erasure.
+
+    The teams lock comes first, as in a fixed run, so an admin's team change never runs beside this
+    write (admins only try the lock) and the owner's manager read here is the one stored. Written:
+    the lead row (`_lead_values`, `lead_row_hash`, the run's upsert), its India id (added when absent,
+    outside the working set), its removal record resolved as a facts run resolves it (an analysed record
+    becomes pending for the restore, an unanalysed one is cleared), its calls (`_write_calls` for this
+    lead only; a call id stored under another lead is left to the fixed runs) and, with `dials` (None:
+    the dials are off), its dials with its whole history as the window (`_write_dials`). Nothing of
+    any other lead: never `_write_leads` or `_write_india_ids`, which treat their input as the whole
+    picture and would mark every other lead missing or out of the working set. No activity is read,
+    as for a lead coming back through a fixed run."""
+    lead_id = (row.lead_id or "").strip()
+    if not _LEAD_ID_RE.fullmatch(lead_id):
+        raise ValueError("store_one_lead: the row has no valid lead id")
+    conn.execute(_LOCK_TEAMS)
+    if conn.execute(LEAD_ERASED, [lead_id]).fetchone() or conn.execute(_LEAD_STORED, [lead_id]).fetchone():
+        return False
+    row = replace(row, lead_id=lead_id)
+    one = {lead_id}
+    owner_of = stored_owner_lookup(conn)
+    manager_of, team_pod_of = person_teams(conn)
+    values = _lead_values(row, owner_of, manager_of, StatusMapper(status_map), team_pod_of)
+    conn.execute(_LEAD_UPSERT, [lead_id, *(values[c] for c in LEAD_FACT_COLUMNS), lead_row_hash(values), now])
+    conn.execute(_INDIA_ADD, [lead_id, now])
+    marked = _mark_restore_pending(conn, one)
+    if marked:
+        report.counts["restore_marked_pending"] = marked
+    report.counts["retired_cleared"] = _clear_retired(conn, one)
+    person_ids: dict[str, int] = dict(conn.execute("select email, person_id from worker.person").fetchall())
+    mine = [c for c in _trim_calls(calls) if c.lead_id == lead_id]
+    elsewhere = {
+        cid
+        for chunk in _chunks(sorted({c.call_id for c in mine}), settings.batch_size)
+        for cid, owner in conn.execute(_CALL_LEADS, [list(chunk)]).fetchall()
+        if owner != lead_id
+    }
+    if elsewhere:
+        report.counts["calls_of_other_leads"] = len(elsewhere)
+        mine = [c for c in mine if c.call_id not in elsewhere]
+    _write_calls(conn, mine, one, set(), person_ids, owner_of, settings, report)
+    if dials is not None:
+        own_dials = [d for d in _trim_calls(dials) if d.lead_id == lead_id]
+        _write_dials(
+            conn, own_dials, (now, now), one, one, one, set(), person_ids, owner_of, settings, now, report,
+            read=len(mine) + len(own_dials),
+        )  # fmt: skip
+    report.counts["leads_inserted"] = 1
+    return True
+
+
 # what the calls refresh (sync.calls_refresh) uses of a facts run's read side
 split_kept = _split_kept
 trim_calls = _trim_calls
