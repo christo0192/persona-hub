@@ -262,8 +262,13 @@ def test_an_erased_lead_is_never_read_or_stored(su, worker_url, admin, status_ma
     src = source()
     loader(worker_url, src, status_map).tick()
     assert src.lookups == []
-    # the erasure deleted the request (and the removal record) at once: nothing of the lead is left
-    assert not su.execute("select 1 from private.lead_load_request where request_id = %s", [rid]).fetchone()
+    # the erasure took the id out of the request at once (and deleted the removal record): the request
+    # ends as one of an id never held, and nothing of the lead is left
+    assert su.execute(
+        "select lead_id, held, state, outcome, reason from private.lead_load_request where request_id = %s",
+        [rid],
+    ).fetchone() == (None, False, "done", "not_available", "not_held")
+    assert not su.execute("select 1 from private.lead_retired where lead_id = %s", [LOADED]).fetchone()
     assert not su.execute("select 1 from private.lead where lead_id = %s", [LOADED]).fetchone()
 
 
@@ -379,8 +384,8 @@ def stored_rows(su, lead_id: str) -> dict:
     """The lead's row, calls and India id, column by column (times of the write left out)."""
     lead = su.execute("select to_jsonb(l) - 'synced_at' from private.lead l where l.lead_id = %s",
                       [lead_id]).fetchone()[0]  # fmt: skip
-    calls = [r[0] for r in su.execute("select to_jsonb(c) from private.call c where c.lead_id = %s"
-                                      " order by c.call_id",
+    calls = [r[0] for r in su.execute("select to_jsonb(c) - 'state_changed_at' from private.call c"
+                                      " where c.lead_id = %s order by c.call_id",
                                       [lead_id]).fetchall()]  # fmt: skip
     india = su.execute("select to_jsonb(i) - 'seen_at' from private.india_lead_id i where i.lead_id = %s",
                        [lead_id]).fetchone()[0]  # fmt: skip
