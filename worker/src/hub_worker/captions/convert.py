@@ -17,10 +17,12 @@ In this order, before the text leaves the reader:
    label ("(she/her)") gives no form. The capitalised words before the colon of an "X: text" line
    not taken as a label are forms too. A form or a spoken word holding the replacement character
    U+FFFD matches the name with that character missing or replaced by any one or two letters;
-3. the roles (`roles.decide`); unlabelled speech over 20% of the characters refuses the call;
+3. the roles (`roles.decide`, given each label's share of the labelled characters of the same
+   segments); unlabelled speech over 20% of the characters refuses the call;
 4. the speech is scrubbed of every form, staff labels' forms to [PA_NAME] and all others to [NAME]
-   (the masker's placeholders). Matching is case-insensitive and bounded by letters, so "Asha's",
-   "(Asha)" and "Asha_" lose the name;
+   (the masker's placeholders). The forms of every label on the confirmed staff list are scrubbed
+   to [PA_NAME] in every call, spoken or not (they count apart from the bound on forms). Matching
+   is case-insensitive and bounded by letters, so "Asha's", "(Asha)" and "Asha_" lose the name;
 5. cues are merged into turns: `Speaker <role> [H:MM:SS.mmm]: text`, consecutive cues of one
    speaker joined by one space; a turn closes when the speaker changes, when it spans 60 seconds
    or when it reaches 1,000 characters. Unlabelled cues become `Speaker Unknown` lines;
@@ -32,7 +34,9 @@ In this order, before the text leaves the reader:
    name forms or broken words than a real call has refuse the call (`captions_malformed`).
 
 `convert` never raises: any exception becomes `captions_error` with only its type kept. A refused
-result has no text. `ConvertStats` holds counts and codes only.
+result has no text. `ConvertStats` holds counts and codes only. With `detail=True` (the check
+command only) a result that reached the roles also carries `CallDetail`: the speakers as the roles
+saw them and the label words the name census looks for, in memory only and never in its repr.
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from hub_worker.captions import roles as roles_mod
 from hub_worker.captions.roles import CallPeople, Roster
@@ -114,6 +118,20 @@ class ConvertStats:
     staff: int = 0  # speakers taken for more staff
     bad_timing: int = 0
     error: str | None = None  # the exception type of a `captions_error`
+    listed_staff: int = 0  # speakers on the confirmed staff list, besides the advisor side
+    listed_advisor: bool = False  # a listed person stood in for the absent advisor
+
+
+@dataclass(frozen=True)
+class CallDetail:
+    """What the check command reads of one call besides the counts (memory only): its speakers,
+    and the label words of 3+ letters the scrub treats as name forms (`capital` ones only where
+    written with a capital)."""
+
+    speakers: tuple[roles_mod.Seen, ...] = field(repr=False)
+    words: frozenset[str] = field(repr=False)
+    capital: frozenset[str] = field(repr=False)
+    advisor: int | None = None  # the call's advisor (a person id)
 
 
 @dataclass(frozen=True)
@@ -121,6 +139,7 @@ class Converted:
     text: str = field(repr=False)  # "" when refused
     refused: str | None
     stats: ConvertStats
+    detail: CallDetail | None = field(default=None, repr=False, compare=False)
 
 
 def _fold_char(c: str) -> str:
@@ -172,6 +191,8 @@ class Forms:
     check: set[str] = field(default_factory=set)
     check_capital: set[str] = field(default_factory=set)
     joined: set[str] = field(default_factory=set)
+    # the forms of the call's own labels, before the staff list's were added (the bound counts these)
+    own: int | None = None
 
     def add(self, form: str, placeholder: str, *, table: str = "insensitive") -> None:
         target: dict[str, str] = getattr(self, table)
@@ -187,7 +208,7 @@ class _Matcher:
     """Finds the spans of every form in a text (the scrub; the self-check is `_left`)."""
 
     def __init__(self, forms: Forms) -> None:
-        if len(forms) > MAX_FORMS:
+        if (len(forms) if forms.own is None else forms.own) > MAX_FORMS:
             raise _Malformed
         self.forms = forms
         # one pattern per placeholder and case rule; staff forms first, so a shared form is [PA_NAME]
@@ -349,14 +370,16 @@ def name_forms(
     staff: Iterable[str] = (),
     keep: frozenset[str] = frozenset(),
     suspects: Iterable[str] = (),
+    listed: Sequence[str] = (),
 ) -> Forms:
     """The forms of every label, whatever its kind; `staff` labels' forms become [PA_NAME], all
     others [NAME]. Device, brand, room, month and common words are forms written with a capital
-    only; the words of `NEVER_SCRUBBED` are never forms."""
+    only; the words of `NEVER_SCRUBBED` are never forms. `listed`: the confirmed staff list's
+    labels, whose forms become [PA_NAME] too, outside the bound on forms."""
     staff_set = set(staff)
     forms = Forms()
-    for label in labels:
-        placeholder = "[PA_NAME]" if label in staff_set else "[NAME]"
+
+    def add_label(label: str, placeholder: str) -> None:
         insensitive, capital, exact = _label_forms(label, keep)
         for f in insensitive:
             forms.add(f, placeholder)
@@ -371,10 +394,29 @@ def name_forms(
                 forms.check_capital.add(_letters(f))
         for f in exact:
             forms.add(f, placeholder, table="exact")
+
+    for label in labels:
+        add_label(label, "[PA_NAME]" if label in staff_set else "[NAME]")
     for prefix in suspects:
         for f in _suspect_forms(prefix, keep):
             forms.add(f, "[NAME]")
+    if listed:
+        forms.own = len(forms)
+        for label in listed:
+            add_label(label, "[PA_NAME]")
     return forms
+
+
+def census_words(labels: Iterable[str], keep: frozenset[str] = frozenset()) -> tuple[set[str], set[str]]:
+    """The label words of 3+ letters the scrub treats as name forms: (case-insensitive ones,
+    capital-only ones), folded and lower case, without the words that are never scrubbed."""
+    words: set[str] = set()
+    capital: set[str] = set()
+    for label in labels:
+        insensitive, cap, _ = _label_forms(label, keep)
+        words.update(w for f in insensitive if " " not in f and len(w := _letters(f)) >= 3)
+        capital.update(w for f in cap if len(w := _letters(f)) >= 3)
+    return words - NEVER_SCRUBBED, capital - NEVER_SCRUBBED - words
 
 
 def stamp(seconds: float) -> str:
@@ -421,16 +463,19 @@ def convert(
     *,
     keep: frozenset[str] = frozenset(),
     max_chars: int = 150_000,
+    detail: bool = False,
 ) -> Converted:
     """See the module text. Never raises."""
     try:
-        return _convert(raw, people, roster, keep, max_chars)
+        return _convert(raw, people, roster, keep, max_chars, detail)
     except Exception as exc:  # the type only: a message could hold text of the call
         stats = ConvertStats("error", ERROR, chars_in=len(raw or ""), error=type(exc).__name__)
         return Converted("", ERROR, stats)
 
 
-def _convert(raw: str, people: CallPeople, roster: Roster, keep: frozenset[str], max_chars: int) -> Converted:
+def _convert(
+    raw: str, people: CallPeople, roster: Roster, keep: frozenset[str], max_chars: int, detail: bool = False
+) -> Converted:
     chars_in = len(raw)
     if chars_in > RAW_FACTOR * max_chars:
         return _refused(TOO_LONG, "unknown", chars_in)
@@ -466,13 +511,26 @@ def _convert(raw: str, people: CallPeople, roster: Roster, keep: frozenset[str],
         return _refused(UNLABELLED, fmt, chars_in, speakers=len(labels), **base)
     if len(labels) > MAX_SPEAKERS:
         return _refused(roles_mod.REFUSE_LEAD_AMBIGUOUS, fmt, chars_in, speakers=len(labels), **base)
-    decision = roles_mod.decide(labels, people, roster, keep)
+    # each label's share of the labelled characters, from the same segments the turns are built of
+    chars: dict[str, int] = dict.fromkeys(labels, 0)
+    for s in segments:
+        if s.label is not None:
+            chars[s.label] += len(s.text)
+    labelled = sum(chars.values()) or 1
+    shares = {label: n / labelled for label, n in chars.items()}
+    decision = roles_mod.decide(labels, people, roster, keep, shares=shares)
     base.update(speakers=decision.speakers, owner_fallback=decision.owner_fallback,
-                weak_advisor=decision.weak_advisor, staff=decision.staff)  # fmt: skip
+                weak_advisor=decision.weak_advisor, staff=decision.staff,
+                listed_staff=decision.listed_staff, listed_advisor=decision.listed_advisor)  # fmt: skip
+    seen: CallDetail | None = None
+    if detail:
+        words, capital = census_words(labels, keep)
+        seen = CallDetail(roles_mod.speakers_seen(labels, people, roster, keep, shares),
+                          frozenset(words), frozenset(capital), people.advisor_id)  # fmt: skip
     if decision.refused is not None:
-        return _refused(decision.refused, fmt, chars_in, **base)
+        return replace(_refused(decision.refused, fmt, chars_in, **base), detail=seen)
     staff = [label for label, role in decision.roles.items() if role != roles_mod.LEAD]
-    forms = name_forms(labels, staff, keep, parsed.suspects)
+    forms = name_forms(labels, staff, keep, parsed.suspects, roster.staff.label_texts())
     try:
         matcher = _Matcher(forms)
         scrubbed = 0
@@ -487,11 +545,12 @@ def _convert(raw: str, people: CallPeople, roster: Roster, keep: frozenset[str],
         # two self-checks: the scrub's own matching, and the independent letters-only pass
         left = bool(matcher.spans(out)) or _left(out, forms)
     except _Malformed:
-        return _refused(MALFORMED, fmt, chars_in, **base)
+        return replace(_refused(MALFORMED, fmt, chars_in, **base), detail=seen)
     if left:
-        return _refused(NAME_LEFT, fmt, chars_in, names_scrubbed=scrubbed, **base)
+        return replace(_refused(NAME_LEFT, fmt, chars_in, names_scrubbed=scrubbed, **base), detail=seen)
     if len(out) > max_chars:
-        return _refused(TOO_LONG, fmt, chars_in, names_scrubbed=scrubbed, turns=len(lines), **base)
+        refused = _refused(TOO_LONG, fmt, chars_in, names_scrubbed=scrubbed, turns=len(lines), **base)
+        return replace(refused, detail=seen)
     stats = ConvertStats(fmt, None, turns=len(lines), names_scrubbed=scrubbed, chars_in=chars_in,
                          chars_out=len(out), **base)  # type: ignore[arg-type]  # fmt: skip
-    return Converted(out, None, stats)
+    return Converted(out, None, stats, seen)

@@ -78,7 +78,7 @@ from hub_worker.app_export import AppTableExport
 from hub_worker.archive.mirror import run_archive_mirror
 from hub_worker.archive.restore import restore_pending
 from hub_worker.archive.writer import ArchiveTables
-from hub_worker.captions.reader import CaptionReader, DbPeople
+from hub_worker.captions.reader import CaptionReader, DbPeople, staff_file
 from hub_worker.captions.settings import load_caption_settings
 from hub_worker.chat.handoff import TxHandoff
 from hub_worker.chat.prompt import ChatPrompt
@@ -344,7 +344,7 @@ class Service:
         # caption reader; the detect poll and the sweep read the source itself (no text)
         self.caption_settings = load_caption_settings(env)
         self._mask_keep: frozenset[str] | None = None
-        self.people = DbPeople(self.connect, self._keep_words)
+        self.people = DbPeople(self.connect, self._keep_words, staff_file(settings.private_dir))
         self.captions = self.caption_reader(sources.transcripts)
         # the lead chat's call transcripts (HUB_CHAT and HUB_CHAT_TX on): the store's functions and
         # the analysis hand-off; off, the job runner runs exactly as before (no hand-off)

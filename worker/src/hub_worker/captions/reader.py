@@ -18,22 +18,38 @@ roster (people and aliases) once until `invalidate` (after each facts run). When
 read, or the roster is empty, every caption text of that fetch is `captions_error` (retried),
 never converted without the staff names.
 
+The confirmed staff list (`roles.StaffList`), when there is one, is the file `captions/staff.json`
+in the private directory, written by the owner, never in the image or the repository:
+
+    {"version": 1, "people": [{"labels": ["Display Name", "name@example.org"], "takes_calls": true}]}
+
+It is read with the roster, kept in the same cache and dropped by the same `invalidate`. No file:
+the decisions are exactly those without a list. A file that cannot be used (unreadable, not that
+shape, over `roles.STAFF_MAX_BYTES`, more than `STAFF_MAX_PEOPLE` people or `STAFF_MAX_LABELS`
+labels for one person): the decisions are those without a list, and one warning names the error
+type, never the content. Its labels are never logged, stored or printed; counts are.
+
 Logs: one line per fetch with caption keys, counts and codes only. Nothing raised here carries
 text: a failure while reading the people is caught and only its type logged.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 import psycopg
 
 from hub_worker.captions import convert as conv
+from hub_worker.captions import roles as roles_mod
 from hub_worker.captions.ids import is_caption_id
-from hub_worker.captions.roles import CallPeople, Person, Roster
+from hub_worker.captions.roles import CallPeople, Person, Roster, StaffList
 from hub_worker.captions.settings import CaptionSettings
 from hub_worker.db.connection import transaction
 from hub_worker.logs import get_logger
@@ -63,12 +79,84 @@ _PEOPLE = "select p.person_id, p.email, p.name, p.pa_name, p.is_active from work
 _ALIASES = "select a.person_id, a.alias from worker.owner_alias a where a.source <> 'sf_owner_id'"
 
 
-class DbPeople:
-    """The people of the database: the roster cached until `invalidate`, the call rows per fetch."""
+def staff_file(private_dir: str | os.PathLike[str]) -> Path:
+    """Where the confirmed staff list lives in the private directory."""
+    return Path(private_dir) / "captions" / "staff.json"
 
-    def __init__(self, connect: Callable[[], psycopg.Connection], keep: Callable[[], frozenset[str]]) -> None:
+
+class StaffListTooLarge(ValueError):
+    """The staff list file is over its bounds (bytes, people or labels)."""
+
+
+class StaffListMalformed(ValueError):
+    """The staff list file is not of the expected shape."""
+
+
+def _staff_people(doc: Any) -> list[tuple[list[str], bool]]:
+    """The people of a parsed staff list: strict shape, bounded. Raises without any content."""
+    if not isinstance(doc, dict) or set(doc) - {"version", "people"}:
+        raise StaffListMalformed
+    version, people = doc.get("version"), doc.get("people")
+    if type(version) is not int or version != 1 or not isinstance(people, list):
+        raise StaffListMalformed
+    if len(people) > roles_mod.STAFF_MAX_PEOPLE:
+        raise StaffListTooLarge
+    out: list[tuple[list[str], bool]] = []
+    for p in people:
+        if not isinstance(p, dict) or "labels" not in p or set(p) - {"labels", "takes_calls"}:
+            raise StaffListMalformed
+        labels, takes = p["labels"], p.get("takes_calls", False)
+        if not isinstance(labels, list) or not all(isinstance(x, str) for x in labels):
+            raise StaffListMalformed
+        if not isinstance(takes, bool):
+            raise StaffListMalformed
+        if len(labels) > roles_mod.STAFF_MAX_LABELS:
+            raise StaffListTooLarge
+        out.append((labels, takes))
+    return out
+
+
+def read_staff(path: Path | None, keep: frozenset[str] = frozenset()) -> StaffList:
+    """The staff list at `path` (module text). Never raises: no file gives an empty list in state
+    `none`; a file that cannot be used gives an empty list in state `unusable` and one warning
+    with the error type only."""
+    if path is None:
+        return StaffList()
+    try:
+        try:
+            size = os.stat(path).st_size
+        except FileNotFoundError:
+            return StaffList()
+        if size > roles_mod.STAFF_MAX_BYTES:
+            raise StaffListTooLarge
+        with open(path, "rb") as f:
+            data = f.read(roles_mod.STAFF_MAX_BYTES + 1)
+        if len(data) > roles_mod.STAFF_MAX_BYTES:
+            raise StaffListTooLarge
+        staff = StaffList(_staff_people(json.loads(data.decode("utf-8-sig"))), keep, state="read")
+        del data
+    except Exception as exc:  # the type only: a message could quote the file
+        log.warning("caption reader: the staff list cannot be used (%s); roles are decided without it",
+                    type(exc).__name__)  # fmt: skip
+        return StaffList(state="unusable", error=type(exc).__name__)
+    log.info("caption reader: staff list read: %d people, %d labels in use, %d ignored",
+             staff.people, staff.labels, staff.ignored)  # fmt: skip
+    return staff
+
+
+class DbPeople:
+    """The people of the database: the roster cached until `invalidate`, the call rows per fetch.
+    `staff_path`: the confirmed staff list's file, read with the roster (module text)."""
+
+    def __init__(
+        self,
+        connect: Callable[[], psycopg.Connection],
+        keep: Callable[[], frozenset[str]],
+        staff_path: Path | None = None,
+    ) -> None:
         self._connect = connect
         self._keep = keep
+        self._staff_path = staff_path
         self._lock = threading.Lock()
         self._roster: Roster | None = None
 
@@ -89,12 +177,14 @@ class DbPeople:
                     names.setdefault(int(pid), []).append(str(alias))
                 emails = {int(r[0]): r[1] for r in people}
                 active = {int(r[0]): bool(r[4]) for r in people}
+                keep = self._keep()
                 self._roster = Roster(
                     (
                         Person(pid, emails.get(pid), tuple(n), active.get(pid, False))
                         for pid, n in names.items()
                     ),
-                    self._keep(),
+                    keep,
+                    staff=read_staff(self._staff_path, keep),
                 )
             return self._roster
 
@@ -105,6 +195,15 @@ class DbPeople:
             str(cid): CallPeople(None if pa is None else int(pa), None if owner is None else int(owner))
             for cid, pa, owner in rows
         }
+
+
+@dataclass(frozen=True)
+class CaptionReport:
+    """One caption text the reader converted: its key, counts and (the check command) detail."""
+
+    key: TranscriptKey
+    stats: conv.ConvertStats
+    detail: conv.CallDetail | None = field(default=None, repr=False)
 
 
 def _pair(k: TranscriptKey) -> Pair:
@@ -170,7 +269,15 @@ class CaptionReader:
     def fetch_text_report(
         self, keys: Sequence[TranscriptKey], **kw: Any
     ) -> tuple[dict[Pair, TranscriptText], list[conv.ConvertStats]]:
-        """`fetch_text`, and the counts of each caption text converted (the check command)."""
+        """`fetch_text`, and the counts of each caption text converted."""
+        texts, reports = self.fetch_text_checked(keys, detail=False, **kw)
+        return texts, [r.stats for r in reports]
+
+    def fetch_text_checked(
+        self, keys: Sequence[TranscriptKey], *, detail: bool = True, **kw: Any
+    ) -> tuple[dict[Pair, TranscriptText], list[CaptionReport]]:
+        """`fetch_text`, and per caption text converted its key, counts and (with `detail`) what
+        the check command reads of it (`convert.CallDetail`, memory only)."""
         caption = [k for k in keys if is_caption_id(k.transcript_id)]
         if not caption:
             return self._source.fetch_text(keys, **kw), []
@@ -182,8 +289,8 @@ class CaptionReader:
             log.info("caption reader: %d caption keys not read (captions not on)", len(caption))
             return out, []
         texts = self._source.fetch_text(keys, **kw)
-        stats = self._read(caption, texts)
-        return texts, stats
+        reports = self._read(caption, texts, detail=detail)
+        return texts, reports
 
     def _fetch_text_ahead(self, keys: Sequence[TranscriptKey], **kw: Any) -> AheadFetch | None:
         ahead = self._source.fetch_text_ahead
@@ -209,8 +316,8 @@ class CaptionReader:
         return AheadFetch(texts, result.dry_run_bytes, result.bytes_counted)
 
     def _read(
-        self, caption: Sequence[TranscriptKey], texts: dict[Pair, TranscriptText]
-    ) -> list[conv.ConvertStats]:
+        self, caption: Sequence[TranscriptKey], texts: dict[Pair, TranscriptText], *, detail: bool = False
+    ) -> list[CaptionReport]:
         """Convert, in place, the caption texts `texts` holds (module text)."""
         present = [k for k in caption if _pair(k) in texts]
         if not present:
@@ -231,17 +338,19 @@ class CaptionReader:
             return []
         codes: Counter[str] = Counter()
         stats: list[conv.ConvertStats] = []
+        reports: list[CaptionReport] = []
         for k in present:
             raw = texts.pop(_pair(k))
             hubspot_id = raw.hubspot_id
             result = conv.convert(
                 raw.text, people.get(k.call_id, CallPeople(None, None)), roster, keep=keep,
-                max_chars=self.settings.max_chars,
+                max_chars=self.settings.max_chars, detail=detail,
             )  # fmt: skip
             del raw  # the raw caption text is dropped here
             texts[_pair(k)] = TranscriptText(k.call_id, k.transcript_id, hubspot_id, result.text,
                                              refused=result.refused)  # fmt: skip
             stats.append(result.stats)
+            reports.append(CaptionReport(k, result.stats, result.detail))
             if result.refused is not None:
                 codes[result.refused] += 1
             elif result.stats.fmt == "plain":
@@ -259,4 +368,8 @@ class CaptionReader:
             sum(s.names_scrubbed for s in stats), sum(s.chars_in for s in stats) // 1000,
             sum(s.chars_out for s in stats) // 1000,
         )  # fmt: skip
-        return stats
+        listed = sum(1 for s in stats if s.listed_staff or s.listed_advisor)
+        if listed:
+            log.info("caption reader: %d caption texts with a listed staff member (%d of them standing in)",
+                     listed, sum(1 for s in stats if s.listed_advisor))  # fmt: skip
+        return reports

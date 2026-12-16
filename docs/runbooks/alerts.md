@@ -297,17 +297,59 @@ already written stay (they are ordinary call analyses).
 
 #### The check command and the rollout
 
-`hub-run python -m hub_worker.captions --check --days 14 --limit 40` reads (one detect, dry run first,
-counted on the day account's transcripts allowance; one bounded fetch) the newest caption rows,
-converts and masks them in memory and prints counts only: formats, the outcome per code, fallbacks
-to another staff member, speakers per call, unlabelled-speech bands, converted sizes, turns, names
-scrubbed, masking gate passes and refusals. It works in any mode and records nothing.
-`--write-masked 5` also writes five masked converted texts to the private directory
-(`gate/captions-check/masked/`) for a person to read for names left; delete them afterwards.
+`hub-run python -m hub_worker.captions --check` (default `--days 60 --limit 500`, limit at most
+1000) measures the caption calls the worker would really queue: one detect (dry run first, counted
+on the day account's transcripts allowance), one caption row per call, then the poller's own
+decision, read only. Rows it would not queue are printed by reason (`unknown_lead`,
+`call_not_loaded`, `superseded`, `after_sale`, `lead_not_qualified`, `duplicate_caption_row`, ...);
+the rest are eligible, all read when they are no more than the limit, else an even spread over
+the window. Texts are fetched in slices of at most 7 days and 50 calls, each dry run first and kept
+inside the allowance above the poll reserve; when a slice does not fit, the check stops and prints
+how many calls were not read. Each slice is converted, masked and counted, then dropped. It prints
+counts and codes only: the outcome per code, the line `ROLES UNCLEAR (advisor_not_found +
+advisor_ambiguous + advisor_weak + lead_ambiguous): N of M read = P%` (and the same with
+`single_speaker` and `lead_not_found` added), the staff list's counts, roles, sizes, the masking gate
+and a names census: label words and staff name words left in the masked texts that passed the gate,
+found by an independent letter-by-letter pass. It works in any mode and records nothing.
+
+- `--write-masked N` (at most 50) writes masked texts to the private directory
+  (`gate/captions-check/masked/`): those with a census hit first (`a-flagged-*.txt`, each hit printed
+  as file and line, never the word), then a spread of clean ones (`b-clean-*.txt`). A person reads
+  them on the machine for names left (the census cannot see a name that is only spoken and is no
+  label and no staff name); delete them afterwards.
+- `--suggest-staff` writes `gate/captions-check/staff-candidates.csv`: named labels not on the staff
+  list heard in calls of 3 or more different leads and never as those calls' advisor, with how many
+  leads, calls, advisors, calls with the advisor present, the median share of speech and whether
+  the label is on the roster. Only the count is printed. Delete the file once read.
+
+Both files are readable by the owner only. Never copy them off the machine.
+
+**The staff list** (`captions/staff.json` in the private directory, optional). People who work for
+the company but are not on the roster (a curriculum lead, a trainee, a shared team account) and
+join calls often make the roles unclear. The owner confirms each person from the candidates and
+writes:
+
+```json
+{"version": 1, "people": [{"labels": ["Display Name", "name@example.org"], "takes_calls": false}]}
+```
+
+A label is matched only when it normalises exactly to a listed one (word order, case, accents and a
+bracketed part do not matter; a first name alone never matches). A listed speaker is always staff
+(`Sales Rep - n`, its name scrubbed as staff in every caption text), never the lead. `takes_calls`
+(default false) lets that one person be the advisor side of a call whose advisor and lead owner are
+both absent, only when the lead is a clearly different two-word name who speaks at least 10%. Each
+label needs two words of 3+ letters or must be an email; other entries are ignored and counted. The
+file is read with the roster after every facts run. No file: decisions exactly as without it. A file
+that cannot be used (not that shape, over 64 KB, more than 100 people or 6 labels for one person):
+decisions as without it and one warning `the staff list cannot be used (<error type>)`. Keep it off
+the image and out of git; to drop it, delete the file (it is gone after the next facts run). After
+adding people, requeue `captions_lead_ambiguous` and `captions_advisor_not_found`.
 
 1. Deploy with the mode off. Expect `captions_unread` at once (it is the real backlog).
-2. Run the check over 14 days, then 60 days (`--days 60 --limit 80`). More than a third refused:
-   fix the rules first. Read the masked samples.
+2. Run `--check --suggest-staff`. The owner confirms the people in the candidates file; put the
+   staff list on the volume. Run `--check --write-masked 20`: the census must be 0 and the read
+   files clean, and the ROLES UNCLEAR share acceptable. More than a third refused: fix the rules
+   first.
 3. `HUB_CAPTIONS_MODE=dry_run` for 2 to 3 days: the poll log and the sweep row show the counts; no row
    is recorded.
 4. `HUB_CAPTIONS_MODE=on` with `HUB_CAPTIONS_CATCHUP_PER_NIGHT=40` and, for the catch-up fortnight,

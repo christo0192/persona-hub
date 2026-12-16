@@ -60,6 +60,9 @@ processing times, then the newest wins (`captions.ids.rank`). The analysis jobs 
 are read only when one of them has a caption row, so the real-id flow reads exactly what it did.
 The 5-minute poll records caption rows of its window uncapped; the sweep records older ones not
 seen yet, newest source call time first, at most HUB_CAPTIONS_CATCHUP_PER_NIGHT a night.
+
+`would_queue` answers, read only, which detected rows a poll would queue now and why the others
+would not be: the same cleaning, facts and `decide`, nothing written (the caption check command).
 """
 
 from __future__ import annotations
@@ -369,7 +372,14 @@ update worker.call
 """
 
 
-def _load_facts(conn: psycopg.Connection, rows: Sequence[SeenRow], settings: PollerSettings) -> Facts:
+def _load_facts(
+    conn: psycopg.Connection,
+    rows: Sequence[SeenRow],
+    settings: PollerSettings,
+    unrecorded: Sequence[SeenRow] = (),
+) -> Facts:
+    """The facts for `rows`. `unrecorded` (`would_queue` only): rows not in transcript_seen, ranked
+    among a call's rows as if they had been recorded."""
     lead_ids = sorted({r.hubspot_id for r in rows if r.hubspot_id and _LEAD_ID_RE.fullmatch(r.hubspot_id)})
     call_ids = sorted({r.call_id for r in rows})
     facts = Facts()
@@ -420,6 +430,14 @@ def _load_facts(conn: psycopg.Connection, rows: Sequence[SeenRow], settings: Pol
         rank = caption_rank(transcript_id, processed)
         if call_id not in best or rank > best[call_id]:
             best[call_id] = rank
+    for r in unrecorded:
+        if is_caption_id(r.transcript_id):
+            with_captions.add(r.call_id)
+        if not _completed(r.transcript_status):
+            continue
+        rank = caption_rank(r.transcript_id, r.processing_timestamp)
+        if r.call_id not in best or rank > best[r.call_id]:
+            best[r.call_id] = rank
     facts.current = {call_id: (call_id, rank[2]) for call_id, rank in best.items()}
     if with_captions:
         # only calls with a caption row: whether a caption read of theirs is done or running
@@ -736,6 +754,61 @@ def poll(
             captions_note,
         )
     return report
+
+
+@dataclass
+class QueueCheck:
+    """What the poller would do with detected rows: the rows it would queue (in the cleaned order)
+    and the others counted by the decision's reason (`rejected`: a key the table cannot hold).
+    `short`: of the queued, calls not longer than `PollerSettings.qualify_ms` (or of unknown
+    length). Counts and keys only."""
+
+    queued: list[TranscriptRow] = field(default_factory=list)
+    left_out: Counter[str] = field(default_factory=Counter)
+    short: int = 0
+
+
+def would_queue(
+    conn: psycopg.Connection,
+    rows: Sequence[TranscriptRow],
+    now: datetime,
+    settings: PollerSettings | None = None,
+    *,
+    context: Sequence[TranscriptRow] = (),
+    timeouts: Timeouts = DEFAULT_TIMEOUTS,
+) -> QueueCheck:
+    """Which of `rows` the poller would queue now, read only: the rows cleaned as a poll cleans
+    them, taken as first seen `now`, decided with the poller's own `_load_facts` and `decide` in one
+    read-only transaction (so the check command and the queue cannot drift). `context`: other
+    detected rows of the same calls (a real transcript, say), ranked with them but not reported.
+    Nothing is recorded, queued or changed."""
+    settings = settings or PollerSettings()
+    cleaned, rejected = _clean(rows)
+    others, _ = _clean(context)
+
+    def as_seen(r: TranscriptRow) -> SeenRow:
+        return SeenRow(r.call_id, r.transcript_id, r.hubspot_id, r.processing_timestamp, now, "pending_lead",
+                       "new", r.status)  # fmt: skip
+
+    seen = [as_seen(r) for r in cleaned]
+    result = QueueCheck()
+    if rejected:
+        result.left_out["rejected"] += rejected
+    if not seen:
+        return result
+    with transaction(conn, timeouts):
+        conn.execute("set transaction read only")
+        facts = _load_facts(conn, seen, settings, unrecorded=[*seen, *(as_seen(r) for r in others)])
+    for row, s in zip(cleaned, seen, strict=True):
+        decision = decide(s, facts, now, settings)
+        if decision.state != "job_created":
+            result.left_out[decision.reason or decision.state] += 1
+            continue
+        result.queued.append(row)
+        duration = facts.calls[row.call_id].duration_ms
+        if duration is None or duration <= settings.qualify_ms:
+            result.short += 1
+    return result
 
 
 def recheck_open(
