@@ -6,8 +6,8 @@ States of a seen row (the five the schema allows):
   after every facts sync; closed after 48 hours (`not_india_or_unknown`, `lead_not_loaded`,
   `call_not_loaded`). With HUB_FACTS_CALLS_KEEP=talked an unanswered dial has no call row, so a
   transcript of one waits here as `call_not_loaded` and closes after the 48 hours: no job, no
-  query to the source (the re-check reads the database only), at most one retry counted per facts
-  run. `PollReport.waiting_for_call` and `closed_call_not_loaded` count them. A row of a lead
+  query to the source (the re-check reads the database only), no write until its decision changes.
+  `PollReport.waiting_for_call` and `closed_call_not_loaded` count them. A row of a lead
   that was removed with its analysis and stored again waits as `restore_pending` while its
   restore is pending (hub_worker.archive.restore), never closed by the 48 hours meanwhile: the
   restore resolves it (at the latest after HUB_RESTORE_WAIT_HOURS), so a new call is never
@@ -24,6 +24,12 @@ Every detected row is recorded before the watermark moves, in the same transacti
 watermark only moves forward, so advancing it never drops a row (B2a). Evaluating a row is a pure
 function of the row, the facts in the database and the time, so polling the same data twice
 changes nothing.
+
+An open row is written only when its decision (state or reason) differs from the one it holds, by
+the poll and by every re-check alike: most open rows stay as they are from one pass to the next,
+and rewriting them would only grow the table and its indexes. So no pass counts its re-checks: the
+column `retries` is no longer written (new rows hold 0, older rows the count they had) and nothing
+reads it. How long a row has waited is its `first_seen_at`, which the time-outs use.
 
 The 5-minute poll records every row it detects (a new lead's first call must not wait for the
 night). The nightly sweep (`sweep=True`, HUB_SWEEP_DAYS of partitions) records only the rows that
@@ -102,7 +108,7 @@ _BATCH = 1000
 # ids a sweep looks up in one statement (an array parameter against a primary key)
 _LOOKUP_BATCH = 5000
 # recheck_open: open rows per transaction (each batch its own short transaction, a heartbeat
-# between batches and after each written batch of rows); 0 re-checks every open row in one
+# between batches and after each `_WRITE_BATCH` rows decided); 0 re-checks every open row in one
 # transaction, as before
 RECHECK_BATCH = 2000
 # A re-check batch whose transaction ends in a lock conflict with another writer (the poll writes
@@ -328,23 +334,22 @@ select distinct c.lead_id
 """
 
 # The decisions of up to `_WRITE_BATCH` rows in one statement: for each row its new state and
-# reason, whether it closes now (final, not a job: closed_at kept if set, else the decision time;
-# any other decision clears closed_at) and the retry it counts (0 or 1). Like the row-by-row update
-# it replaced, it has no guard on the state it read: it writes the decision whatever the row holds
-# by then, and retries and closed_at are taken from the row as it is when written. Keys are
-# primary keys of rows read in the same transaction, so each appears once.
+# reason, and whether it closes now (final, not a job: closed_at kept if set, else the decision time;
+# any other decision clears closed_at). Only rows whose decision changed are handed to it. Like the
+# row-by-row update it replaced, it has no guard on the state it read: it writes the decision
+# whatever the row holds by then, and closed_at is taken from the row as it is when written. Keys
+# are primary keys of rows read in the same transaction, so each appears once.
 _UPDATE_SEEN = """
 update worker.transcript_seen s
    set state = u.state, reason = u.reason,
-       closed_at = case when u.closing then coalesce(s.closed_at, %s::timestamptz) end,
-       retries = s.retries + u.retry
-  from unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::boolean[], %s::integer[])
-       as u (call_id, transcript_id, state, reason, closing, retry)
+       closed_at = case when u.closing then coalesce(s.closed_at, %s::timestamptz) end
+  from unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::boolean[])
+       as u (call_id, transcript_id, state, reason, closing)
  where s.call_id = u.call_id and s.transcript_id = u.transcript_id
 """
 
-# rows of one evaluation decided and written together (one _UPDATE_SEEN and at most one
-# _CALL_NO_TRANSCRIPT each, then a heartbeat)
+# rows of one evaluation decided together, their changes written together (at most one _UPDATE_SEEN
+# and one _CALL_NO_TRANSCRIPT each, then a heartbeat)
 _WRITE_BATCH = 2000
 
 # The sweep's lookups: which of the detected lead ids are loaded India leads, and which of the
@@ -460,14 +465,14 @@ def _evaluate_open(
     settings: PollerSettings,
     report: PollReport,
     *,
-    count_retry: bool,
     keys: Sequence[tuple[str, str]] | None = None,
     beat: Callable[[], None] | None = None,
 ) -> None:
-    """Decide every open row (`keys`: only those of them, still open).
+    """Decide every open row (`keys`: only those of them, still open) and write those whose decision
+    changed. `report` counts the decisions, so a row left as it is still counts as open.
 
     `_WRITE_BATCH` rows at a time: each row's decision is made in memory and its job created at
-    once (in row order, as before), then the batch's row updates are written in one statement and
+    once (in row order, as before), then the batch's changed rows are written in one statement and
     the calls of rows closed for their transcript status in one more, then `beat` (the loop's
     heartbeat). The statements per batch do not grow with its rows. Writing a batch's call updates
     after its jobs leaves the same calls as writing them row by row: a new job gives its call a
@@ -486,7 +491,7 @@ def _evaluate_open(
     facts = _load_facts(conn, rows, settings)
     for start in range(0, len(rows), _WRITE_BATCH):
         no_transcript: list[str] = []
-        updates: list[tuple[str, str, str, str | None, bool, int]] = []
+        updates: list[tuple[str, str, str, str | None, bool]] = []
         for row in rows[start : start + _WRITE_BATCH]:
             decision = decide(row, facts, now, settings)
             if decision.state == "job_created":
@@ -507,9 +512,7 @@ def _evaluate_open(
                 and decision.reason.startswith("transcript_status_")
             ):
                 no_transcript.append(row.call_id)
-            changed = (decision.state, decision.reason) != (row.state, row.reason)
-            retry = count_retry and not decision.final
-            if changed or retry:
+            if (decision.state, decision.reason) != (row.state, row.reason):
                 updates.append(
                     (
                         row.call_id,
@@ -517,10 +520,8 @@ def _evaluate_open(
                         decision.state,
                         decision.reason,
                         decision.final and decision.state != "job_created",
-                        1 if retry else 0,
                     )
                 )
-            if changed:
                 report.changes[decision.state] += 1
             if not decision.final:
                 report.still_open += 1
@@ -719,7 +720,7 @@ def poll(
 
     with transaction(conn, timeouts):
         report.new_rows, report.captions_recorded = _record(conn, rows, now)
-        _evaluate_open(conn, now, settings, report, count_retry=False)
+        _evaluate_open(conn, now, settings, report)
         if not sweep:
             stamps = [r.processing_timestamp for r in stamped if r.processing_timestamp is not None]
             if stamps:
@@ -820,14 +821,14 @@ def recheck_open(
     beat: Callable[[], None] | None = None,
     batch_size: int = RECHECK_BATCH,
 ) -> PollReport:
-    """Re-check every pending and waiting row; run after each facts sync. Rows that stay open
-    count one more retry.
+    """Re-check every pending and waiting row; run after each facts sync. A row whose
+    decision is unchanged is not written (module text).
 
     In batches of `batch_size` rows, each its own short transaction, with `beat` (the loop's
-    heartbeat) between them and after each `_WRITE_BATCH` rows written: the open rows are listed
+    heartbeat) between them and after each `_WRITE_BATCH` rows decided: the open rows are listed
     once, with the time every decision uses, and each batch decides those of its rows that are
     still open. A row's decision depends only on its own lead's and call's facts, which no
-    decision changes, so the rows, counts and retries are those of one transaction over every row
+    decision changes, so the rows and counts are those of one transaction over every row
     (`batch_size` 0). A batch that meets a lock conflict (the poll writes the same rows and jobs)
     is tried once more, then skipped and counted in `batches_skipped` (`_run_batch`)."""
     settings = settings or PollerSettings()
@@ -838,7 +839,7 @@ def recheck_open(
             at = now or conn.execute("select now()").fetchone()[0]  # type: ignore[index]
             keys = [(r[0], r[1]) for r in conn.execute(_OPEN_KEYS).fetchall()]
             size[0] = len(keys)
-            _evaluate_open(conn, at, settings, part, count_retry=True, keys=keys, beat=beat)
+            _evaluate_open(conn, at, settings, part, keys=keys, beat=beat)
 
         _run_batch(conn, timeouts, report, every_row, "re-check")
         return report
@@ -848,7 +849,7 @@ def recheck_open(
     for i in range(0, len(keys), batch_size):
         if beat is not None:
             beat()
-        batch = _batch_of(conn, now, settings, keys[i : i + batch_size], True, beat)
+        batch = _batch_of(conn, now, settings, keys[i : i + batch_size], beat)
         _run_batch(conn, timeouts, report, batch, "re-check")
     if beat is not None:
         beat()
@@ -860,12 +861,11 @@ def _batch_of(
     now: datetime,
     settings: PollerSettings,
     keys: Sequence[tuple[str, str]],
-    count_retry: bool,
     beat: Callable[[], None] | None,
 ) -> Callable[[PollReport, list[int]], None]:
     def work(part: PollReport, size: list[int]) -> None:
         size[0] = len(keys)
-        _evaluate_open(conn, now, settings, part, count_retry=count_retry, keys=keys, beat=beat)
+        _evaluate_open(conn, now, settings, part, keys=keys, beat=beat)
 
     return work
 
@@ -930,10 +930,9 @@ def recheck_leads(
     """Re-decide the open rows of the given leads at once, after their calls were written outside
     a facts run (sync.calls_refresh). By lead, not by call: a newly stored call over the
     qualifying length qualifies the lead, so its other waiting rows become jobs too. The same
-    decision the poll makes, with no retry counted (retries count re-checks after facts runs). In
-    batches of `batch_size` rows, each its own short transaction, with `beat` between them and
-    after each `_WRITE_BATCH` rows written; a batch that meets a lock conflict is tried once more,
-    then skipped (`_run_batch`)."""
+    decision the poll makes. In batches of `batch_size` rows, each its own short transaction, with
+    `beat` between them and after each `_WRITE_BATCH` rows decided; a batch that meets a lock
+    conflict is tried once more, then skipped (`_run_batch`)."""
     settings = settings or PollerSettings()
     report = PollReport()
     leads = sorted({i for i in lead_ids if i})
@@ -946,7 +945,7 @@ def recheck_leads(
     for i in range(0, len(keys), step):
         if beat is not None:
             beat()
-        _run_batch(conn, timeouts, report, _batch_of(conn, now, settings, keys[i : i + step], False, beat),
+        _run_batch(conn, timeouts, report, _batch_of(conn, now, settings, keys[i : i + step], beat),
                    "calls refresh re-check")  # fmt: skip
     return report
 

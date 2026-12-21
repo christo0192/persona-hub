@@ -764,10 +764,12 @@ def test_a_transcript_of_a_dial_that_was_not_kept_waits_counted_then_closes(wcon
     assert (report.new_rows, report.jobs_created, report.waiting_for_call) == (1, 0, 1)
     state, reason = su.execute("select state, reason from private.transcript_seen").fetchone()
     assert (state, reason) == ("pending_lead", "call_not_loaded")
-    for n in range(1, 4):  # an hourly facts sync re-checks it: one retry each, nothing else
+    version = "select ctid::text, xmin::text from private.transcript_seen"
+    before = su.execute(version).fetchone()
+    for n in range(1, 4):  # an hourly facts sync re-checks it: counted, not written
         again = poller.recheck_open(wconn, now=NOW + n * timedelta(hours=1))
         assert again.waiting_for_call == 1 and again.jobs_created == 0
-    assert su.execute("select retries from private.transcript_seen").fetchone()[0] == 3
+    assert su.execute(version).fetchone() == before
     closing = poller.recheck_open(wconn, now=NOW + timedelta(hours=48))
     assert (closing.closed_call_not_loaded, closing.waiting_for_call) == (1, 0)
     assert su.execute("select state, reason from private.transcript_seen").fetchone() == (
