@@ -32,8 +32,7 @@ S = PollerSettings()
 _ROW_UPDATE_SEEN = """
 update worker.transcript_seen
    set state = %s, reason = %s,
-       closed_at = case when %s then coalesce(closed_at, %s) end,
-       retries = retries + %s
+       closed_at = case when %s then coalesce(closed_at, %s) end
  where call_id = %s and transcript_id = %s
 """
 
@@ -44,7 +43,7 @@ update worker.call
 """
 
 
-def row_by_row(conn, now, settings, report, *, count_retry, keys=None, beat=None) -> None:
+def row_by_row(conn, now, settings, report, *, keys=None, beat=None) -> None:
     if keys is None:
         rows = [poller.SeenRow(*r) for r in conn.execute(poller._OPEN_ROWS).fetchall()]
     else:
@@ -77,9 +76,7 @@ def row_by_row(conn, now, settings, report, *, count_retry, keys=None, beat=None
             and decision.reason.startswith("transcript_status_")
         ):
             conn.execute(_ROW_CALL_NO_TRANSCRIPT, [row.call_id])
-        changed = (decision.state, decision.reason) != (row.state, row.reason)
-        retry = count_retry and not decision.final
-        if changed or retry:
+        if (decision.state, decision.reason) != (row.state, row.reason):
             conn.execute(
                 _ROW_UPDATE_SEEN,
                 [
@@ -87,12 +84,10 @@ def row_by_row(conn, now, settings, report, *, count_retry, keys=None, beat=None
                     decision.reason,
                     decision.final and decision.state != "job_created",
                     now,
-                    1 if retry else 0,
                     row.call_id,
                     row.transcript_id,
                 ],
             )
-        if changed:
             report.changes[decision.state] += 1
         if not decision.final:
             report.still_open += 1
@@ -248,7 +243,7 @@ def counts(report: PollReport) -> tuple:
             dict(report.changes))  # fmt: skip
 
 
-def run_passes(su, wconn, evaluate, *, count_retry, keys=None) -> list:
+def run_passes(su, wconn, evaluate, *, keys=None) -> list:
     """Three passes over the same world: the first decides it, the second (an hour on) mostly finds
     nothing changed, the third (sixty-one days on) closes what is left."""
     su.execute(
@@ -261,22 +256,21 @@ def run_passes(su, wconn, evaluate, *, count_retry, keys=None) -> list:
         before = state_of(su)
         report = PollReport()
         with transaction(wconn):
-            evaluate(wconn, at, S, report, count_retry=count_retry, keys=keys)
+            evaluate(wconn, at, S, report, keys=keys)
         out.append((written(before, state_of(su)), counts(report)))
     return out
 
 
-@pytest.mark.parametrize("count_retry", [True, False])
 @pytest.mark.parametrize("write_batch", [2000, 1, 4])
 @pytest.mark.parametrize("subset", [False, True])
-def test_batched_writes_match_row_by_row(su, wconn, monkeypatch, count_retry, write_batch, subset):
+def test_batched_writes_match_row_by_row(su, wconn, monkeypatch, write_batch, subset):
     keys = None
     if subset:  # recheck_open / recheck_leads hand over keys, some no longer open or unknown
         keys = [("LQ-1", "t2"), ("LQ-1", "t0"), ("LS-2", "t1"), ("LS-2", "t9"), ("U-2", "t1"), ("U-3", "t1"),
                 ("LW-2", "t1"), ("LS-1", "t3"), ("LP-1", "t1"), ("NONE", "t1")]  # fmt: skip
-    expected = run_passes(su, wconn, row_by_row, count_retry=count_retry, keys=keys)
+    expected = run_passes(su, wconn, row_by_row, keys=keys)
     monkeypatch.setattr(poller, "_WRITE_BATCH", write_batch)
-    got = run_passes(su, wconn, poller._evaluate_open, count_retry=count_retry, keys=keys)
+    got = run_passes(su, wconn, poller._evaluate_open, keys=keys)
     assert got == expected
     first = expected[0][0]
     if not subset:
@@ -286,14 +280,11 @@ def test_batched_writes_match_row_by_row(su, wconn, monkeypatch, count_retry, wr
         assert first["seen"][("U-4", "t1")][2] == STALE
         assert first["seen"][("LQ-2", "t1")][2] is None
         assert "LS-2" in first["calls_written"]
-        assert (
-            ("U-2", "t1") in first["seen_written"]
-            if count_retry
-            else ("U-2", "t1") not in first["seen_written"]
-        )
+        assert ("U-2", "t1") not in first["seen_written"]
+        assert first["seen"][("U-2", "t1")][3] == 4  # an old count stays as it was
     assert expected[0][1][0] >= 1  # jobs were created
     second = expected[1][0]
-    assert second["seen_written"] if count_retry else not second["seen_written"]
+    assert second["seen_written"] == [] and expected[1][1][1] >= 1  # nothing written, rows still open
 
 
 def test_rows_that_all_become_jobs_are_written_with_null_reasons(su, wconn):
@@ -306,6 +297,91 @@ def test_rows_that_all_become_jobs_are_written_with_null_reasons(su, wconn):
     assert report.jobs_created == 3 and report.changes == {"job_created": 3}
     rows = su.execute("select state, reason, closed_at, retries from private.transcript_seen").fetchall()
     assert rows == [("job_created", None, None, 0)] * 3
+
+
+# ---------------------------------------------------------------------------
+# An open row is written only when its decision changed, by the poll and by every re-check
+# ---------------------------------------------------------------------------
+
+
+def versions(su) -> dict:
+    """Every seen row with its place and version: any write of a row, even of the same values,
+    changes both."""
+    return {
+        (r[0], r[1]): r[2:]
+        for r in su.execute(
+            "select call_id, transcript_id, ctid::text, xmin::text, t::text from private.transcript_seen t"
+        ).fetchall()
+    }
+
+
+PASSES = {
+    "poll": lambda conn, at, leads: poller.poll(conn, InMemoryTranscriptSource(), now=at),
+    "sweep": lambda conn, at, leads: poller.poll(conn, InMemoryTranscriptSource(), now=at, sweep=True),
+    "recheck_open": lambda conn, at, leads: poller.recheck_open(conn, now=at),
+    "recheck_open_batches": lambda conn, at, leads: poller.recheck_open(conn, now=at, batch_size=2),
+    "recheck_open_one_transaction": lambda conn, at, leads: poller.recheck_open(conn, now=at, batch_size=0),
+    "recheck_leads": lambda conn, at, leads: poller.recheck_leads(conn, lead_ids=leads, now=at),
+}
+
+
+@pytest.mark.parametrize("name", PASSES)
+def test_a_pass_over_unchanged_rows_writes_no_row_and_still_counts_them(su, wconn, name):
+    seed_world(su)
+    poller.recheck_open(wconn, now=NOW)
+    open_rows = su.execute(
+        "select hubspot_id, reason from private.transcript_seen"
+        " where state in ('pending_lead', 'waiting_qualification')"
+    ).fetchall()
+    reasons = [r[1] for r in open_rows]
+    assert {"unknown_lead", "lead_not_loaded", "call_not_loaded", "restore_pending",
+            "lead_not_qualified"} == set(reasons)  # fmt: skip
+    before = versions(su)
+    counting = CountingConnection(wconn)
+    for n in (1, 2, 3):
+        report = PASSES[name](counting, NOW + n * H, sorted({r[0] for r in open_rows}))
+        # the report counts decisions, not writes: every open row is still counted
+        assert counts(report) == (0, len(open_rows), reasons.count("call_not_loaded"), 0, {})
+    assert versions(su) == before
+    assert not any(s.startswith("update worker.transcript_seen") for s in counting.statements)
+
+
+@pytest.mark.parametrize("name", PASSES)
+def test_only_the_rows_whose_decision_changed_are_written(su, wconn, name):
+    for lead_id in ("LJ", "LW"):
+        add_india_ids(su, lead_id)
+    add_lead(su, "LJ")
+    add_call(su, "J-1", "LJ", NOW - 2 * H, 60_000)
+    unknown = {"state": "pending_lead", "reason": "unknown_lead", "retries": 4}
+    add_seen(su, "J-1", "t1", "LJ", age=H, state="waiting_qualification", reason="lead_not_qualified",
+             closed_at=STALE)  # fmt: skip
+    add_seen(su, "W-1", "t1", "LW", age=H, state="pending_lead", reason="lead_not_loaded", closed_at=STALE)
+    add_seen(su, "X-1", "t1", "UX", age=47 * H, **unknown)
+    add_seen(su, "X-2", "t1", "UX", age=47 * H, closed_at=STALE, **unknown)
+    add_seen(su, "Y-1", "t1", "UY", age=H, **unknown)
+    # a long call qualifies LJ (a job), LW's lead arrives without its call (another reason), the two
+    # rows of UX time out (closed), and UY is still unknown
+    add_call(su, "J-2", "LJ", NOW - H, 600_000)
+    add_lead(su, "LW")
+    before = versions(su)
+    at = NOW + 2 * H
+    report = PASSES[name](wconn, at, ["LJ", "LW", "UX", "UY"])
+    assert counts(report) == (1, 2, 1, 0, {"job_created": 1, "pending_lead": 1, "closed": 2})
+    after = versions(su)
+    assert {k[0] for k in after if after[k] != before[k]} == {"J-1", "W-1", "X-1", "X-2"}
+    rows = {
+        r[0]: r[1:]
+        for r in su.execute(
+            "select call_id, state, reason, closed_at, retries from private.transcript_seen"
+        ).fetchall()
+    }
+    assert rows == {
+        "J-1": ("job_created", None, None, 0),  # any decision but a closing one clears closed_at
+        "W-1": ("pending_lead", "call_not_loaded", None, 0),
+        "X-1": ("closed", "not_india_or_unknown", at, 4),
+        "X-2": ("closed", "not_india_or_unknown", STALE, 4),  # kept when set
+        "Y-1": ("pending_lead", "unknown_lead", None, 4),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +409,7 @@ class CountingConnection:
 
 
 def seed_open(su, n: int) -> None:
-    """`n` open rows that never become jobs: unknown leads (waiting, retry counted), a fifth of
+    """`n` open rows that never become jobs: unknown leads (waiting), a fifth of
     them closed for their transcript status (each with a call row to mark)."""
     add_india_ids(su, "LC")
     add_lead(su, "LC")
@@ -366,7 +442,7 @@ def statements_of_one_recheck(su, wconn, n: int) -> tuple[int, int, int]:
         su.execute("select count(*) from private.call where analysis_state = 'no_transcript'").fetchone()[0]
         == n // 5
     )
-    assert su.execute("select sum(retries) from private.transcript_seen").fetchone()[0] == n - n // 5
+    assert su.execute("select sum(retries) from private.transcript_seen").fetchone()[0] == 0
     return len(counting.statements), seen_updates, call_updates
 
 
@@ -479,7 +555,7 @@ def test_a_batch_that_conflicts_twice_is_skipped_and_counted(su, wconn, monkeypa
     }
     for i in range(1, 11):
         skipped = 5 <= i <= 8
-        expected = ("pending_lead", "new", 0) if skipped else ("pending_lead", "unknown_lead", 1)
+        expected = ("pending_lead", "new", 0) if skipped else ("pending_lead", "unknown_lead", 0)
         assert rows[f"U-{i:02d}"] == expected, i
     assert "a batch of 4 rows met a lock conflict twice" in caplog.text
     assert "U-0" not in caplog.text  # no ids in the log
@@ -582,7 +658,7 @@ def test_a_deadlock_between_the_poll_and_the_recheck_ends_with_both_done(su, wco
     }
     assert rows == {
         ("A-1", "t1"): ("pending_lead", "unknown_lead", 0),
-        ("B-1", "t1"): ("pending_lead", "unknown_lead", 1),
+        ("B-1", "t1"): ("pending_lead", "unknown_lead", 0),
         ("C-1", "t1"): ("job_created", None, 0),
     }
     jobs = su.execute("select call_id, transcript_id, state from private.analysis_job").fetchall()

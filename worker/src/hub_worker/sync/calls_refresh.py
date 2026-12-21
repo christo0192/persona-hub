@@ -67,8 +67,7 @@ HUB_CALLS_REFRESH_DIALS on, the dials of the window, rebuilt only for the leads 
 restricted to (a stored lead outside them keeps its dials; when the restriction is not known only
 the leads with dials in the read are rebuilt); then the calls watermark, which never moves back.
 Leads, people, pods, India ids and activity are left to the fixed runs; a transcript of a lead not
-yet stored waits for them (counted as `waiting.lead`). The re-decision is the poll's own, with no
-retry counted.
+yet stored waits for them (counted as `waiting.lead`). The re-decision is the poll's own.
 
 Beside the fixed run: the service holds one lock for both, so they never overlap (a refresh skips
 as `fixed_run_running`; a fixed run waits, beating its heartbeat for at most the longest stage,

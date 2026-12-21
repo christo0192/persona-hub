@@ -374,14 +374,6 @@ def test_a_qualifying_call_from_a_refresh_queues_the_waiting_rows(su, wconn, new
     assert w.jobs() == {("C-SHORT", "T-0"), ("C-LONG", "T-1")}
 
 
-def test_a_refresh_counts_no_retry(world: World) -> None:
-    world.transcript("C-DIAL", "T-1")
-    retries = "select retries from private.transcript_seen where call_id = 'C-DIAL'"
-    before = world.su.execute(retries).fetchone()[0]
-    world.tick()
-    assert world.su.execute(retries).fetchone()[0] == before
-
-
 @pytest.mark.parametrize("refresh_dials", [True, False])
 def test_dials_written_as_a_fixed_run_would(su, wconn, new_wconn, status_map, refresh_dials) -> None:
     settings = CallsRefreshSettings(gap_min=30, dials=refresh_dials)

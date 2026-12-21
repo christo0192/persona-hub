@@ -180,22 +180,24 @@ def test_the_watermark_never_moves_back(wconn, su):
     assert seen(su)[("LA-1", "t0")]["reason"] == "superseded"
 
 
-def test_recheck_counts_retries_on_open_rows_only(wconn, su):
+def test_recheck_writes_a_waiting_row_only_when_it_closes(wconn, su):
     src = InMemoryTranscriptSource()
     src.add(tx("U-1", "t1", "UNKNOWN", processed=NOW0, call_at=NOW0))
     _qualified_lead(su, "LA", "LA-1", NOW0 - timedelta(hours=2))
     src.add(tx("LA-1", "t1", "LA", processed=NOW0, call_at=NOW0))
     poller.poll(wconn, src, now=NOW0)
-    poller.recheck_open(wconn, now=NOW0 + timedelta(hours=1))
-    poller.recheck_open(wconn, now=NOW0 + timedelta(hours=2))
-    rows = seen(su)
-    assert rows[("U-1", "t1")]["retries"] == 2 and rows[("U-1", "t1")]["state"] == "pending_lead"
-    assert rows[("LA-1", "t1")]["retries"] == 0
+    before = snapshot(su)
+    for hours in (1, 2):
+        report = poller.recheck_open(wconn, now=NOW0 + timedelta(hours=hours))
+        assert report.still_open == 1 and not report.changes
+    assert snapshot(su) == before
+    assert seen(su)[("U-1", "t1")]["state"] == "pending_lead"
     report = poller.recheck_open(wconn, now=NOW0 + timedelta(hours=48))
     assert report.changes == {"closed": 1}
     rows = seen(su)
     assert rows[("U-1", "t1")]["reason"] == "not_india_or_unknown"
     assert rows[("U-1", "t1")]["closed_at"] == NOW0 + timedelta(hours=48)
+    assert {r["retries"] for r in rows.values()} == {0}
 
 
 def test_rows_without_a_usable_key_are_counted_not_recorded(wconn, su):
